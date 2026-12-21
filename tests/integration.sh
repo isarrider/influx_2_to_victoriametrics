@@ -105,6 +105,11 @@ fi
 echo "decoder output identical: $(wc -l < "$WORK/native.txt") lines"
 grep -q '^wal_test' "$WORK/native.txt" || { echo "FAIL: WAL batch missing"; exit 1; }
 
+echo "== plan against the empty VictoriaMetrics: nothing there yet"
+run_i2vm plan | tee "$WORK/plan-before.log"
+grep -q '^NOT_IN_VM' "$WORK/plan-before.log" || { echo "FAIL: plan should report NOT_IN_VM"; exit 1; }
+grep -q 'END: no overlap' "$WORK/plan-before.log" || { echo "FAIL: plan should see no overlap"; exit 1; }
+
 echo "== migrate (InfluxDB still running, engine mounted read-only, START auto-detected)"
 if ! run_i2vm migrate 2>&1 | tee "$WORK/migrate.log"; then
   echo "== FAIL - non-OK rows:"; grep -v ',OK,' "$WORK/export/compare_report.csv" | head -20
@@ -125,6 +130,17 @@ grep -q '"import_s"' "$WORK/export/state.json" || { echo "FAIL: no import time i
 grep -q '"started"' "$WORK/export/state.json" || { echo "FAIL: no start time in state.json"; exit 1; }
 grep -q '<h2>Summary</h2>' "$WORK/export/compare_report.html" || { echo "FAIL: no summary in HTML report"; exit 1; }
 grep -q 'zstd' "$WORK/export/compare_report.html" || { echo "FAIL: summary does not mention zstd upload"; exit 1; }
+
+echo "== live page"
+grep -q 'finished' "$WORK/export/progress.html" || { echo "FAIL: progress.html not finished"; exit 1; }
+grep -q '<h2>Summary</h2>' "$WORK/export/progress.html" || { echo "FAIL: no summary on progress.html"; exit 1; }
+grep -q 'http-equiv="refresh"' "$WORK/export/progress.html" && { echo "FAIL: final page still reloads"; exit 1; }
+
+echo "== plan after the migration: series found with db label, overlap reported"
+run_i2vm plan | tee "$WORK/plan-after.log"
+grep -q '^MATCH_DB' "$WORK/plan-after.log" || { echo "FAIL: plan should report MATCH_DB"; exit 1; }
+grep -q 'VM_DB=home_assistant' "$WORK/plan-after.log" || { echo "FAIL: plan should suggest VM_DB"; exit 1; }
+grep -q '  END=' "$WORK/plan-after.log" || { echo "FAIL: plan should suggest END (overlap)"; exit 1; }
 
 echo "== state + report"
 cat "$WORK/export/state.json"
