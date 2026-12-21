@@ -36,6 +36,15 @@ pub struct ChunkState {
     /// Lines sent to VictoriaMetrics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_lines: Option<u64>,
+    /// Wall-clock start / end of the chunk's last run, and how long import and check took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_s: Option<f64>,
     /// Result of the last compare: status -> number of series.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compare: Option<BTreeMap<String, u64>>,

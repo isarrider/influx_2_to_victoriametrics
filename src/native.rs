@@ -45,6 +45,8 @@ pub struct Bucket {
     /// path -> (size, mtime, time range or None for an empty file)
     ranges: RefCell<HashMap<PathBuf, CachedRange>>,
     counts: Cell<(usize, usize)>,
+    /// TSM block bytes read so far (for progress and the summary)
+    read_bytes: Cell<u64>,
 }
 
 /// Cached per TSM file: size, modification time, time range (None = empty file).
@@ -108,6 +110,7 @@ impl Bucket {
             bucket_id: bucket_id.to_owned(),
             ranges: RefCell::new(HashMap::new()),
             counts: Cell::new((0, 0)),
+            read_bytes: Cell::new(0),
         };
         b.list()?; // fills the range cache and the counts
         Ok(b)
@@ -188,6 +191,39 @@ impl Bucket {
         bail!("files keep changing while reading - stop InfluxDB for the migration")
     }
 
+    /// TSM block bytes read so far.
+    pub fn read_bytes(&self) -> u64 {
+        self.read_bytes.get()
+    }
+
+    /// Estimated TSM bytes holding `[lo, hi]`: each file's size times the share of its time
+    /// range that overlaps the window. Good enough for an ETA and the summary, not exact.
+    pub fn estimate_bytes(&self, lo: i64, hi: i64) -> u64 {
+        let ranges = self.ranges.borrow();
+        let mut total = 0f64;
+        for (len, _, range) in ranges.values() {
+            let Some((min, max)) = range else { continue };
+            if *max < lo || *min > hi {
+                continue;
+            }
+            let span = (*max as f64 - *min as f64).max(1.0);
+            let overlap = (hi.min(*max) as f64 - lo.max(*min) as f64).max(0.0) + 1.0;
+            total += *len as f64 * (overlap / span).min(1.0);
+        }
+        total as u64
+    }
+
+    /// Seconds since the newest WAL segment was modified, if there is one. Recent writes
+    /// mean InfluxDB is still running (and may compact files while we read).
+    pub fn wal_age_secs(&self) -> Option<u64> {
+        let (_, wal) = self.list().ok()?;
+        wal.iter()
+            .filter_map(|p| fs::metadata(p).ok()?.modified().ok())
+            .max()
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| d.as_secs())
+    }
+
     /// Number of TSM / WAL files at the last listing (for the log).
     pub fn counts(&self) -> (usize, usize) {
         self.counts.get()
@@ -206,8 +242,18 @@ impl Bucket {
         let mut dec = BlockDecoder::default();
         let mut line = Vec::with_capacity(256);
         for (path, idx, blocks, tomb) in opened.tsm {
-            n += stream_tsm(idx, blocks, &tomb, lo, hi, &mut dec, &mut line, emit)
-                .with_context(|| format!("reading {}", path.display()))?;
+            n += stream_tsm(
+                idx,
+                blocks,
+                &tomb,
+                lo,
+                hi,
+                &self.read_bytes,
+                &mut dec,
+                &mut line,
+                emit,
+            )
+            .with_context(|| format!("reading {}", path.display()))?;
         }
         for (path, f) in opened.wal {
             n += stream_wal(f, lo, hi, &mut line, emit)
@@ -235,6 +281,7 @@ fn stream_tsm(
     tombstones: &Tombstones,
     lo: i64,
     hi: i64,
+    read_bytes: &Cell<u64>,
     dec: &mut BlockDecoder,
     line: &mut Vec<u8>,
     emit: &mut dyn FnMut(&[u8]) -> Result<()>,
@@ -252,6 +299,7 @@ fn stream_tsm(
             block.resize(b.size as usize, 0);
             file.seek(SeekFrom::Start(b.offset))?;
             file.read_exact(&mut block).context("block truncated")?;
+            read_bytes.set(read_bytes.get() + b.size as u64);
             dec.decode(&block, |t, v| {
                 if t >= lo && t <= hi && !is_deleted(&deleted, t) {
                     line.clear();

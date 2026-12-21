@@ -6,9 +6,15 @@
 //!     2. check:   VictoriaMetrics /api/v1/export   vs.   CHECK source (default: influxd export-lp,
 //!                 streamed - independent code, so decoder bugs and import losses both show up)
 //!     3. a chunk with differences stops the run (exit 1); the report says what differs
+//!   at the end: a summary (points, sizes, bytes per point, times, throughput)
 //! ```
 //!
 //! No temporary files: neither the import nor the check writes line protocol to disk.
+//!
+//! While it runs, a progress line appears every 15 s with the share done, lines/s and two ETAs
+//! (see [`crate::progress`] for how they are computed). Each chunk ends with a line showing its
+//! wall-clock start and end and how long import and check took; these also go to state.json
+//! and the HTML report.
 //!
 //! Resume: a chunk that is imported and was checked OK is skipped. A chunk that is imported but
 //! not (successfully) checked is only checked again, not imported again - so fixing e.g. a
@@ -16,7 +22,7 @@
 //!
 //! The 1.0 flow (export files, import, compare) is still available with `DECODER=influxd`.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::ValueEnum;
@@ -26,15 +32,48 @@ use crate::compare::{Report, Truth};
 use crate::export::window;
 use crate::import::{self, Batcher};
 use crate::influx;
+use crate::inspect::human_bytes;
 use crate::native::Bucket;
+use crate::progress::{count, dur, eta, now_wall, opt_dur, Throttle};
 use crate::state::State;
-use crate::timeutil::{chunks, ns, rfc3339};
+use crate::timeutil::{chunks, ns, rfc3339, Time};
+
+/// How often a progress line is written.
+const PROGRESS_EVERY: Duration = Duration::from_secs(15);
+
+/// If the newest WAL segment changed less than this ago, InfluxDB is probably running.
+const RUNNING_IF_WAL_YOUNGER_S: u64 = 300;
 
 /// True if every series of a stored compare result was OK.
 fn all_ok(stats: &Option<std::collections::BTreeMap<String, u64>>) -> bool {
     stats
         .as_ref()
         .is_some_and(|s| !s.is_empty() && s.keys().all(|k| k == "OK"))
+}
+
+fn enum_name<T: ValueEnum>(v: &T) -> String {
+    v.to_possible_value()
+        .map(|p| p.get_name().to_owned())
+        .unwrap_or_default()
+}
+
+fn secs(v: Option<f64>) -> String {
+    v.map(|s| dur(Duration::from_secs_f64(s)))
+        .unwrap_or_else(|| "-".into())
+}
+
+/// Totals of this run, for the summary.
+#[derive(Default)]
+struct Totals {
+    chunks_done: u64,
+    chunks_skipped: u64,
+    lines: u64,
+    est_tsm_bytes: u64,
+    read_bytes: u64,
+    raw_bytes: u64,
+    wire_bytes: u64,
+    import: Duration,
+    check: Duration,
 }
 
 pub fn run(
@@ -45,6 +84,8 @@ pub fn run(
     cmp: &CompareArgs,
     st: &mut State,
 ) -> Result<u8> {
+    let run_t0 = Instant::now();
+    let run_wall0 = now_wall();
     let bucket_id = influx::resolve_bucket(src)?;
     st.bucket_id = Some(bucket_id.clone());
     let (start, end) = window(src, win, &bucket_id)?;
@@ -53,17 +94,51 @@ pub fn run(
     let bucket = Bucket::open(&src.engine_path, &bucket_id)?;
     let (ntsm, nwal) = bucket.counts();
     log!(
-        "bucket {bucket_id}: {ntsm} TSM files, {nwal} WAL segments ({:.1}s); {} .. {} per {}; check: {}",
-        t0.elapsed().as_secs_f64(),
+        "bucket {bucket_id}: {ntsm} TSM files, {nwal} WAL segments ({}); {} .. {} per {}; check: {}; upload: {}",
+        dur(t0.elapsed()),
         rfc3339(start),
         rfc3339(end),
-        win.chunk.to_possible_value().map(|v| v.get_name().to_owned()).unwrap_or_default(),
-        cmp.check.to_possible_value().map(|v| v.get_name().to_owned()).unwrap_or_default(),
+        enum_name(&win.chunk),
+        enum_name(&cmp.check),
+        enum_name(&vm.upload_compression),
     );
+    // Only the files are read - InfluxDB does not need to run, and it is better if it does not.
+    if let Some(age) = bucket
+        .wal_age_secs()
+        .filter(|a| *a < RUNNING_IF_WAL_YOUNGER_S)
+    {
+        log!(
+            "NOTE: the InfluxDB WAL changed {age} s ago - InfluxDB may still be running. i2vm only reads the \
+             files, so stopping InfluxDB is recommended: no compactions while reading, nothing changes \
+             between import and check, and more RAM/IO for the migration."
+        );
+    }
     log!("import -> {}", Batcher::new(vm).target());
 
+    // Plan: the chunks still to do in this run, with their estimated TSM bytes (for the ETA).
+    let all = chunks(start, end, win.chunk);
+    let todo_est: Vec<u64> =
+        all.iter()
+            .map(|c| {
+                let done = st.chunks.get(&c.label).is_some_and(|cs| {
+                    cs.imported && (cmp.check == Check::Off || all_ok(&cs.compare))
+                });
+                if done && !win.force {
+                    0
+                } else {
+                    bucket.estimate_bytes(ns(c.start), ns(c.end) - 1).max(1)
+                }
+            })
+            .collect();
+    let total_est: u64 = todo_est.iter().sum();
+    let vm_size0 = import::vm_storage_bytes(vm);
+
+    let mut tot = Totals::default();
+    let mut est_done = 0u64; // estimated TSM bytes of the chunks finished in this run
+    let mut work_time = Duration::ZERO; // time spent on those chunks (import + check)
     let mut report: Option<Report> = None;
-    for c in chunks(start, end, win.chunk) {
+
+    for (i, c) in all.iter().enumerate() {
         let cs = st.chunk(&c.label).clone();
         let checked_ok = cmp.check == Check::Off || all_ok(&cs.compare);
         if cs.imported && checked_ok && !win.force {
@@ -76,15 +151,68 @@ pub fn run(
                     " and checked"
                 }
             );
+            tot.chunks_skipped += 1;
             continue;
         }
+        let chunk_est = todo_est[i];
+        let chunk_t0 = Instant::now();
+        let chunk_wall0 = now_wall();
+        // the check usually takes about as long as the import; until measured, assume that
+        let check_ratio = if cmp.check == Check::Off {
+            0.0
+        } else if tot.import.is_zero() {
+            1.0
+        } else {
+            tot.check.as_secs_f64() / tot.import.as_secs_f64()
+        };
+        // total ETA: throughput of the run so far (or of this chunk, for the first one) applied to
+        // what is left; `part` = share of the current chunk done (import and check together)
+        let (est_done_c, work_time_c) = (est_done, work_time);
+        let total_eta = move |part: f64, chunk_elapsed: Duration| -> Option<Duration> {
+            let done = est_done_c as f64 + part * chunk_est as f64;
+            eta(work_time_c + chunk_elapsed, done, total_est as f64)
+        };
+        let import_share = 1.0 / (1.0 + check_ratio);
 
         // 1. import (unless it already happened and only the check is missing)
+        let mut import_s = None;
+        let mut imported_lines = cs.imported_lines.unwrap_or(0);
         if !cs.imported || win.force {
             let t = Instant::now();
+            let read0 = bucket.read_bytes();
             let mut b = Batcher::new(vm);
-            let lines = bucket.stream(ns(c.start), ns(c.end) - 1, &mut |l| b.push(l))?;
+            let mut thr = Throttle::new(PROGRESS_EVERY);
+            let mut n = 0u64;
+            let lines = bucket.stream(ns(c.start), ns(c.end) - 1, &mut |l| {
+                b.push(l)?;
+                n += 1;
+                if n % 4096 == 0 && thr.ready() {
+                    let part = ((bucket.read_bytes() - read0) as f64 / chunk_est as f64).min(0.99);
+                    let el = t.elapsed();
+                    // rest of the import, plus the check (estimated from the ratio so far)
+                    let chunk_left =
+                        eta(el, part, 1.0).map(|d| d + el.mul_f64(check_ratio / part.max(0.01)));
+                    log!(
+                        "  {} import {:>3.0}% · {} lines · {}/s · chunk ETA {} · total ETA {}",
+                        c.label,
+                        part * 100.0,
+                        count(n as f64),
+                        count(n as f64 / el.as_secs_f64().max(0.001)),
+                        opt_dur(chunk_left),
+                        opt_dur(total_eta(part * import_share, chunk_t0.elapsed())),
+                    );
+                }
+                Ok(())
+            })?;
             b.flush()?;
+            let took = t.elapsed();
+            import_s = Some(took.as_secs_f64());
+            imported_lines = b.sent;
+            tot.lines += b.sent;
+            tot.read_bytes += bucket.read_bytes() - read0;
+            tot.raw_bytes += b.raw_bytes;
+            tot.wire_bytes += b.wire_bytes;
+            tot.import += took;
             let e = st.chunk(&c.label);
             e.imported = true;
             e.exported = false; // no file: the native flow streams
@@ -92,43 +220,105 @@ pub fn run(
             e.end = Some(rfc3339(c.end));
             e.lines = Some(lines);
             e.imported_lines = Some(b.sent);
+            e.import_s = import_s;
             e.compare = None;
             st.save()?;
             log!(
-                "{}: {} lines imported ({:.1}s)",
+                "{}: {} lines imported in {} ({}/s, {} sent)",
                 c.label,
                 b.sent,
-                t.elapsed().as_secs_f64()
+                dur(took),
+                count(b.sent as f64 / took.as_secs_f64().max(0.001)),
+                human_bytes(b.wire_bytes)
             );
         }
 
         // 2. check
-        if cmp.check == Check::Off {
-            continue;
+        let mut ok = true;
+        let mut check_s = None;
+        let mut check_via = "";
+        if cmp.check != Check::Off {
+            import::flush(vm);
+            let rep = match report.as_mut() {
+                Some(r) => r,
+                None => report.insert(Report::create(common, cmp)?),
+            };
+            let t = Instant::now();
+            let truth = match cmp.check {
+                Check::Influxd => Truth::Influxd {
+                    engine: &src.engine_path,
+                    bucket_id: &bucket_id,
+                },
+                _ => Truth::Native(&bucket),
+            };
+            let mut thr = Throttle::new(PROGRESS_EVERY);
+            let stats = rep.chunk(
+                vm,
+                cmp,
+                &c.label,
+                c.start,
+                c.end,
+                &truth,
+                import_s,
+                &mut |seen| {
+                    if thr.ready() {
+                        let part = (seen as f64 / imported_lines.max(1) as f64).min(0.99);
+                        let el = t.elapsed();
+                        log!(
+                            "  {} check  {:>3.0}% · {} lines · {}/s · chunk ETA {} · total ETA {}",
+                            c.label,
+                            part * 100.0,
+                            count(seen as f64),
+                            count(seen as f64 / el.as_secs_f64().max(0.001)),
+                            opt_dur(eta(el, part, 1.0)),
+                            opt_dur(total_eta(
+                                import_share + (1.0 - import_share) * part,
+                                chunk_t0.elapsed()
+                            )),
+                        );
+                    }
+                },
+            )?;
+            let took = t.elapsed();
+            check_s = Some(took.as_secs_f64());
+            check_via = truth.name();
+            tot.check += took;
+            ok = all_ok(&Some(stats.clone()));
+            let e = st.chunk(&c.label);
+            e.compare = Some(stats);
+            e.check_s = check_s;
         }
-        import::flush(vm);
-        let rep = match report.as_mut() {
-            Some(r) => r,
-            None => report.insert(Report::create(common, cmp)?),
-        };
-        let t = Instant::now();
-        let truth = match cmp.check {
-            Check::Influxd => Truth::Influxd {
-                engine: &src.engine_path,
-                bucket_id: &bucket_id,
-            },
-            _ => Truth::Native(&bucket),
-        };
-        let stats = rep.chunk(vm, cmp, &c.label, c.start, c.end, &truth)?;
-        log!(
-            "{}: checked against {} ({:.1}s)",
-            c.label,
-            truth.name(),
-            t.elapsed().as_secs_f64()
-        );
-        let ok = all_ok(&Some(stats.clone()));
-        st.chunk(&c.label).compare = Some(stats);
+
+        // chunk done: exact times
+        let chunk_took = chunk_t0.elapsed();
+        let wall1 = now_wall();
+        {
+            let e = st.chunk(&c.label);
+            e.started = Some(chunk_wall0.clone());
+            e.finished = Some(wall1.clone());
+        }
         st.save()?;
+        est_done += chunk_est;
+        work_time += chunk_took;
+        tot.chunks_done += 1;
+        tot.est_tsm_bytes += chunk_est;
+        let left = if est_done >= total_est {
+            "done".to_owned()
+        } else {
+            opt_dur(eta(work_time, est_done as f64, total_est as f64))
+        };
+        log!(
+            "{}: done in {} (import {}, check {}{}) · {chunk_wall0} → {wall1} · total ETA {left}",
+            c.label,
+            dur(chunk_took),
+            secs(import_s),
+            secs(check_s),
+            if check_via.is_empty() {
+                String::new()
+            } else {
+                format!(" via {check_via}")
+            },
+        );
 
         // 3. stop at the first chunk with differences
         if !ok {
@@ -137,11 +327,133 @@ pub fn run(
         }
     }
 
+    // summary
+    import::flush(vm);
+    let vm_size1 = import::vm_storage_bytes(vm);
+    let rows = summary_rows(
+        &bucket_id,
+        start,
+        end,
+        vm,
+        cmp,
+        &tot,
+        (vm_size0, vm_size1),
+        run_t0.elapsed(),
+        &run_wall0,
+    );
+    log!("");
+    log!("summary of this run:");
+    let w = rows
+        .iter()
+        .map(|(k, _)| k.chars().count())
+        .max()
+        .unwrap_or(0);
+    for (k, v) in &rows {
+        log!("  {k:<w$}  {v}");
+    }
+
     match report {
-        Some(r) => r.finish(),
+        Some(r) => r.finish(Some(&rows)),
         None => {
             log!("nothing to check in this run (all chunks already done or CHECK=off)");
             Ok(0)
         }
     }
+}
+
+/// Bytes per point, e.g. `2.31 B/point`.
+fn per_point(bytes: u64, points: u64) -> String {
+    if points == 0 {
+        "-".into()
+    } else {
+        format!("{:.2} B/point", bytes as f64 / points as f64)
+    }
+}
+
+/// The summary table (label, value) for the log and the HTML report.
+#[allow(clippy::too_many_arguments)]
+fn summary_rows(
+    bucket_id: &str,
+    start: Time,
+    end: Time,
+    vm: &VmArgs,
+    cmp: &CompareArgs,
+    t: &Totals,
+    vm_size: (Option<u64>, Option<u64>),
+    wall: Duration,
+    wall0: &str,
+) -> Vec<(String, String)> {
+    let mut r: Vec<(String, String)> = Vec::new();
+    let mut add = |k: &str, v: String| r.push((k.to_owned(), v));
+    add("Bucket", bucket_id.to_owned());
+    add("Window", format!("{} .. {}", rfc3339(start), rfc3339(end)));
+    add(
+        "Chunks",
+        format!(
+            "{} done, {} skipped (already done)",
+            t.chunks_done, t.chunks_skipped
+        ),
+    );
+    add(
+        "Points imported",
+        format!("{} ({})", t.lines, count(t.lines as f64)),
+    );
+    add(
+        "InfluxDB TSM size (window)",
+        format!(
+            "~{} (estimate) · {}",
+            human_bytes(t.est_tsm_bytes),
+            per_point(t.est_tsm_bytes, t.lines)
+        ),
+    );
+    add(
+        "TSM blocks read",
+        format!(
+            "{} · {}",
+            human_bytes(t.read_bytes),
+            per_point(t.read_bytes, t.lines)
+        ),
+    );
+    add(
+        "Line protocol sent",
+        format!(
+            "{} raw -> {} on the wire ({}, {:.1}x) · {}",
+            human_bytes(t.raw_bytes),
+            human_bytes(t.wire_bytes),
+            enum_name(&vm.upload_compression),
+            t.raw_bytes as f64 / t.wire_bytes.max(1) as f64,
+            per_point(t.wire_bytes, t.lines)
+        ),
+    );
+    match vm_size {
+        (Some(a), Some(b)) => add(
+            "VictoriaMetrics growth",
+            format!(
+                "{} · {} (before background merges, incl. anything else written meanwhile; merged data is usually smaller)",
+                human_bytes(b.saturating_sub(a)),
+                per_point(b.saturating_sub(a), t.lines)
+            ),
+        ),
+        _ => add("VictoriaMetrics growth", "n/a (/metrics not reachable, e.g. behind vmauth)".into()),
+    }
+    add(
+        "Time",
+        format!(
+            "{} total · import {} · check {} ({}) · {wall0} → {}",
+            dur(wall),
+            dur(t.import),
+            dur(t.check),
+            enum_name(&cmp.check),
+            now_wall()
+        ),
+    );
+    add(
+        "Throughput",
+        format!(
+            "{}/s import · {}/s overall",
+            count(t.lines as f64 / t.import.as_secs_f64().max(0.001)),
+            count(t.lines as f64 / wall.as_secs_f64().max(0.001))
+        ),
+    );
+    r
 }

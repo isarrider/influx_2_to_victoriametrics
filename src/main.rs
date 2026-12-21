@@ -26,6 +26,7 @@
 //! * [`native`]     - native bucket reader (TSM + tombstones + WAL)
 //! * [`source`]     - line sources: influxd stream, export files
 //! * [`migrate`]    - the native `migrate` flow (per chunk: import, then check)
+//! * [`progress`]   - durations, rates and ETAs for the log
 //! * [`inspect`]    - the `inspect` command
 //! * [`export`]     - the `export` command
 //! * [`import`]     - the `import` command and the VictoriaMetrics flush
@@ -49,6 +50,7 @@ mod inspect;
 mod lineproto;
 mod migrate;
 mod native;
+mod progress;
 mod report;
 mod source;
 mod state;

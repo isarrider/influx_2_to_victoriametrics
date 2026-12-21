@@ -18,6 +18,16 @@ pub struct ChunkSummary {
     pub n: u64,
     pub pts_lp: u64,
     pub pts_vm: u64,
+    /// seconds for the import of this chunk in this run (None: not imported in this run)
+    pub import_s: Option<f64>,
+    /// seconds for the check
+    pub check_s: Option<f64>,
+}
+
+/// `12.3 s` / `-`
+fn secs(v: Option<f64>) -> String {
+    v.map(|s| crate::progress::dur(std::time::Duration::from_secs_f64(s)))
+        .unwrap_or_else(|| "-".into())
 }
 
 /// Minimal HTML escaping for text and attribute values.
@@ -55,6 +65,7 @@ pub fn write_html(
     total: &BTreeMap<String, u64>,
     tot_lp: u64,
     tot_vm: u64,
+    run: Option<&[(String, String)]>,
 ) -> Result<()> {
     // mismatching rows straight from the CSV
     let mut rdr = csv::Reader::from_path(csv_path)
@@ -73,14 +84,16 @@ pub fn write_html(
         .iter()
         .map(|c| {
             format!(
-                r#"<tr class="{}"><td>{}</td><td>{} / {}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td></tr>"#,
+                r#"<tr class="{}"><td>{}</td><td>{} / {}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td></tr>"#,
                 if c.ok == c.n { "ok" } else { "bad" },
                 esc(&c.label),
                 c.ok,
                 c.n,
                 thousands(c.pts_lp),
                 thousands(c.pts_vm),
-                signed(c.pts_vm as i64 - c.pts_lp as i64)
+                signed(c.pts_vm as i64 - c.pts_lp as i64),
+                secs(c.import_s),
+                secs(c.check_s)
             )
         })
         .collect();
@@ -150,6 +163,18 @@ pub fn write_html(
     let verdict = esc(&verdict);
     let csv_name = esc(&csv_name);
 
+    // run summary (migrate only): two-column table
+    let run_html = match run {
+        Some(rows) if !rows.is_empty() => {
+            let trs: String = rows
+                .iter()
+                .map(|(k, v)| format!("<tr><td>{}</td><td>{}</td></tr>", esc(k), esc(v)))
+                .collect();
+            format!("<h2>Summary</h2>\n<table>{trs}</table>")
+        }
+        _ => String::new(),
+    };
+
     let page = format!(
         r#"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -174,11 +199,12 @@ pub fn write_html(
 <p class="meta">Points: export {tot_lp} &middot; VictoriaMetrics {tot_vm} &middot; delta {delta}
  &middot; generated {generated} by i2vm {version} &middot; full data: {csv_name}</p>
 
+{run_html}
 <h2>Status</h2>
 <table><tr><th>Status</th><th>Series</th></tr>{status_rows}</table>
 
 <h2>Chunks</h2>
-<table><tr><th>Chunk</th><th>Series OK</th><th>Points export</th><th>Points VM</th><th>Delta</th></tr>{chunk_rows}</table>
+<table><tr><th>Chunk</th><th>Series OK</th><th>Points expected</th><th>Points VM</th><th>Delta</th><th>Import</th><th>Check</th></tr>{chunk_rows}</table>
 
 <h2>Differences</h2>
 {diff_table}

@@ -164,10 +164,21 @@ impl Truth<'_> {
         }
     }
 
-    /// Feed the chunk's lines to `agg`.
-    fn feed(&self, start: Time, end: Time, agg: &mut LpAgg) -> Result<()> {
+    /// Feed the chunk's lines to `agg`; `on_lines(n)` is called every 4096 lines (progress).
+    fn feed(
+        &self,
+        start: Time,
+        end: Time,
+        agg: &mut LpAgg,
+        on_lines: &mut dyn FnMut(u64),
+    ) -> Result<()> {
+        let mut n = 0u64;
         let mut f = |l: &[u8]| -> Result<()> {
             agg.add(l);
+            n += 1;
+            if n % 4096 == 0 {
+                on_lines(n);
+            }
             Ok(())
         };
         match self {
@@ -317,6 +328,7 @@ impl Report {
 
     /// Compare one chunk: expected data from `truth`, actual data from VictoriaMetrics.
     /// Writes the rows, logs one line and returns the per-status counts.
+    #[allow(clippy::too_many_arguments)]
     pub fn chunk(
         &mut self,
         vm: &VmArgs,
@@ -325,11 +337,14 @@ impl Report {
         start: Time,
         end: Time,
         truth: &Truth,
+        import_s: Option<f64>,
+        on_lines: &mut dyn FnMut(u64),
     ) -> Result<BTreeMap<String, u64>> {
+        let t_check = std::time::Instant::now();
         // [start, end) in ms, inclusive upper bound = end - 1 ms
         let (lo, hi) = (ms(start), ms(end) - 1);
         let mut agg = LpAgg::new(cmp, vm.vm_db(), lo, hi);
-        truth.feed(start, end, &mut agg)?;
+        truth.feed(start, end, &mut agg, on_lines)?;
         let (lp, bad) = (agg.aggs, agg.bad);
         let vmagg = aggregate_vm(vm, cmp, lo, hi)?;
         let keys: BTreeSet<&String> = lp.keys().chain(vmagg.keys()).collect();
@@ -383,6 +398,8 @@ impl Report {
             n,
             pts_lp,
             pts_vm,
+            import_s,
+            check_s: Some(t_check.elapsed().as_secs_f64()),
         });
         for (s, c) in &stats {
             *self.total.entry(s.clone()).or_default() += c;
@@ -394,7 +411,8 @@ impl Report {
     }
 
     /// Totals to the log, HTML report, exit code (0 = all match, 1 = differences).
-    pub fn finish(mut self) -> Result<u8> {
+    /// `run`: optional summary rows (label, value) for the end of the log and the HTML page.
+    pub fn finish(mut self, run: Option<&[(String, String)]>) -> Result<u8> {
         self.w.flush()?;
         drop(self.w);
         log!("");
@@ -417,6 +435,7 @@ impl Report {
             &self.total,
             self.tot_lp,
             self.tot_vm,
+            run,
         )?;
         log!("report: {}", self.csv_path.display());
         log!("        {}", html.display());
@@ -460,7 +479,16 @@ pub fn run(
         let end = timeutil::parse_stored(&cs.end, "end", label)?;
         let file = chunk_file(&common.export_dir, label);
         let stats = if cs.exported && file.exists() {
-            rep.chunk(vm, cmp, label, start, end, &Truth::File(file))?
+            rep.chunk(
+                vm,
+                cmp,
+                label,
+                start,
+                end,
+                &Truth::File(file),
+                None,
+                &mut |_| {},
+            )?
         } else {
             let id = bucket_id
                 .as_deref()
@@ -476,6 +504,8 @@ pub fn run(
                         engine: &src.engine_path,
                         bucket_id: id,
                     },
+                    None,
+                    &mut |_| {},
                 )?,
                 Check::Native => {
                     if native_bucket.is_none() {
@@ -488,6 +518,8 @@ pub fn run(
                         start,
                         end,
                         &Truth::Native(native_bucket.as_ref().unwrap()),
+                        None,
+                        &mut |_| {},
                     )?
                 }
                 Check::Off => bail!("CHECK=off: nothing to compare against"),
@@ -496,7 +528,7 @@ pub fn run(
         st.chunk(label).compare = Some(stats);
     }
     st.save()?;
-    rep.finish()
+    rep.finish(None)
 }
 
 #[cfg(test)]
