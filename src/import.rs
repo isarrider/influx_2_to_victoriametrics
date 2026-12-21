@@ -20,6 +20,7 @@ use crate::cli::{CommonArgs, UploadCompression, VmArgs, WindowArgs};
 use crate::http::{self, Req};
 use crate::source;
 use crate::state::{chunk_file, State};
+use crate::stop;
 
 /// Collects lines and POSTs them in batches.
 pub struct Batcher<'a> {
@@ -75,6 +76,11 @@ impl<'a> Batcher<'a> {
             self.flush()?;
         }
         Ok(())
+    }
+
+    /// Lines sent plus lines waiting in the current batch.
+    pub fn sent_or_pending(&self) -> u64 {
+        self.sent + self.in_buf
     }
 
     /// Send what is collected.
@@ -153,11 +159,40 @@ pub fn run(common: &CommonArgs, vm: &VmArgs, win: &WindowArgs, st: &mut State) -
         }
         let t0 = Instant::now();
         let mut b = Batcher::new(vm);
-        source::gz_file(&chunk_file(&common.export_dir, &label), &mut |l| b.push(l))?;
-        b.flush()?;
+        // resume after a stop: skip the lines that are already in VictoriaMetrics
+        let skip = if win.force {
+            0
+        } else {
+            st.chunk(&label).partial_lines.unwrap_or(0)
+        };
+        if skip > 0 {
+            log!("{label}: resuming after line {skip}");
+        }
+        let mut n = 0u64;
+        let res = source::gz_file(&chunk_file(&common.export_dir, &label), &mut |l| {
+            n += 1;
+            if n <= skip {
+                return Ok(());
+            }
+            b.push(l)?;
+            stop::test_tick(b.sent_or_pending());
+            stop::check()
+        });
+        let flushed = b.flush();
+        if let Err(e) = res {
+            if e.downcast_ref::<stop::Stopped>().is_some() {
+                // resume point: the lines VM confirmed (see migrate for the failed-batch case)
+                st.chunk(&label).partial_lines = Some(skip + b.sent);
+                st.save()?;
+                log!("{label}: stopped after {} lines", skip + b.sent);
+            }
+            return Err(e);
+        }
+        flushed?;
         let cs = st.chunk(&label);
         cs.imported = true;
-        cs.imported_lines = Some(b.sent);
+        cs.imported_lines = Some(skip + b.sent);
+        cs.partial_lines = None;
         st.save()?;
         log!(
             "{label}: {} lines imported ({:.1}s)",

@@ -36,6 +36,10 @@ pub struct ChunkState {
     /// Lines sent to VictoriaMetrics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_lines: Option<u64>,
+    /// Import stopped on request (Ctrl+C / docker stop) after the first N lines of the chunk were
+    /// sent; the next run skips those N lines and continues with line N+1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_lines: Option<u64>,
     /// Wall-clock start / end of the chunk's last run, and how long import and check took.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<String>,

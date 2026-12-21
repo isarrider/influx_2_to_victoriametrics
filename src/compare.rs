@@ -31,6 +31,7 @@ use crate::native;
 use crate::report::{self, ChunkSummary};
 use crate::source;
 use crate::state::{chunk_file, State};
+use crate::stop;
 use crate::timeutil::{self, fmt_ms, ms, ns, Time};
 
 /// Running aggregate of one series.
@@ -165,6 +166,7 @@ impl Truth<'_> {
     }
 
     /// Feed the chunk's lines to `agg`; `on_lines(n)` is called every 4096 lines (progress).
+    /// Stops with [`stop::Stopped`] when a stop was requested.
     fn feed(
         &self,
         start: Time,
@@ -177,6 +179,7 @@ impl Truth<'_> {
             agg.add(l);
             n += 1;
             if n % 4096 == 0 {
+                stop::check()?;
                 on_lines(n);
             }
             Ok(())

@@ -25,6 +25,7 @@ use crate::location;
 use crate::native::Bucket;
 use crate::source;
 use crate::state::{chunk_file, State};
+use crate::stop;
 use crate::timeutil::{self, chunks, floor_day, ns, ns_to_time, rfc3339, Time};
 
 /// The migration window `[start, end)`.
@@ -130,9 +131,12 @@ pub fn run(
                 std::io::BufWriter::new(f),
                 flate2::Compression::fast(),
             );
-            let r = bucket.stream(ns(c.start), ns(c.end) - 1, &mut |l| Ok(gz.write_all(l)?));
+            let r = bucket.stream(ns(c.start), ns(c.end) - 1, &mut |l| {
+                stop::check()?;
+                Ok(gz.write_all(l)?)
+            });
             if let Err(e) = r {
-                // error: the half-written chunk is dropped, the next run writes it again
+                // stop or error: the half-written chunk is dropped, the next run writes it again
                 drop(gz);
                 let _ = std::fs::remove_file(&part);
                 return Err(e);
@@ -146,13 +150,33 @@ pub fn run(
             } else {
                 cmd.arg("-compress").arg("-out").arg(&part);
             }
-            let out = cmd.output().context("cannot run the InfluxDB exporter")?;
-            if !out.status.success() {
-                bail!(
-                    "export failed for {}:\n{}",
-                    c.label,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
+            // run it, but end it on a stop request (docker stop only signals i2vm itself)
+            let mut child = cmd
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .context("cannot run the InfluxDB exporter")?;
+            let mut stderr = child.stderr.take().unwrap();
+            let err_reader = std::thread::spawn(move || {
+                let mut s = String::new();
+                let _ = std::io::Read::read_to_string(&mut stderr, &mut s);
+                s
+            });
+            let status = loop {
+                if let Some(st) = child.try_wait()? {
+                    break st;
+                }
+                if stop::requested() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&part);
+                    return Err(stop::Stopped.into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            };
+            let err_text = err_reader.join().unwrap_or_default();
+            if !status.success() {
+                bail!("export failed for {}:\n{}", c.label, err_text.trim());
             }
         }
         std::fs::rename(&part, &path)?;
@@ -161,6 +185,7 @@ pub fn run(
         let cs = st.chunk(&c.label);
         cs.exported = true;
         cs.imported = false; // a fresh export has to be imported (again)
+        cs.partial_lines = None;
         cs.start = Some(rfc3339(c.start));
         cs.end = Some(rfc3339(c.end));
         cs.lines = Some(lines);

@@ -32,6 +32,7 @@
 //! * [`logfile`]    - copy of the log in `<export dir>/i2vm.log`
 //! * [`live`]       - live status page `<export dir>/progress.html`
 //! * [`location`]   - where the data lives: InfluxDB 1.x or 2.x layout
+//! * [`stop`]       - clean stop on Ctrl+C / docker stop
 //! * [`inspect`]    - the `inspect` command
 //! * [`export`]     - the `export` command
 //! * [`import`]     - the `import` command and the VictoriaMetrics flush
@@ -68,6 +69,7 @@ mod progress;
 mod report;
 mod source;
 mod state;
+mod stop;
 mod timeutil;
 mod tsm;
 mod tsmdec;
@@ -83,8 +85,14 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    stop::install();
     match run(cli.command) {
         Ok(code) => ExitCode::from(code),
+        // stop requested: state.json says how far it got; run the same command again to resume
+        Err(e) if e.downcast_ref::<stop::Stopped>().is_some() => {
+            log!("stopped - run the same command again to resume");
+            ExitCode::from(130)
+        }
         Err(e) => {
             // `{:#}` prints the whole anyhow context chain on one line.
             log!("ERROR: {e:#}");

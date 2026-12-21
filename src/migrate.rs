@@ -28,7 +28,7 @@ use anyhow::Result;
 use clap::ValueEnum;
 
 use crate::cli::{Check, CommonArgs, CompareArgs, SourceArgs, VmArgs, WindowArgs};
-use crate::compare::{Report, Truth};
+use crate::compare::{self, Report, Truth};
 use crate::export::window;
 use crate::import::{self, Batcher};
 use crate::inspect::human_bytes;
@@ -37,6 +37,7 @@ use crate::location;
 use crate::native::Bucket;
 use crate::progress::{count, dur, eta, now_wall, opt_dur, Throttle};
 use crate::state::State;
+use crate::stop;
 use crate::timeutil::{chunks, ns, rfc3339, Time};
 
 /// How often a progress line is written.
@@ -190,92 +191,142 @@ pub fn run(
         };
         let import_share = 1.0 / (1.0 + check_ratio);
 
-        // 1. import (unless it already happened and only the check is missing)
+        // What the check reads: InfluxDB's own exporter (independent) or our decoder.
+        let truth = match cmp.check {
+            Check::Influxd => Some(Truth::Influxd(&loc)),
+            Check::Native => Some(Truth::Native(&bucket)),
+            Check::Off => None,
+        };
+        let need_import = !cs.imported || win.force;
         let mut import_s = None;
         let mut imported_lines = cs.imported_lines.unwrap_or(0);
-        if !cs.imported || win.force {
-            let t = Instant::now();
-            let read0 = bucket.read_bytes();
-            let mut b = Batcher::new(vm);
-            let mut thr = Throttle::new(PROGRESS_EVERY);
-            let mut n = 0u64;
-            let lines = bucket.stream(ns(c.start), ns(c.end) - 1, &mut |l| {
-                b.push(l)?;
-                n += 1;
-                if n % 4096 == 0 && thr.ready() {
-                    let part = ((bucket.read_bytes() - read0) as f64 / chunk_est as f64).min(0.99);
-                    let el = t.elapsed();
-                    // rest of the import, plus the check (estimated from the ratio so far)
-                    let chunk_left =
-                        eta(el, part, 1.0).map(|d| d + el.mul_f64(check_ratio / part.max(0.01)));
-                    let line = format!(
-                        "  {} import {:>3.0}% · {} lines · {}/s · chunk ETA {} · total ETA {}",
+        let mut check_s = None;
+        let mut check_via = "";
+
+        {
+            // 1. import (unless it already happened and only the check is missing)
+            let import_result: Result<()> = (|| {
+                if !need_import {
+                    return Ok(());
+                }
+                // resume after a stop: the first `skip` lines of this chunk are already in VM
+                let skip = if win.force {
+                    0
+                } else {
+                    cs.partial_lines.unwrap_or(0)
+                };
+                if skip > 0 {
+                    log!(
+                        "{}: resuming - the first {} lines were imported before the stop, continuing with line {}",
                         c.label,
-                        part * 100.0,
-                        count(n as f64),
-                        count(n as f64 / el.as_secs_f64().max(0.001)),
-                        opt_dur(chunk_left),
-                        opt_dur(total_eta(part * import_share, chunk_t0.elapsed())),
+                        skip,
+                        skip + 1
                     );
-                    log!("{line}");
-                    live::write(&dir, st, &all, Some(&c.label), &page(line.trim()));
+                }
+                let t = Instant::now();
+                let read0 = bucket.read_bytes();
+                let mut b = Batcher::new(vm);
+                let mut thr = Throttle::new(PROGRESS_EVERY);
+                let mut n = 0u64; // lines of the chunk seen (incl. skipped ones)
+                let res = bucket.stream(ns(c.start), ns(c.end) - 1, &mut |l| {
+                    n += 1;
+                    if n <= skip {
+                        return Ok(());
+                    }
+                    b.push(l)?;
+                    stop::test_tick(tot.lines + b.sent_or_pending());
+                    stop::check()?;
+                    if n % 4096 == 0 && thr.ready() {
+                        let part =
+                            ((bucket.read_bytes() - read0) as f64 / chunk_est as f64).min(0.99);
+                        let el = t.elapsed();
+                        // rest of the import, plus the check (estimated from the ratio so far)
+                        let chunk_left = eta(el, part, 1.0)
+                            .map(|d| d + el.mul_f64(check_ratio / part.max(0.01)));
+                        let line = format!(
+                            "  {} import {:>3.0}% · {} lines · {}/s · chunk ETA {} · total ETA {}",
+                            c.label,
+                            part * 100.0,
+                            count(n as f64),
+                            count(n as f64 / el.as_secs_f64().max(0.001)),
+                            opt_dur(chunk_left),
+                            opt_dur(total_eta(part * import_share, chunk_t0.elapsed())),
+                        );
+                        log!("{line}");
+                        live::write(&dir, st, &all, Some(&c.label), &page(line.trim()));
+                    }
+                    Ok(())
+                });
+                // Whatever happened: send what is batched, so VM holds exactly the first
+                // `skip + pushed` lines of the chunk - that is the resume point.
+                let flushed = b.flush();
+                tot.lines += b.sent;
+                tot.read_bytes += bucket.read_bytes() - read0;
+                tot.raw_bytes += b.raw_bytes;
+                tot.wire_bytes += b.wire_bytes;
+                tot.import += t.elapsed();
+                let e = st.chunk(&c.label);
+                e.start = Some(rfc3339(c.start));
+                e.end = Some(rfc3339(c.end));
+                e.exported = false; // no file: the native flow streams
+                e.compare = None;
+                match res {
+                    Err(err) if err.downcast_ref::<stop::Stopped>().is_some() => {
+                        // resume point: the lines VM confirmed. If the last batch failed, VM
+                        // may or may not have stored it - then at most that one batch can end
+                        // up twice (the check would show it; VictoriaMetrics only drops
+                        // duplicates with -dedup.minScrapeInterval)
+                        e.partial_lines = Some(skip + b.sent);
+                        st.save()?;
+                        log!(
+                            "{}: stopped after {} lines of the chunk - the next run continues with line {}{}",
+                            c.label,
+                            skip + b.sent,
+                            skip + b.sent + 1,
+                            if flushed.is_err() { " (the last batch could not be sent)" } else { "" }
+                        );
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                    Ok(lines) => {
+                        flushed?;
+                        let took = t.elapsed();
+                        import_s = Some(took.as_secs_f64());
+                        imported_lines = skip + b.sent;
+                        e.imported = true;
+                        e.lines = Some(lines);
+                        e.imported_lines = Some(imported_lines);
+                        e.partial_lines = None;
+                        e.import_s = import_s;
+                        st.save()?;
+                        log!(
+                            "{}: {} lines imported in {} ({}/s, {} sent)",
+                            c.label,
+                            b.sent,
+                            dur(took),
+                            count(b.sent as f64 / took.as_secs_f64().max(0.001)),
+                            human_bytes(b.wire_bytes)
+                        );
+                    }
                 }
                 Ok(())
-            })?;
-            b.flush()?;
-            let took = t.elapsed();
-            import_s = Some(took.as_secs_f64());
-            imported_lines = b.sent;
-            tot.lines += b.sent;
-            tot.read_bytes += bucket.read_bytes() - read0;
-            tot.raw_bytes += b.raw_bytes;
-            tot.wire_bytes += b.wire_bytes;
-            tot.import += took;
-            let e = st.chunk(&c.label);
-            e.imported = true;
-            e.exported = false; // no file: the native flow streams
-            e.start = Some(rfc3339(c.start));
-            e.end = Some(rfc3339(c.end));
-            e.lines = Some(lines);
-            e.imported_lines = Some(b.sent);
-            e.import_s = import_s;
-            e.compare = None;
-            st.save()?;
-            log!(
-                "{}: {} lines imported in {} ({}/s, {} sent)",
-                c.label,
-                b.sent,
-                dur(took),
-                count(b.sent as f64 / took.as_secs_f64().max(0.001)),
-                human_bytes(b.wire_bytes)
-            );
+            })();
+
+            import_result?;
         }
 
         // 2. check
         let mut ok = true;
-        let mut check_s = None;
-        let mut check_via = "";
-        if cmp.check != Check::Off {
+        if let Some(truth) = &truth {
             import::flush(vm);
             let rep = match report.as_mut() {
                 Some(r) => r,
                 None => report.insert(Report::create(common, cmp)?),
             };
             let t = Instant::now();
-            let truth = match cmp.check {
-                Check::Influxd => Truth::Influxd(&loc),
-                _ => Truth::Native(&bucket),
-            };
-            let mut thr = Throttle::new(PROGRESS_EVERY);
-            let stats = rep.chunk(
-                vm,
-                cmp,
-                &c.label,
-                c.start,
-                c.end,
-                &truth,
-                import_s,
-                &mut |seen| {
+            let exp = {
+                let mut thr = Throttle::new(PROGRESS_EVERY);
+                compare::expected(truth, cmp, vm.vm_db(), c.start, c.end, &mut |seen| {
                     if thr.ready() {
                         let part = (seen as f64 / imported_lines.max(1) as f64).min(0.99);
                         let el = t.elapsed();
@@ -294,12 +345,13 @@ pub fn run(
                         log!("{line}");
                         live::write(&dir, st, &all, Some(&c.label), &page(line.trim()));
                     }
-                },
-            )?;
-            let took = t.elapsed();
-            check_s = Some(took.as_secs_f64());
+                })?
+            };
+            let took = t.elapsed().as_secs_f64();
+            let stats = rep.compare(vm, cmp, &c.label, c.start, c.end, exp, import_s, took)?;
+            check_s = Some(took);
             check_via = truth.name();
-            tot.check += took;
+            tot.check += Duration::from_secs_f64(took);
             ok = all_ok(&Some(stats.clone()));
             let e = st.chunk(&c.label);
             e.compare = Some(stats);
