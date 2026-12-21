@@ -6,7 +6,9 @@ Migrate historical data from **InfluxDB 2.x** to **VictoriaMetrics**, and **veri
 
 1. **export**: `influxd inspect export-lp` reads the TSM/WAL files directly and writes exact line protocol, one gzip file per month (or year/week/day).
 2. **import**: the files are POSTed to VictoriaMetrics' `/write`, which is the same endpoint your live writers use, so backfilled and live series get identical names and labels. Batched, gzip, with retries.
-3. **compare**: for every chunk and every series, it compares the **point count, value sum, first and last timestamp** of the export against what VictoriaMetrics returns from `/api/v1/export`. The result is a CSV report, and the exit code is 1 if anything differs.
+3. **compare**: for every chunk and every series, it compares the **point count, value sum, first and last timestamp** of the export against what VictoriaMetrics returns from `/api/v1/export`. The result is a CSV report plus a static HTML page of it, and the exit code is 1 if anything differs.
+
+Plus **inspect**: lists the buckets in a data directory with size and time range, read straight from the TSM files, so it works without a running InfluxDB.
 
 Progress is kept in `state.json`: an interrupted run resumes where it stopped, and a chunk is never imported twice.
 
@@ -28,8 +30,33 @@ docker run --rm --network <your-docker-network> \
 ```
 
 * `influxdb2-data` is InfluxDB's data volume (or a host path such as `/srv/influxdb2:/var/lib/influxdb2:ro`). Always mount it **read-only**.
-* The default command is `migrate` (export + import + compare). To run a single step, append `export`, `import` or `compare`.
-* When it finishes, `./export` holds `YYYY-MM.lp.gz` files, `state.json` and `compare_report.csv`.
+* The default command is `migrate` (export + import + compare). To run a single step, append `inspect`, `export`, `import` or `compare`.
+* When it finishes, `./export` holds `YYYY-MM.lp.gz` files, `state.json`, `compare_report.csv` and `compare_report.html`.
+
+## Only a data directory (no running InfluxDB)
+
+A copy of the InfluxDB 2 data directory (the folder containing `engine/`) is enough: no running InfluxDB, no token. Without the API, the bucket has to be given by ID. `inspect` finds it:
+
+```bash
+docker run --rm -v /path/to/influxdb2:/var/lib/influxdb2:ro \
+  ghcr.io/isarrider/influx_2_to_victoriametrics:latest inspect
+```
+
+```
+engine: /var/lib/influxdb2/engine
+
+BUCKET_ID         NAME  SIZE     WAL  SERIES*FIELDS  FIRST                 LAST
+7e05ccc630b4be7a  ?     32.2 MB  0 B  9              2024-01-01T00:00:00Z  2024-03-31T23:45:00Z
+
+Suggested settings for the largest bucket:
+  BUCKET_ID=7e05ccc630b4be7a
+  START=2024-01-01T00:00:00Z   (also detected automatically when START is empty)
+```
+
+* Names (`NAME`) only show with `INFLUX_URL` + `INFLUX_TOKEN`. Offline, the largest bucket is almost always yours; the system buckets `_monitoring` and `_tasks` are small or have no data directory at all.
+* `FIRST`/`LAST` are read from the index of every `.tsm` file (no data blocks, so it's fast even for large buckets). Data still only in the WAL (written in the last minutes before InfluxDB stopped) is not included; the export itself does include it.
+* Then run `migrate` with `BUCKET_ID=…` and without `INFLUX_URL`/`INFLUX_TOKEN`. START is detected from the TSM files the same way.
+* If the directory has a different layout, point `ENGINE_PATH` directly at the `engine` folder.
 
 A compose example is in [`docker-compose.example.yml`](docker-compose.example.yml).
 
@@ -59,9 +86,9 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 | `ENGINE_PATH` | `/var/lib/influxdb2/engine` | InfluxDB engine directory |
 | `BUCKET_ID` | – | Bucket ID. Either this… |
 | `BUCKET` | – | …or the bucket name, resolved via the API (needs `INFLUX_URL` + `INFLUX_TOKEN`) |
-| `INFLUX_URL` / `INFLUX_TOKEN` / `INFLUX_ORG` | – | Only needed for `BUCKET` and START auto-detection |
+| `INFLUX_URL` / `INFLUX_TOKEN` / `INFLUX_ORG` | – | Only needed for `BUCKET` (name lookup), bucket names in `inspect`, and the START fallback |
 | **Time window** | | |
-| `START` | oldest point | RFC3339. Empty = ask InfluxDB for the oldest point (needs the API settings) |
+| `START` | oldest point | RFC3339. Empty = oldest point from the TSM files (offline); if those have no data yet, ask the InfluxDB API |
 | `END` | `now` | RFC3339, exclusive. Set it to your cut-over time |
 | `CHUNK` | `month` | `year`, `month`, `week` or `day`: size of one export file / compare unit |
 | `FORCE` | `false` | Redo chunks that `state.json` marks as done (re-importing creates duplicates, see below) |
@@ -83,7 +110,9 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 
 ## Reading the compare report
 
-`compare_report.csv` has one row per chunk and series: `chunk, status, series, export_count, vm_count, count_delta, export_sum, vm_sum, export_first, vm_first, export_last, vm_last`.
+`compare_report.html` gives the overview: verdict, number of series per status, one row per chunk, and the differing series (up to 1000 rows). Open it in any browser; it is a plain file, no server involved.
+
+`compare_report.csv` has everything, one row per chunk and series: `chunk, status, series, export_count, vm_count, count_delta, export_sum, vm_sum, export_first, vm_first, export_last, vm_last`.
 
 | Status | Meaning | Usual cause | Fix |
 |---|---|---|---|
@@ -139,7 +168,7 @@ Graphs can look different from InfluxDB even with identical data (see the Victor
 * `compare` on its own can be repeated as often as you like.
 * `FORCE=true` redoes the export **and the import**. Without `-dedup.minScrapeInterval` in VM this doubles the points of those chunks, and compare will show it.
 * To redo a single chunk, delete its entry from `state.json` (and the `.lp.gz` file) and run again.
-* After importing, the tool calls `/internal/force_flush` and `/internal/resetRollupResultCache`, so the backfilled data is visible immediately and Grafana doesn't show cached gaps.
+* After importing, and again before every compare, the tool POSTs to `/internal/force_flush` and `/internal/resetRollupResultCache`, so the backfilled data is visible immediately and Grafana doesn't show cached gaps. (POST, because recent VictoriaMetrics releases reject GET on these endpoints with HTTP 405; older releases accept both.)
 
 ## Speed
 
@@ -183,6 +212,8 @@ On every push, [`tests/integration.sh`](tests/integration.sh) runs against Influ
 * it starts InfluxDB 2 and VictoriaMetrics, and writes three months of Home-Assistant-like data (floats, ints, bools, string fields, escaped tags, a measurement with a space, a series with a different tag set, sub-millisecond timestamps)
 * `migrate` with the engine volume mounted read-only **while InfluxDB is running**, START auto-detected → every series must be `OK`
 * a second run must skip all chunks (resume)
+* `inspect` must list the bucket with the right time range and suggest its ID
+* **offline**: InfluxDB stopped, only the data directory, no API, no START → START detected from the TSM files, every series `OK`, HTML report written
 * negative test: after one series is deleted in VM, `compare` must fail and report `MISSING_IN_VM`
 
 The image is published only when the tests pass.
