@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# End-to-end test for InfluxDB 1.x sources: real InfluxDB 1.x + VictoriaMetrics containers, run the
+# i2vm image against them.
+#   tests/integration_v1.sh <i2vm-image> [influxdb-1.x-image] [victoriametrics-image]
+#
+# Covers: native decoder == influx_inspect export (TSM, tombstones, WAL), DATABASE /
+# RETENTION_POLICY selection, inspect for 1.x, migrate with the influx_inspect check, stop after
+# N lines + exact resume, offline run with the sequential native check.
+set -euo pipefail
+
+IMAGE=${1:?usage: $0 <i2vm-image> [influxdb-1.x-image] [vm-image]}
+INFLUX_IMAGE=${2:-influxdb:1.11-alpine}
+VM_IMAGE=${3:-victoriametrics/victoria-metrics:latest}
+NET=i2vm-test1
+HERE=$(cd "$(dirname "$0")" && pwd)
+WORK=${WORK:-$(mktemp -d)}
+mkdir -p "$WORK/export" "$WORK/export-offline"
+
+cleanup() {
+  docker rm -f i2vm-influx1 i2vm-vm1 >/dev/null 2>&1 || true
+  docker volume rm i2vm-influx1-data >/dev/null 2>&1 || true
+  docker network rm "$NET" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+cleanup
+
+docker network create "$NET" >/dev/null
+docker volume create i2vm-influx1-data >/dev/null
+
+echo "== start InfluxDB ($INFLUX_IMAGE) and VictoriaMetrics ($VM_IMAGE)"
+# cold duration 45 s: the cache is snapshotted to TSM files soon after the writes
+docker run -d --name i2vm-influx1 --network "$NET" -p 127.0.0.1:18086:8086 \
+  -v i2vm-influx1-data:/var/lib/influxdb \
+  -e INFLUXDB_DATA_CACHE_SNAPSHOT_WRITE_COLD_DURATION=45s \
+  -e INFLUXDB_REPORTING_DISABLED=true \
+  "$INFLUX_IMAGE" >/dev/null
+docker run -d --name i2vm-vm1 --network "$NET" --network-alias victoriametrics -p 127.0.0.1:18428:8428 \
+  "$VM_IMAGE" -retentionPeriod=100y >/dev/null
+
+for _ in $(seq 60); do
+  curl -fsS -o /dev/null http://127.0.0.1:18086/ping && break
+  sleep 2
+done
+q() { curl -fsS -XPOST http://127.0.0.1:18086/query --data-urlencode "q=$1"; echo; }
+q 'CREATE DATABASE home'
+# a second retention policy with one point: the database then has two, so DATABASE alone is
+# ambiguous and RETENTION_POLICY is required
+q 'CREATE RETENTION POLICY "short" ON "home" DURATION 0s REPLICATION 1'
+
+echo "== write test data"
+python3 "$HERE/gen_data.py" > "$WORK/data.lp"
+wc -l < "$WORK/data.lp"
+curl -fsS -XPOST 'http://127.0.0.1:18086/write?db=home&precision=ns' --data-binary @"$WORK/data.lp"
+curl -fsS -XPOST 'http://127.0.0.1:18086/write?db=home&rp=short&precision=ns' \
+  --data-binary 'other,entity_id=x value=1 1704067200000000000'
+
+echo "== wait until InfluxDB has snapshotted the data to TSM files (cold duration 45 s)"
+for _ in $(seq 90); do
+  n=$(docker exec i2vm-influx1 sh -c "find /var/lib/influxdb/data/home/autogen -name '*.tsm' | wc -l")
+  [ "$n" -gt 0 ] && break
+  sleep 2
+done
+sleep 10   # let the remaining shards snapshot too
+docker exec i2vm-influx1 sh -c "find /var/lib/influxdb/data/home/autogen -name '*.tsm' | wc -l"
+
+echo "== delete one day of one measurement -> tombstones on the TSM files"
+q "DELETE FROM \"W\" WHERE time >= '2024-02-10T00:00:00Z' AND time < '2024-02-11T00:00:00Z'"
+docker exec i2vm-influx1 sh -c "find /var/lib/influxdb/data/home -name '*.tombstone' | wc -l"
+
+echo "== write a batch that stays in the WAL (tricky values, escapes, all types)"
+cat > "$WORK/wal.lp" <<'LP'
+wal_test,entity_id=x,eq=a\=b float_big=12345678.9,float_small=1.5e-07,float_int=100,neg=-2.5,huge=1e+21,tiny=0.00001,quarter=0.0001 1710460800000000000
+wal_test,entity_id=x,eq=a\=b esc\ field=1,comma\,field=2,str="say \"hi\" \\ back",b=true,i=-42i 1710460800000000000
+wal_test,entity_id=y\ z f=0.1 1710460860000000000
+wal_test,entity_id=y\ z f=0.2 1710460920000000000
+LP
+curl -fsS -XPOST 'http://127.0.0.1:18086/write?db=home&precision=ns' --data-binary @"$WORK/wal.lp"
+docker exec i2vm-influx1 sh -c "find /var/lib/influxdb/wal/home -name '*.wal' -size +0 | wc -l"
+
+# run_i2vm <command> [extra docker run options...]
+run_i2vm() {
+  local cmd=$1; shift
+  docker run --rm --network "$NET" \
+    -v i2vm-influx1-data:/var/lib/influxdb:ro \
+    -v "$WORK/export:/export" \
+    -e DATABASE=home -e RETENTION_POLICY=autogen -e END=2024-04-01T00:00:00Z \
+    -e VM_URL=http://victoriametrics:8428 -e VM_DB=home -e UPLOAD_COMPRESSION=zstd \
+    "$@" "$IMAGE" "$cmd"
+}
+
+echo "== inspect: databases and retention policies from the folders, offline"
+run_i2vm inspect | tee "$WORK/inspect.log"
+grep -E "^home +autogen .*2024-01-01T00:00:00Z +2024-03-31T23:45:00Z" "$WORK/inspect.log" \
+  || { echo "FAIL: inspect line for home/autogen wrong"; exit 1; }
+grep -Eq "^home +short " "$WORK/inspect.log" || { echo "FAIL: inspect misses home/short"; exit 1; }
+grep -q "DATABASE=home" "$WORK/inspect.log" || { echo "FAIL: no DATABASE suggestion"; exit 1; }
+grep -q "RETENTION_POLICY=autogen" "$WORK/inspect.log" || { echo "FAIL: no RETENTION_POLICY suggestion"; exit 1; }
+
+echo "== two retention policies: DATABASE alone must be refused"
+if docker run --rm -v i2vm-influx1-data:/var/lib/influxdb:ro -e DATABASE=home -e VM_URL=http://x:1 \
+     "$IMAGE" export > "$WORK/rp.log" 2>&1; then
+  echo "FAIL: export without RETENTION_POLICY should fail"; exit 1
+fi
+grep -q "set RETENTION_POLICY" "$WORK/rp.log" || { echo "FAIL: no hint to set RETENTION_POLICY"; cat "$WORK/rp.log"; exit 1; }
+
+echo "== decoder check: native export must equal influx_inspect export line by line"
+for dec in native influxd; do
+  mkdir -p "$WORK/exp-$dec"
+  docker run --rm \
+    -v i2vm-influx1-data:/var/lib/influxdb:ro -v "$WORK/exp-$dec:/export" \
+    -e DATABASE=home -e RETENTION_POLICY=autogen \
+    -e START=2024-01-01T00:00:00Z -e END=2024-04-01T00:00:00Z \
+    -e DECODER=$dec "$IMAGE" export
+done
+zcat "$WORK"/exp-native/*.lp.gz | sort > "$WORK/native.txt"
+# influx_inspect writes comment lines (# DDL / # DML / # CONTEXT) unless -lponly; drop any anyway
+zcat "$WORK"/exp-influxd/*.lp.gz | grep -v '^#' | grep -v '^$' | sort > "$WORK/influxd.txt"
+grep -c '^wal_test' "$WORK/influxd.txt" | sed 's/^/WAL lines in influx_inspect export: /'
+if ! cmp -s "$WORK/native.txt" "$WORK/influxd.txt"; then
+  echo "FAIL: native decoder differs from influx_inspect export"
+  diff "$WORK/influxd.txt" "$WORK/native.txt" | head -40
+  exit 1
+fi
+echo "decoder output identical: $(wc -l < "$WORK/native.txt") lines"
+grep -q '^wal_test' "$WORK/native.txt" || { echo "FAIL: WAL batch missing"; exit 1; }
+grep -q '^other' "$WORK/native.txt" && { echo "FAIL: points of the other retention policy exported"; exit 1; }
+
+echo "== migrate with a stop after 5000 lines (test knob) -> exit code 130, resume point stored"
+set +e
+run_i2vm migrate -e I2VM_TEST_STOP_AFTER_LINES=5000 2>&1 | tee "$WORK/stop.log"
+rc=${PIPESTATUS[0]}
+set -e
+[ "$rc" -eq 130 ] || { echo "FAIL: exit code after stop is $rc, expected 130"; exit 1; }
+grep -q '"partial_lines": 5000' "$WORK/export/state.json" || { echo "FAIL: no partial_lines in state.json"; cat "$WORK/export/state.json"; exit 1; }
+
+echo "== resume: continues with line 5001, influx_inspect check in parallel, everything matches"
+run_i2vm migrate 2>&1 | tee "$WORK/migrate.log" || {
+  echo "== FAIL - non-OK rows:"; grep -v ',OK,' "$WORK/export/compare_report.csv" | head -20; exit 1; }
+grep -q 'resuming - the first 5000 lines' "$WORK/migrate.log" || { echo "FAIL: no resume"; exit 1; }
+grep -q 'via influx_inspect (parallel)' "$WORK/migrate.log" || { echo "FAIL: check did not run via influx_inspect in parallel"; exit 1; }
+grep -q 'all series match' "$WORK/migrate.log" || { echo "FAIL: migration does not match"; exit 1; }
+grep -q '"partial_lines"' "$WORK/export/state.json" && { echo "FAIL: partial_lines left in state.json"; exit 1; }
+grep -q '"database": "home"' "$WORK/export/state.json" || { echo "FAIL: database not recorded"; exit 1; }
+
+echo "== compare from state.json alone (no DATABASE option)"
+docker run --rm --network "$NET" -v i2vm-influx1-data:/var/lib/influxdb:ro -v "$WORK/export:/export" \
+  -e VM_URL=http://victoriametrics:8428 -e VM_DB=home "$IMAGE" compare
+
+echo "== offline: InfluxDB stopped, sequential native check, START from the TSM files"
+docker stop i2vm-influx1 >/dev/null
+docker run --rm --network "$NET" \
+  -v i2vm-influx1-data:/var/lib/influxdb:ro -v "$WORK/export-offline:/export" \
+  -e DATABASE=home -e RETENTION_POLICY=autogen -e END=2024-04-01T00:00:00Z \
+  -e VM_URL=http://victoriametrics:8428 -e VM_DB=offline -e CHECK=native -e PARALLEL_CHECK=false \
+  "$IMAGE" migrate 2>&1 | tee "$WORK/offline.log"
+grep -q "oldest point in TSM files: 2024-01-01T00:00:00Z" "$WORK/offline.log" \
+  || { echo "FAIL: START not detected from TSM files"; exit 1; }
+grep -q "all series match" "$WORK/offline.log" || { echo "FAIL: offline migration does not match"; exit 1; }
+grep -q "via native decoder)" "$WORK/offline.log" || { echo "FAIL: sequential native check not used"; exit 1; }
+
+echo "== all InfluxDB 1.x integration tests passed"
