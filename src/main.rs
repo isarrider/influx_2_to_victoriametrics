@@ -27,6 +27,7 @@
 //! * [`source`]     - line sources: influxd stream, export files
 //! * [`migrate`]    - the native `migrate` flow (per chunk: import, then check)
 //! * [`progress`]   - durations, rates and ETAs for the log
+//! * [`logfile`]    - copy of the log in `<export dir>/i2vm.log`
 //! * [`inspect`]    - the `inspect` command
 //! * [`export`]     - the `export` command
 //! * [`import`]     - the `import` command and the VictoriaMetrics flush
@@ -36,8 +37,13 @@
 
 // Log to stderr with a fixed prefix; stdout is reserved for command output (`inspect`).
 // Defined before the module declarations so every module can use it.
+// Also appended to the log file (see logfile.rs).
 macro_rules! log {
-    ($($t:tt)*) => { eprintln!("[i2vm] {}", format!($($t)*)) };
+    ($($t:tt)*) => {{
+        let line = format!($($t)*);
+        eprintln!("[i2vm] {}", line);
+        crate::logfile::write(&line);
+    }};
 }
 
 mod cli;
@@ -48,6 +54,7 @@ mod import;
 mod influx;
 mod inspect;
 mod lineproto;
+mod logfile;
 mod migrate;
 mod native;
 mod progress;
@@ -83,6 +90,15 @@ fn main() -> ExitCode {
 /// 0 = success, 1 = compare found differences (errors are returned as `Err`).
 fn run(command: Command) -> anyhow::Result<u8> {
     let name = command.name();
+    if let Some(common) = command.common() {
+        if let Some(path) = common.log_path() {
+            common.ensure_export_dir()?;
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            if let Err(e) = logfile::init(&path, &format!("i2vm {VERSION} {}", args.join(" "))) {
+                eprintln!("[i2vm] note: cannot write log file {}: {e}", path.display());
+            }
+        }
+    }
     log!("i2vm {VERSION}: {name}");
     match command {
         Command::Inspect { src } => inspect::run(&src),

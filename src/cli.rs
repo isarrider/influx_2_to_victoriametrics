@@ -90,6 +90,17 @@ pub enum Command {
 }
 
 impl Command {
+    /// Path options shared by the commands that use an export directory (not `inspect`).
+    pub fn common(&self) -> Option<&CommonArgs> {
+        match self {
+            Command::Inspect { .. } => None,
+            Command::Export { common, .. }
+            | Command::Import { common, .. }
+            | Command::Compare { common, .. }
+            | Command::Migrate { common, .. } => Some(common),
+        }
+    }
+
     /// Name for the start-up log line.
     pub fn name(&self) -> &'static str {
         match self {
@@ -117,9 +128,21 @@ pub struct CommonArgs {
     /// Where chunk files, state.json and the reports go
     #[arg(long, env = "EXPORT_DIR", default_value = "/export")]
     pub export_dir: PathBuf,
+    /// Copy of the log, appended per run; 'off' disables it [default: <export-dir>/i2vm.log]
+    #[arg(long, env = "LOG_FILE")]
+    pub log_file: Option<String>,
 }
 
 impl CommonArgs {
+    /// Where the log file goes, or `None` for `LOG_FILE=off`.
+    pub fn log_path(&self) -> Option<PathBuf> {
+        match nonempty(&self.log_file) {
+            Some(v) if v.eq_ignore_ascii_case("off") => None,
+            Some(v) => Some(PathBuf::from(v)),
+            None => Some(self.export_dir.join("i2vm.log")),
+        }
+    }
+
     pub fn ensure_export_dir(&self) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.export_dir)
             .with_context(|| format!("cannot create export dir {}", self.export_dir.display()))
