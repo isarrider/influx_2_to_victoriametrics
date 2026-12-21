@@ -2,6 +2,7 @@
 """
 i2vm - migrate InfluxDB 2.x data to VictoriaMetrics and verify it, series by series.
 
+  inspect  list the buckets in the engine dir with size, series and time range (offline)
   export   influxd inspect export-lp, one gzip file per time chunk (reads the TSM/WAL files directly)
   import   POST the exported line protocol to VictoriaMetrics /write (batched, gzip, retries)
   compare  per chunk and per series: point count, value sum, first/last timestamp (export vs. VM)
@@ -21,6 +22,7 @@ import json
 import math
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -215,14 +217,228 @@ def find_oldest(args):
     return oldest.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+# ============================================================================
+# Offline TSM index reader (no influxd, no API needed)
+# ============================================================================
+#
+# A TSM file (InfluxDB's on-disk format, also used by 2.x) looks like this:
+#
+#   +--------+------------------------+------------------+--------+
+#   | Header | Blocks (compressed     | Index            | Footer |
+#   | 5 B    |  values, skipped here) |                  | 8 B    |
+#   +--------+------------------------+------------------+--------+
+#
+#   Header : magic 0x16D116D1 (uint32 BE) + version (uint8)
+#   Footer : uint64 BE byte offset where the index starts
+#   Index  : one entry per key (series + field), sorted by key:
+#              key length  uint16 BE
+#              key         bytes   "<org+bucket id><series key>#!~#<field>"
+#              block type  uint8
+#              count       uint16 BE   number of blocks for this key
+#              count x     min time int64 | max time int64 | offset int64 | size uint32  (28 B)
+#
+# The blocks of one key are sorted by time, so the first block's min time and the last
+# block's max time give the key's time range without reading any data blocks.
+#
+# Limits: data that is still only in the WAL (written in the last minutes, before InfluxDB
+# snapshots its cache to TSM) is not visible here, and deleted data whose tombstones were not
+# compacted yet is still counted. For START this is harmless: at worst a few empty chunks.
+
+TSM_MAGIC = 0x16D116D1
+TSM_FIELD_SEP = b"#!~#"      # separates series key and field name in a TSM key
+TSM_BLOCK_ENTRY = 28          # min(8) + max(8) + offset(8) + size(4)
+
+
+def tsm_file_range(path):
+    """Return (min_ns, max_ns, set_of_keys) for one .tsm file, or None if empty/unreadable."""
+    with open(path, "rb") as fh:
+        size = os.fstat(fh.fileno()).st_size
+        if size < 5 + 8:
+            return None
+        magic = struct.unpack(">I", fh.read(4))[0]
+        if magic != TSM_MAGIC:
+            raise ValueError(f"{path}: not a TSM file (magic {magic:#x})")
+        fh.seek(size - 8)
+        index_start = struct.unpack(">Q", fh.read(8))[0]
+        index_len = size - 8 - index_start
+        if index_start < 5 or index_len <= 0:
+            return None
+        fh.seek(index_start)
+        idx = fh.read(index_len)
+
+    lo, hi, keys, pos = None, None, set(), 0
+    while pos < len(idx):
+        (klen,) = struct.unpack_from(">H", idx, pos)
+        pos += 2
+        keys.add(bytes(idx[pos:pos + klen]))
+        pos += klen
+        _btype, count = struct.unpack_from(">BH", idx, pos)
+        pos += 3
+        if count:
+            first_min = struct.unpack_from(">q", idx, pos)[0]                                 # first block min
+            last_max = struct.unpack_from(">q", idx, pos + (count - 1) * TSM_BLOCK_ENTRY + 8)[0]  # last block max
+            lo = first_min if lo is None else min(lo, first_min)
+            hi = last_max if hi is None else max(hi, last_max)
+        pos += count * TSM_BLOCK_ENTRY
+    if lo is None:
+        return None
+    return lo, hi, keys
+
+
+def tsm_measurement(key):
+    """Extract the measurement name from a 2.x TSM key (stored as the special tag '\\x00=')."""
+    series = key.split(TSM_FIELD_SEP, 1)[0]
+    i = series.find(b",\x00=")
+    if i < 0:
+        return None
+    rest = series[i + 3:]
+    out, j = bytearray(), 0
+    while j < len(rest):                      # read up to the next unescaped comma
+        c = rest[j:j + 1]
+        if c == b"\\" and j + 1 < len(rest):
+            out += rest[j + 1:j + 2]
+            j += 2
+            continue
+        if c == b",":
+            break
+        out += c
+        j += 1
+    return out.decode("utf-8", "replace")
+
+
+def dir_size(path):
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total
+
+
+def bucket_scan(engine_path, bucket_id):
+    """Scan all TSM files of one bucket: time range, keys (series x fields), measurements, sizes."""
+    data = os.path.join(engine_path, "data", bucket_id)
+    lo, hi, keys, nfiles, bad = None, None, set(), 0, 0
+    for root, _dirs, files in os.walk(data):
+        for f in files:
+            if not f.endswith(".tsm"):
+                continue
+            nfiles += 1
+            try:
+                r = tsm_file_range(os.path.join(root, f))
+            except (OSError, ValueError, struct.error) as e:
+                bad += 1
+                log(f"  WARN cannot read {os.path.join(root, f)}: {e}")
+                continue
+            if r is None:
+                continue
+            lo = r[0] if lo is None else min(lo, r[0])
+            hi = r[1] if hi is None else max(hi, r[1])
+            keys |= r[2]
+    measurements = {m for m in (tsm_measurement(k) for k in keys) if m is not None}
+    return {
+        "id": bucket_id, "tsm_files": nfiles, "unreadable": bad,
+        "min_ns": lo, "max_ns": hi, "keys": len(keys), "measurements": len(measurements),
+        "data_bytes": dir_size(data),
+        "wal_bytes": dir_size(os.path.join(engine_path, "wal", bucket_id)),
+    }
+
+
+def ns_to_dt(ns):
+    return datetime.fromtimestamp(ns // 1_000_000_000, tz=timezone.utc)
+
+
+def oldest_from_tsm(args):
+    """Oldest timestamp of the bucket from the TSM indexes, floored to the day (or None)."""
+    scan = bucket_scan(args.engine_path, args.bucket_id)
+    if scan["min_ns"] is None:
+        return None
+    oldest = ns_to_dt(scan["min_ns"])
+    log(f"oldest point in TSM files: {rfc3339(oldest)} ({scan['tsm_files']} files)")
+    return oldest.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
 def window(args):
     start = parse_time(args.start)
+    if start is None and getattr(args, "bucket_id", None):
+        # 1st choice: read it offline from the TSM files (works on a plain directory copy)
+        start = oldest_from_tsm(args)
     if start is None:
+        # 2nd choice: ask a running InfluxDB (also sees data that is still only in the WAL)
+        if not (args.bucket and args.influx_url and args.influx_token):
+            raise RuntimeError("START is not set and the TSM files contain no data yet "
+                               "(still only in the WAL?): set START, or BUCKET + INFLUX_URL + INFLUX_TOKEN")
         start = find_oldest(args)
     end = parse_time(args.end) or datetime.now(timezone.utc).replace(microsecond=0)
     if end <= start:
         raise RuntimeError(f"END ({rfc3339(end)}) must be after START ({rfc3339(start)})")
     return start, end
+
+
+# ============================================================================
+# inspect
+# ============================================================================
+
+def human_bytes(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def bucket_names(args):
+    """id -> name via the API, if INFLUX_URL + INFLUX_TOKEN are set; {} otherwise (offline)."""
+    if not (args.influx_url and args.influx_token):
+        return {}
+    try:
+        res = json.loads(influx_api(args, "/api/v2/buckets", {"limit": "100"}))
+        return {b["id"]: b["name"] for b in res.get("buckets", [])}
+    except RuntimeError as e:
+        log(f"note: could not read bucket names from the API ({e})")
+        return {}
+
+
+def cmd_inspect(args):
+    """List all buckets in the engine directory with size and time range, and suggest settings."""
+    data_dir = os.path.join(args.engine_path, "data")
+    if not os.path.isdir(data_dir):
+        raise RuntimeError(f"{data_dir} not found - mount the InfluxDB data directory "
+                           f"(the one containing engine/) or set ENGINE_PATH to the engine folder")
+    names = bucket_names(args)
+    scans = [bucket_scan(args.engine_path, b) for b in sorted(os.listdir(data_dir))
+             if os.path.isdir(os.path.join(data_dir, b))]
+    scans.sort(key=lambda s: s["data_bytes"], reverse=True)
+
+    def fmt(ns):
+        return rfc3339(ns_to_dt(ns)) if ns is not None else "-"
+
+    rows = [("BUCKET_ID", "NAME", "SIZE", "WAL", "SERIES*FIELDS", "MEASUREMENTS", "FIRST", "LAST")]
+    for s in scans:
+        rows.append((s["id"], names.get(s["id"], "?"), human_bytes(s["data_bytes"]), human_bytes(s["wal_bytes"]),
+                     str(s["keys"]), str(s["measurements"]), fmt(s["min_ns"]), fmt(s["max_ns"])))
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    print(f"engine: {args.engine_path}")
+    print()
+    for r in rows:
+        print("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
+    print()
+    if not names:
+        print("Names need INFLUX_URL + INFLUX_TOKEN. Without them: the system buckets _monitoring and")
+        print("_tasks are small - the largest bucket is almost always your data.")
+    print("FIRST/LAST come from the TSM files; data still in the WAL (last minutes) is not included.")
+
+    # suggestion for the largest user bucket (skip system buckets when names are known)
+    cands = [s for s in scans if s["min_ns"] is not None and not names.get(s["id"], "").startswith("_")]
+    if cands:
+        best = cands[0]
+        start = ns_to_dt(best["min_ns"]).replace(hour=0, minute=0, second=0)
+        print()
+        print("Suggested settings for the largest bucket:")
+        print(f"  BUCKET_ID={best['id']}")
+        print(f"  START={rfc3339(start)}   (also detected automatically when START is empty)")
+    return 0
 
 
 # ============================================================================
@@ -692,6 +908,8 @@ def build_parser():
     g.add_argument("--report", default=env("REPORT"), help="CSV path [REPORT, <export-dir>/compare_report.csv]")
     g.add_argument("--timeout", type=int, default=int(env("TIMEOUT", "3600")), help="[TIMEOUT, 3600]")
 
+    sub.add_parser("inspect", parents=[src],
+                   help="list buckets in the engine dir (size, series, first/last time) - offline")
     sub.add_parser("export", parents=[common, src, win], help="export chunks with influxd inspect export-lp")
     sub.add_parser("import", parents=[common, vm, win], help="import exported chunks into VictoriaMetrics")
     sub.add_parser("compare", parents=[common, vm, cmp_, win], help="compare exported chunks with VictoriaMetrics")
@@ -706,9 +924,12 @@ def main(argv=None):
     if not args.command:
         p.print_help()
         return 2
-    os.makedirs(args.export_dir, exist_ok=True)
+    if args.command != "inspect":      # inspect is read-only, no export dir needed
+        os.makedirs(args.export_dir, exist_ok=True)
     log(f"i2vm {VERSION}: {args.command}")
     try:
+        if args.command == "inspect":
+            return cmd_inspect(args)
         if args.command == "export":
             cmd_export(args)
             return 0
