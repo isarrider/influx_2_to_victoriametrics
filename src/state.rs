@@ -116,7 +116,9 @@ impl State {
 
     /// Fill missing source options from what this export folder was made from.
     pub fn fill_source(&self, src: &mut crate::cli::SourceArgs) {
-        if src.bucket_id().is_none() && src.bucket().is_none() {
+        // the recorded ID wins over a bucket *name*: resolving a name needs the InfluxDB API,
+        // which may be gone by now (InfluxDB stopped after the migration)
+        if src.bucket_id().is_none() && self.bucket_id.is_some() {
             src.bucket_id = self.bucket_id.clone();
         }
         if src.database().is_none() {
