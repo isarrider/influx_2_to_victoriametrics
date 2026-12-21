@@ -18,6 +18,7 @@ import argparse
 import base64
 import csv
 import gzip
+import html
 import json
 import math
 import os
@@ -777,13 +778,87 @@ def compare_chunk(args, label, cs, ce, writer):
     return stats, pts_lp, pts_vm, bad
 
 
+# ----------------------------------------------------------------------------
+# HTML report (a static file next to the CSV - no web server involved)
+# ----------------------------------------------------------------------------
+
+HTML_MAX_ROWS = 1000   # cap the mismatch table; the CSV always has everything
+
+
+def write_html_report(csv_path, html_path, summary, total, tot_lp, tot_vm):
+    """Render the compare result as one self-contained HTML page (light/dark aware)."""
+    esc = html.escape
+    # mismatching rows straight from the CSV, so HTML and CSV can never disagree
+    bad_rows = []
+    with open(csv_path, newline="") as fh:
+        rdr = csv.reader(fh)
+        header = next(rdr)
+        for row in rdr:
+            if row[1] != "OK":
+                bad_rows.append(row)
+    all_ok = not bad_rows
+
+    chunk_rows = "".join(
+        f'<tr class="{"ok" if ok == n else "bad"}"><td>{esc(label)}</td><td>{ok} / {n}</td>'
+        f'<td class="num">{p_lp:,}</td><td class="num">{p_vm:,}</td>'
+        f'<td class="num">{p_vm - p_lp:+,}</td></tr>'
+        for label, ok, n, p_lp, p_vm in summary)
+    status_rows = "".join(
+        f'<tr class="{"ok" if st == "OK" else "bad"}"><td>{esc(st)}</td><td class="num">{c:,}</td></tr>'
+        for st, c in sorted(total.items(), key=lambda kv: (kv[0] != "OK", kv[0])))
+    cols = [1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]   # status first, then chunk, series, numbers
+    bad_html = "".join(
+        "<tr>" + "".join(f"<td>{esc(r[i])}</td>" for i in cols) + "</tr>"
+        for r in bad_rows[:HTML_MAX_ROWS])
+    more = (f"<p>{len(bad_rows) - HTML_MAX_ROWS:,} more rows only in the CSV.</p>"
+            if len(bad_rows) > HTML_MAX_ROWS else "")
+    verdict = ("All series match." if all_ok else f"{len(bad_rows):,} series/chunk rows differ.")
+    generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    page = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>i2vm compare report</title>
+<style>
+  :root {{ color-scheme: light dark; --ok:#1a7f37; --bad:#cf222e; --line:#8884; }}
+  body {{ font: 14px/1.45 system-ui, sans-serif; margin: 2rem auto; max-width: 1200px; padding: 0 1rem; }}
+  h1 {{ font-size: 1.4rem; margin-bottom: .2rem; }}
+  .verdict {{ font-size: 1.1rem; font-weight: 600; color: {"var(--ok)" if all_ok else "var(--bad)"}; }}
+  .meta {{ opacity: .7; }}
+  table {{ border-collapse: collapse; margin: .5rem 0 1.5rem; }}
+  th, td {{ border-bottom: 1px solid var(--line); padding: .3rem .6rem; text-align: left; vertical-align: top; }}
+  td.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  tr.ok td:first-child {{ border-left: 4px solid var(--ok); }}
+  tr.bad td:first-child {{ border-left: 4px solid var(--bad); }}
+  .wide {{ overflow-x: auto; }}
+  .wide td {{ font-family: ui-monospace, monospace; font-size: 12px; white-space: nowrap; }}
+</style></head><body>
+<h1>i2vm compare report</h1>
+<p class="verdict">{esc(verdict)}</p>
+<p class="meta">Points: export {tot_lp:,} &middot; VictoriaMetrics {tot_vm:,} &middot; delta {tot_vm - tot_lp:+,}
+ &middot; generated {generated} by i2vm {VERSION} &middot; full data: {esc(os.path.basename(csv_path))}</p>
+
+<h2>Status</h2>
+<table><tr><th>Status</th><th>Series</th></tr>{status_rows}</table>
+
+<h2>Chunks</h2>
+<table><tr><th>Chunk</th><th>Series OK</th><th>Points export</th><th>Points VM</th><th>Delta</th></tr>{chunk_rows}</table>
+
+<h2>Differences</h2>
+{"<p>None.</p>" if all_ok else '<div class="wide"><table><tr>' + "".join(f"<th>{esc(header[i])}</th>" for i in cols) + "</tr>" + bad_html + "</table></div>" + more}
+</body></html>
+"""
+    with open(html_path, "w", encoding="utf-8") as fh:
+        fh.write(page)
+
+
 def cmd_compare(args, state=None):
     state = state or State(args.export_dir)
     labels = sorted(k for k, v in state.data["chunks"].items() if v.get("exported"))
     if not labels:
         raise RuntimeError(f"nothing exported in {args.export_dir} yet")
     report = args.report or os.path.join(args.export_dir, "compare_report.csv")
-    total, tot_lp, tot_vm, failed = {}, 0, 0, []
+    total, tot_lp, tot_vm, failed, summary = {}, 0, 0, [], []
     with open(report, "w", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(["chunk", "status", "series", "export_count", "vm_count", "count_delta",
@@ -799,6 +874,7 @@ def cmd_compare(args, state=None):
                 + (f", {bad} unparsable lines" if bad else ""))
             if ok != n:
                 failed.append(label)
+            summary.append((label, ok, n, p_lp, p_vm))
             st["compare"] = stats
             for s, c in stats.items():
                 total[s] = total.get(s, 0) + c
@@ -809,7 +885,10 @@ def cmd_compare(args, state=None):
     log(f"points: export {tot_lp}, VM {tot_vm}, delta {tot_vm - tot_lp:+d}")
     for s in sorted(total, key=lambda s: (s != "OK", s)):
         log(f"  {s:<24} {total[s]}")
+    html_path = os.path.splitext(report)[0] + ".html"
+    write_html_report(report, html_path, summary, total, tot_lp, tot_vm)
     log(f"report: {report}")
+    log(f"        {html_path}")
     if failed:
         log(f"chunks with differences: {', '.join(failed)}")
         return 1
