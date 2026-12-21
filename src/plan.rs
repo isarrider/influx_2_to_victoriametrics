@@ -4,7 +4,8 @@
 //!
 //! 1. decode a sample of the bucket (the last `SAMPLE_HOURS` of the window that hold data)
 //!    and predict the VictoriaMetrics series the migration would create;
-//! 2. look those metric names up in VictoriaMetrics (`/api/v1/series`, last 90 days);
+//! 2. look those metric names up in VictoriaMetrics (`/api/v1/series`, from START or the last
+//!    90 days, whichever reaches further back - so live data and earlier backfills are found);
 //! 3. classify every predicted series:
 //!
 //! | status          | meaning                                                         | suggestion            |
@@ -83,18 +84,17 @@ fn get(vm: &VmArgs, agent: &ureq::Agent, path: &str, query: &[(&str, &str)]) -> 
     Ok(s)
 }
 
-/// VM series with this exact metric name (last 90 days), cached.
+/// VM series with this exact metric name since `since`, cached.
 fn vm_series<'c>(
     vm: &VmArgs,
     agent: &ureq::Agent,
     cache: &'c mut HashMap<String, Vec<Labels>>,
     name: &str,
+    since: Time,
 ) -> Result<&'c Vec<Labels>> {
     if !cache.contains_key(name) {
         let m = format!("{{__name__={}}}", q(name));
-        let start = (chrono::Utc::now() - chrono::Duration::days(90))
-            .timestamp()
-            .to_string();
+        let start = since.timestamp().to_string();
         let raw = get(
             vm,
             agent,
@@ -187,7 +187,8 @@ pub fn run(
         vm.vm_url
     );
 
-    // 2./3. look up and classify
+    // 2./3. look up and classify (from START, or the last 90 days if START is more recent)
+    let since = start.min(chrono::Utc::now() - chrono::Duration::days(90));
     let agent = http::agent(vm.timeout);
     let mut cache: HashMap<String, Vec<Labels>> = HashMap::new();
     let mut rows: Vec<Row> = Vec::new();
@@ -200,7 +201,7 @@ pub fn run(
             log!("plan: stopping after 2000 series (sample is large enough)");
             break;
         }
-        let found = vm_series(vm, &agent, &mut cache, name)?.clone();
+        let found = vm_series(vm, &agent, &mut cache, name, since)?.clone();
         // compare without the db label, but remember its value
         let mut exact_db: Option<Option<String>> = None;
         let mut best: Option<(usize, &Labels)> = None;
@@ -282,7 +283,7 @@ pub fn run(
                     if alt.is_empty() || alt == *name {
                         continue;
                     }
-                    if !vm_series(vm, &agent, &mut cache, &alt)?.is_empty() {
+                    if !vm_series(vm, &agent, &mut cache, &alt, since)?.is_empty() {
                         hint = Some((alt, flag));
                         break;
                     }
