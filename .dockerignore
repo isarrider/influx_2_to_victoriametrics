@@ -1,2 +1,4 @@
 *
-!i2vm.py
+!Cargo.toml
+!Cargo.lock
+!src/
