@@ -118,6 +118,9 @@ echo "== summary, timings and running-InfluxDB note"
 grep -q 'summary of this run' "$WORK/migrate.log" || { echo "FAIL: no summary in log"; exit 1; }
 grep -q 'may still be running' "$WORK/migrate.log" || { echo "FAIL: no note about the running InfluxDB"; exit 1; }
 grep -E ': done in .* → ' "$WORK/migrate.log" | head -3
+grep -E 'VictoriaMetrics growth' "$WORK/migrate.log"
+test -s "$WORK/export/i2vm.log" || { echo "FAIL: no i2vm.log in the export dir"; exit 1; }
+grep -q '===== .* i2vm ' "$WORK/export/i2vm.log" || { echo "FAIL: no run separator in i2vm.log"; exit 1; }
 grep -q '"import_s"' "$WORK/export/state.json" || { echo "FAIL: no import time in state.json"; exit 1; }
 grep -q '"started"' "$WORK/export/state.json" || { echo "FAIL: no start time in state.json"; exit 1; }
 grep -q '<h2>Summary</h2>' "$WORK/export/compare_report.html" || { echo "FAIL: no summary in HTML report"; exit 1; }
