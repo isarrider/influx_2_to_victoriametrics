@@ -10,6 +10,7 @@
 //! | `/api/status` | everything the page shows, as JSON ([`crate::status::snapshot`]) |
 //! | `/api/log?n=500` | the last n lines of `i2vm.log` (text) |
 //! | `/files/<name>` | the reports and files of the export folder ([`FILES`]) |
+//! | `/download/i2vm-export.tar.gz` | all of them in one archive (built on request, in memory) |
 //! | `/healthz` | `ok` |
 //!
 //! Live mode (inside `migrate`) answers `/api/status` from memory; folder mode (`serve`) reads
@@ -207,13 +208,13 @@ fn handle(stream: &TcpStream, ctx: &Ctx) -> std::io::Result<()> {
             )
         }
         "/healthz" => respond(stream, "200 OK", "text/plain", b"ok\n", head),
+        "/download/i2vm-export.tar.gz" => {
+            let body = bundle(ctx);
+            respond_download(stream, &body, "i2vm-export.tar.gz", head)
+        }
         p => match p.strip_prefix("/files/").filter(|f| FILES.contains(f)) {
             Some(name) => {
-                let path = if name == "i2vm.log" {
-                    ctx.log.clone().unwrap_or_else(|| ctx.dir.join(name))
-                } else {
-                    ctx.dir.join(name)
-                };
+                let path = file_path(ctx, name);
                 match std::fs::read(&path) {
                     Ok(body) => respond(stream, "200 OK", content_type(name), &body, head),
                     Err(_) => respond(
@@ -228,6 +229,82 @@ fn handle(stream: &TcpStream, ctx: &Ctx) -> std::io::Result<()> {
             None => respond(stream, "404 Not Found", "text/plain", b"not found\n", head),
         },
     }
+}
+
+/// Path of one of the [`FILES`] (the log may live outside the export folder: LOG_FILE).
+fn file_path(ctx: &Ctx, name: &str) -> PathBuf {
+    if name == "i2vm.log" {
+        ctx.log.clone().unwrap_or_else(|| ctx.dir.join(name))
+    } else {
+        ctx.dir.join(name)
+    }
+}
+
+/// All existing [`FILES`] as a gzip-compressed tar archive (folder `i2vm-export/`), so the
+/// results can be saved from the browser - also when the export folder is not a volume and
+/// disappears with the container. The files are small (reports, state, log); the archive is
+/// built in memory per request.
+fn bundle(ctx: &Ctx) -> Vec<u8> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mtime = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for name in FILES {
+        if let Ok(data) = std::fs::read(file_path(ctx, name)) {
+            let _ = gz.write_all(&tar_header(
+                &format!("i2vm-export/{name}"),
+                data.len() as u64,
+                mtime,
+            ));
+            let _ = gz.write_all(&data);
+            // data is padded to a multiple of 512 bytes
+            let pad = (512 - data.len() % 512) % 512;
+            let _ = gz.write_all(&vec![0u8; pad]);
+        }
+    }
+    let _ = gz.write_all(&[0u8; 1024]); // end of archive: two empty blocks
+    gz.finish().unwrap_or_default()
+}
+
+/// A POSIX ustar header for a regular file (names here are always < 100 bytes).
+pub fn tar_header(name: &str, size: u64, mtime: u64) -> [u8; 512] {
+    let mut h = [0u8; 512];
+    let put = |h: &mut [u8; 512], off: usize, v: &[u8]| h[off..off + v.len()].copy_from_slice(v);
+    put(&mut h, 0, &name.as_bytes()[..name.len().min(99)]);
+    put(&mut h, 100, b"0000644\0"); // mode
+    put(&mut h, 108, b"0000000\0"); // uid
+    put(&mut h, 116, b"0000000\0"); // gid
+    put(&mut h, 124, format!("{size:011o}\0").as_bytes());
+    put(&mut h, 136, format!("{mtime:011o}\0").as_bytes());
+    put(&mut h, 148, b"        "); // checksum field counts as spaces while summing
+    h[156] = b'0'; // regular file
+    put(&mut h, 257, b"ustar\0");
+    put(&mut h, 263, b"00");
+    put(&mut h, 265, b"i2vm");
+    put(&mut h, 297, b"i2vm");
+    let sum: u32 = h.iter().map(|b| *b as u32).sum();
+    put(&mut h, 148, format!("{sum:06o}\0 ").as_bytes());
+    h
+}
+
+fn respond_download(
+    mut stream: &TcpStream,
+    body: &[u8],
+    filename: &str,
+    head: bool,
+) -> std::io::Result<()> {
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\n\
+         Content-Disposition: attachment; filename=\"{filename}\"\r\nCache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(hdr.as_bytes())?;
+    if !head {
+        stream.write_all(body)?;
+    }
+    stream.flush()
 }
 
 fn content_type(name: &str) -> &'static str {
@@ -331,6 +408,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tar_header_checksum() {
+        let h = tar_header("i2vm-export/state.json", 1234, 0);
+        // checksum = sum of all bytes with the checksum field as spaces
+        let mut c = h;
+        c[148..156].copy_from_slice(b"        ");
+        let sum: u32 = c.iter().map(|b| *b as u32).sum();
+        let stored = u32::from_str_radix(std::str::from_utf8(&h[148..154]).unwrap(), 8).unwrap();
+        assert_eq!(sum, stored);
+        assert_eq!(&h[124..136], b"00000002322\0");
+    }
+
+    #[test]
     fn request_line() {
         assert_eq!(
             parse_request_line("GET /api/log?n=20&x HTTP/1.1\r\n"),
@@ -378,6 +467,23 @@ mod tests {
         assert!(get("GET /files/secret.txt HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
         assert!(get("GET /files/../secret.txt HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
         assert!(get("POST /api/status HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 405"));
+        // the bundle: a valid gzip'd tar that contains the report
+        let tgz = {
+            let mut s = TcpStream::connect(&addr).unwrap();
+            s.write_all(b"GET /download/i2vm-export.tar.gz HTTP/1.1\r\n\r\n")
+                .unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).unwrap();
+            let at = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            out[at..].to_vec()
+        };
+        let mut tar = Vec::new();
+        flate2::read::GzDecoder::new(&tgz[..])
+            .read_to_end(&mut tar)
+            .unwrap();
+        assert_eq!(&tar[0..28], b"i2vm-export/compare_report.c");
+        assert_eq!(&tar[512..514], b"x\n");
+        assert!(!tar.windows(10).any(|w| w == b"secret.txt"));
         let head = get("HEAD / HTTP/1.1\r\n\r\n");
         assert!(head.starts_with("HTTP/1.1 200") && head.ends_with("\r\n\r\n"));
         std::fs::remove_dir_all(&dir).unwrap();

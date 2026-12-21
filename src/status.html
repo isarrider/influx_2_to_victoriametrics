@@ -132,6 +132,7 @@ footer { color: var(--ink2); font-size: 12px; margin-top: 16px; }
     <span class="controls">
       <label>refresh <select id="interval"><option value="1">1 s</option><option value="2">2 s</option><option value="5">5 s</option><option value="10">10 s</option><option value="30">30 s</option></select></label>
       <button id="pause" type="button">pause</button>
+      <a id="dlAll" href="download/i2vm-export.tar.gz" download title="reports, state.json, status.json, i2vm.log in one archive">⬇ download all</a>
       <select id="theme" aria-label="theme"><option value="auto">auto</option><option value="light">light</option><option value="dark">dark</option></select>
     </span>
   </header>
@@ -336,6 +337,8 @@ function render(d) {
   // banners: error, warnings
   let b = "";
   if (d.error) b += `<div class="banner err"><b>error</b>${esc(d.error)}</div>`;
+  if (d.finished_unix && d.source === "live")
+    b += `<div class="banner info"><b>done</b>The run has ended. Save the results before you stop i2vm: <a href="download/i2vm-export.tar.gz" download>⬇ everything as .tar.gz</a> (reports, state.json, status.json, i2vm.log) – or the single files in the log section.</div>`;
   for (const [t, w] of d.warnings || []) b += `<div class="banner"><b>note</b><span class="muted">${esc(t)}</span> ${esc(w)}</div>`;
   $("banners").innerHTML = b;
 
