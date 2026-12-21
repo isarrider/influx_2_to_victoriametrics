@@ -31,6 +31,8 @@ pub struct Location {
     pub db: String,
     /// retention policy folder to read; `None` = all (2.x: there is only `autogen`)
     pub rp: Option<String>,
+    /// read-ahead window of the native decoder in bytes (READ_AHEAD, 0 = off)
+    pub read_ahead: u64,
 }
 
 impl Location {
@@ -117,6 +119,7 @@ pub fn resolve(src: &mut SourceArgs) -> Result<Location> {
             wal_root: src.engine_path.join("wal"),
             db: id,
             rp: None,
+            read_ahead: src.read_ahead * 1024 * 1024,
         });
     }
     let dbs = dir_names(&src.data_path);
@@ -159,5 +162,6 @@ pub fn resolve(src: &mut SourceArgs) -> Result<Location> {
         wal_root: src.wal_path.clone(),
         db,
         rp: Some(rp),
+        read_ahead: src.read_ahead * 1024 * 1024,
     })
 }

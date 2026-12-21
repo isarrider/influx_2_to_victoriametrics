@@ -358,6 +358,7 @@ dependencies = [
  "csv",
  "ctrlc",
  "flate2",
+ "libc",
  "serde",
  "serde_json",
  "snap",

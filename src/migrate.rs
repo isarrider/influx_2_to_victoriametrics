@@ -125,13 +125,15 @@ pub fn run(
     let bucket_id = loc.describe();
     let (ntsm, nwal) = bucket.counts();
     log!(
-        "{bucket_id}: {ntsm} TSM files, {nwal} WAL segments ({}); {} .. {} per {}; check: {}; upload: {}",
+        "{bucket_id}: {ntsm} TSM files, {nwal} WAL segments ({}); {} .. {} per {}; check: {}; upload: {}{}; read-ahead: {}",
         dur(t0.elapsed()),
         rfc3339(start),
         rfc3339(end),
         enum_name(&win.chunk),
         enum_name(&cmp.check),
         enum_name(&vm.upload_compression),
+        if vm.pipeline { ", while decoding" } else { ", after each batch" },
+        if loc.read_ahead > 0 { format!("{} MiB", loc.read_ahead / (1024 * 1024)) } else { "off".into() },
     );
     // Only the files are read - InfluxDB does not need to run, and it is better if it does not.
     if let Some(age) = bucket
@@ -158,6 +160,7 @@ pub fn run(
             "wal": loc.wal_dir(),
             "tsm_files": ntsm,
             "wal_segments": nwal,
+            "read_ahead_mib": loc.read_ahead / (1024 * 1024),
         },
         "target": {
             "vm_url": without_userinfo(&vm.vm_url),

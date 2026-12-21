@@ -290,6 +290,7 @@ impl Bucket {
             n += stream_tsm(
                 idx,
                 blocks,
+                self.loc.read_ahead,
                 &tomb,
                 lo,
                 hi,
@@ -309,6 +310,107 @@ impl Bucket {
 }
 
 // =============================================================================================
+// read-ahead hints
+// =============================================================================================
+
+/// What the kernel is told about a file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Advice {
+    /// read front to back: larger kernel read-ahead for this handle
+    Sequential,
+    /// these bytes are needed soon: start reading them in the background
+    WillNeed,
+}
+
+/// `posix_fadvise` (Linux; a no-op elsewhere). Only a hint: errors are ignored.
+/// `len` 0 = to the end of the file.
+fn fadvise(f: &File, offset: u64, len: u64, advice: Advice) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let a = match advice {
+            Advice::Sequential => libc::POSIX_FADV_SEQUENTIAL,
+            Advice::WillNeed => libc::POSIX_FADV_WILLNEED,
+        };
+        // SAFETY: plain syscall on a valid open fd; it neither reads nor writes our memory
+        unsafe {
+            libc::posix_fadvise(f.as_raw_fd(), offset as libc::off_t, len as libc::off_t, a);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (f, offset, len, advice);
+}
+
+/// Gaps up to this size between needed blocks are read along (one larger read is cheaper
+/// than two small ones, especially on SD cards).
+const READ_AHEAD_MERGE_GAP: u64 = 64 * 1024;
+
+/// Keeps the kernel `window` bytes ahead of the decoder.
+///
+/// The SD card's own read-ahead (often 128 KiB) only helps a strictly sequential reader; the
+/// decoder reads exactly the blocks a chunk needs, which can skip parts of a file (other
+/// months, deleted keys). Here the needed byte ranges are known from the index, so the kernel
+/// is told precisely what comes next: it reads those ranges in the background while the
+/// decoder works on the current block. Ranges are only requested when less than half the
+/// window is left, so there are few syscalls; RAM use is the window per reader (the page
+/// cache can drop these pages again at any time).
+pub(crate) struct ReadAhead {
+    /// needed byte ranges (offset, len) in read order, small gaps merged
+    ranges: Vec<(u64, u64)>,
+    /// next range to hint
+    next: usize,
+    /// bytes hinted so far / bytes read so far
+    hinted: u64,
+    read: u64,
+    window: u64,
+}
+
+impl ReadAhead {
+    fn new(needed: &[(Vec<u8>, Vec<BlockEntry>)], window: u64) -> ReadAhead {
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        if window > 0 {
+            for b in needed.iter().flat_map(|(_, bl)| bl.iter()) {
+                match ranges.last_mut() {
+                    // continues the previous range (gap small and forward)
+                    Some((off, len))
+                        if b.offset >= *off + *len
+                            && b.offset - (*off + *len) <= READ_AHEAD_MERGE_GAP =>
+                    {
+                        *len = b.offset + b.size as u64 - *off;
+                    }
+                    _ => ranges.push((b.offset, b.size as u64)),
+                }
+            }
+        }
+        ReadAhead {
+            ranges,
+            next: 0,
+            hinted: 0,
+            read: 0,
+            window,
+        }
+    }
+
+    /// Call before reading a block of `size` bytes.
+    fn before_read(&mut self, f: &File, size: u64) {
+        self.read += size;
+        if self.window == 0 || self.next >= self.ranges.len() {
+            return;
+        }
+        // refill when less than half a window is hinted ahead of the read position
+        if self.hinted >= self.read + self.window / 2 {
+            return;
+        }
+        while self.next < self.ranges.len() && self.hinted < self.read + self.window {
+            let (off, len) = self.ranges[self.next];
+            fadvise(f, off, len, Advice::WillNeed);
+            self.hinted += len;
+            self.next += 1;
+        }
+    }
+}
+
+// =============================================================================================
 // TSM files
 // =============================================================================================
 
@@ -323,6 +425,7 @@ fn is_deleted(ts: &Option<&Vec<(i64, i64)>>, t: i64) -> bool {
 fn stream_tsm(
     idx: File,
     mut file: File,
+    read_ahead: u64,
     tombstones: &Tombstones,
     lo: i64,
     hi: i64,
@@ -331,16 +434,37 @@ fn stream_tsm(
     line: &mut Vec<u8>,
     emit: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<u64> {
-    let mut block = Vec::new();
-    let mut n = 0u64;
+    // 1. the index: which blocks of which keys the chunk needs (read sequentially; only the
+    //    needed entries are kept, so memory is a small part of the index)
+    fadvise(&idx, 0, 0, Advice::Sequential);
+    let mut needed: Vec<(Vec<u8>, Vec<BlockEntry>)> = Vec::new();
     tsm::read_index_from(idx, |key, _typ, blocks: &[BlockEntry]| {
         let deleted = tombstones.get(key);
         // a key deleted completely (MinInt64..MaxInt64) is skipped without reading any block
         if deleted.is_some_and(|r| r.iter().any(|(a, b)| *a == i64::MIN && *b == i64::MAX)) {
             return Ok(());
         }
+        let bl: Vec<BlockEntry> = blocks
+            .iter()
+            .filter(|b| b.max >= lo && b.min <= hi)
+            .copied()
+            .collect();
+        if !bl.is_empty() {
+            needed.push((key.to_vec(), bl));
+        }
+        Ok(())
+    })?;
+
+    // 2. the blocks, in index order (= file order, and the same line order as before, which
+    //    the exact resume relies on), with read-ahead hints a window ahead
+    let mut ra = ReadAhead::new(&needed, read_ahead);
+    let mut block = Vec::new();
+    let mut n = 0u64;
+    for (key, blocks) in &needed {
+        let deleted = tombstones.get(key.as_slice());
         let (series, field) = tsmdec::split_key(key);
-        for b in blocks.iter().filter(|b| b.max >= lo && b.min <= hi) {
+        for b in blocks {
+            ra.before_read(&file, b.size as u64);
             block.resize(b.size as usize, 0);
             file.seek(SeekFrom::Start(b.offset))?;
             file.read_exact(&mut block).context("block truncated")?;
@@ -357,8 +481,7 @@ fn stream_tsm(
                 Ok(())
             })?;
         }
-        Ok(())
-    })?;
+    }
     Ok(n)
 }
 
@@ -460,6 +583,7 @@ fn stream_wal(
     line: &mut Vec<u8>,
     emit: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<u64> {
+    fadvise(&file, 0, 0, Advice::Sequential); // WAL segments are read front to back
     let mut rd = BufReader::new(file);
     let mut n = 0u64;
     let mut comp = Vec::new();
@@ -545,6 +669,7 @@ mod tests {
             wal_root: root.join("wal"),
             db: "b1".into(),
             rp: None,
+            read_ahead: 1 << 20,
         }
     }
 
@@ -589,6 +714,45 @@ mod tests {
         }
         out.extend_from_slice(&index_start.to_be_bytes());
         out
+    }
+
+    #[test]
+    fn read_ahead_merges_small_gaps_and_stays_a_window_ahead() {
+        let be = |offset, size| BlockEntry {
+            min: 0,
+            max: 0,
+            offset,
+            size,
+        };
+        let needed = vec![
+            (b"a".to_vec(), vec![be(5, 100), be(105, 100)]), // contiguous
+            (b"b".to_vec(), vec![be(10_205, 100)]),          // 10 KB gap: merged
+            (b"c".to_vec(), vec![be(1_000_000, 50), be(2_000_000, 50)]), // big gaps: separate
+        ];
+        let ra = ReadAhead::new(&needed, 1000);
+        assert_eq!(
+            ra.ranges,
+            vec![(5, 10_300), (1_000_000, 50), (2_000_000, 50)]
+        );
+        // off: no ranges, no hints
+        assert!(ReadAhead::new(&needed, 0).ranges.is_empty());
+        // window logic: hints only when less than half a window is left
+        let mut ra = ReadAhead {
+            ranges: vec![(0, 100); 50],
+            next: 0,
+            hinted: 0,
+            read: 0,
+            window: 1000,
+        };
+        let f = File::open("/dev/null").unwrap();
+        ra.before_read(&f, 100);
+        assert_eq!((ra.next, ra.hinted), (11, 1100)); // read 100 + window 1000
+        ra.before_read(&f, 100); // 900 ahead: nothing to do
+        assert_eq!(ra.next, 11);
+        for _ in 0..5 {
+            ra.before_read(&f, 100);
+        }
+        assert!(ra.hinted >= ra.read + 500);
     }
 
     #[test]

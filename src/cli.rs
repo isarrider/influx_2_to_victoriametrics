@@ -235,6 +235,10 @@ pub struct SourceArgs {
     /// InfluxDB 2.x engine dir (mount it read-only)
     #[arg(long, env = "ENGINE_PATH", default_value = "/var/lib/influxdb2/engine")]
     pub engine_path: PathBuf,
+    /// Read-ahead in MiB: the decoder tells the kernel which TSM bytes it needs next, so the
+    /// disk (SD card) reads them in the background while it decodes. 0 = off
+    #[arg(long, env = "READ_AHEAD", default_value_t = 8)]
+    pub read_ahead: u64,
     /// InfluxDB 1.x data dir (mount /var/lib/influxdb read-only)
     #[arg(long, env = "DATA_PATH", default_value = "/var/lib/influxdb/data")]
     pub data_path: PathBuf,
