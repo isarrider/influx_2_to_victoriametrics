@@ -111,7 +111,8 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 | `MATCH` | `{db="<VM_DB>"}` | Series selector for the VM side |
 | `REL_TOL` | `1e-9` | Relative tolerance for comparing sums |
 | `NO_COMPARE` | `false` | Same as `CHECK=off` for `migrate` |
-| `EXPORT_DIR` | `/export` | Where chunk files, `state.json` and the report go |
+| `EXPORT_DIR` | `/export` | Where chunk files, `state.json`, the reports and `i2vm.log` go |
+| `LOG_FILE` | `<EXPORT_DIR>/i2vm.log` | Copy of the log, appended per run; `off` disables it |
 
 ## Progress, times and summary
 
@@ -131,6 +132,8 @@ While `migrate` runs, a progress line appears every 15 seconds, and every chunk 
 | total ETA | throughput of the run so far (estimated TSM bytes per second, import + check) applied to the chunks still to do |
 
 The estimated TSM bytes of a chunk are each file's size times the share of its time range that overlaps the chunk: good for an ETA, not exact.
+
+Everything logged also goes to **`i2vm.log` in the export folder**, appended with a timestamp per line and a separator line per run, so the history survives `docker run --rm`. `LOG_FILE=/path/x.log` puts it elsewhere, `LOG_FILE=off` disables it.
 
 Times are wall-clock in the container's time zone. For local time, pass `-e TZ=Europe/Berlin -v /etc/localtime:/etc/localtime:ro`; otherwise UTC. Every chunk's start, end, import and check time is also stored in `state.json` and shown in the HTML report.
 
@@ -292,7 +295,7 @@ Its output is **identical to `influxd inspect export-lp`**, byte for byte, which
 
 ## Upgrading from 1.1
 
-* New: `UPLOAD_COMPRESSION=zstd`, progress lines with ETAs, start/end/duration per chunk (log, `state.json`, HTML), summary at the end, and a note when InfluxDB seems to be running. Nothing else changes.
+* New: `UPLOAD_COMPRESSION=zstd`, progress lines with ETAs, start/end/duration per chunk (log, `state.json`, HTML), summary at the end, a note when InfluxDB seems to be running, and the log file `i2vm.log` in the export folder. Nothing else changes.
 
 ## Upgrading from 0.x (Python)
 
