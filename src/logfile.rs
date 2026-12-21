@@ -7,12 +7,24 @@
 //!
 //! `LOG_FILE=off` disables the file, `LOG_FILE=/path/x.log` puts it elsewhere.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
 
 static FILE: Mutex<Option<File>> = Mutex::new(None);
+
+/// The last log lines, for the live progress page (kept even with LOG_FILE=off).
+static TAIL: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+const TAIL_LINES: usize = 40;
+
+/// The last log lines (oldest first), with timestamps.
+pub fn tail() -> Vec<String> {
+    TAIL.lock()
+        .map(|t| t.iter().cloned().collect())
+        .unwrap_or_default()
+}
 
 /// Open (append) the log file and write the run separator.
 pub fn init(path: &Path, header: &str) -> std::io::Result<()> {
@@ -27,6 +39,12 @@ pub fn init(path: &Path, header: &str) -> std::io::Result<()> {
 
 /// Append one log line (no-op before `init` or with `LOG_FILE=off`).
 pub fn write(line: &str) {
+    if let Ok(mut t) = TAIL.lock() {
+        if t.len() >= TAIL_LINES {
+            t.pop_front();
+        }
+        t.push_back(format!("{} {line}", crate::progress::now_wall()));
+    }
     if let Ok(mut g) = FILE.lock() {
         if let Some(f) = g.as_mut() {
             // a full disk must not stop the migration: errors are ignored here

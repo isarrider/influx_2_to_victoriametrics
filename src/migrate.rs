@@ -33,6 +33,7 @@ use crate::export::window;
 use crate::import::{self, Batcher};
 use crate::influx;
 use crate::inspect::human_bytes;
+use crate::live::{self, Page};
 use crate::native::Bucket;
 use crate::progress::{count, dur, eta, now_wall, opt_dur, Throttle};
 use crate::state::State;
@@ -133,10 +134,28 @@ pub fn run(
     let total_est: u64 = todo_est.iter().sum();
     let vm_size0 = import::vm_storage_bytes(vm);
 
+    let title = format!(
+        "bucket {bucket_id} · {} .. {}",
+        rfc3339(start),
+        rfc3339(end)
+    );
+    let dir = common.export_dir.clone();
+    let page = |activity: &str| -> Page {
+        Page {
+            title: &title,
+            phase: "running",
+            running: true,
+            activity: activity.to_owned(),
+            summary: None,
+        }
+    };
+    live::write(&dir, st, &all, None, &page("starting"));
+
     let mut tot = Totals::default();
     let mut est_done = 0u64; // estimated TSM bytes of the chunks finished in this run
     let mut work_time = Duration::ZERO; // time spent on those chunks (import + check)
     let mut report: Option<Report> = None;
+    let mut stopped_at: Option<String> = None;
 
     for (i, c) in all.iter().enumerate() {
         let cs = st.chunk(&c.label).clone();
@@ -192,7 +211,7 @@ pub fn run(
                     // rest of the import, plus the check (estimated from the ratio so far)
                     let chunk_left =
                         eta(el, part, 1.0).map(|d| d + el.mul_f64(check_ratio / part.max(0.01)));
-                    log!(
+                    let line = format!(
                         "  {} import {:>3.0}% · {} lines · {}/s · chunk ETA {} · total ETA {}",
                         c.label,
                         part * 100.0,
@@ -201,6 +220,8 @@ pub fn run(
                         opt_dur(chunk_left),
                         opt_dur(total_eta(part * import_share, chunk_t0.elapsed())),
                     );
+                    log!("{line}");
+                    live::write(&dir, st, &all, Some(&c.label), &page(line.trim()));
                 }
                 Ok(())
             })?;
@@ -264,7 +285,7 @@ pub fn run(
                     if thr.ready() {
                         let part = (seen as f64 / imported_lines.max(1) as f64).min(0.99);
                         let el = t.elapsed();
-                        log!(
+                        let line = format!(
                             "  {} check  {:>3.0}% · {} lines · {}/s · chunk ETA {} · total ETA {}",
                             c.label,
                             part * 100.0,
@@ -276,6 +297,8 @@ pub fn run(
                                 chunk_t0.elapsed()
                             )),
                         );
+                        log!("{line}");
+                        live::write(&dir, st, &all, Some(&c.label), &page(line.trim()));
                     }
                 },
             )?;
@@ -319,9 +342,17 @@ pub fn run(
                 format!(" via {check_via}")
             },
         );
+        live::write(
+            &dir,
+            st,
+            &all,
+            None,
+            &page(&format!("{} done in {}", c.label, dur(chunk_took))),
+        );
 
         // 3. stop at the first chunk with differences
         if !ok {
+            stopped_at = Some(c.label.clone());
             log!("stopping at {} - see the report; fix the cause and run again (imported chunks are not imported twice)", c.label);
             break;
         }
@@ -351,6 +382,25 @@ pub fn run(
     for (k, v) in &rows {
         log!("  {k:<w$}  {v}");
     }
+
+    // final page: no reload any more
+    let phase = match &stopped_at {
+        Some(l) => format!("stopped: differences in {l}"),
+        None => "finished".to_owned(),
+    };
+    live::write(
+        &dir,
+        st,
+        &all,
+        None,
+        &Page {
+            title: &title,
+            phase: &phase,
+            running: false,
+            activity: "see the summary below".into(),
+            summary: Some(&rows),
+        },
+    );
 
     match report {
         Some(r) => r.finish(Some(&rows)),

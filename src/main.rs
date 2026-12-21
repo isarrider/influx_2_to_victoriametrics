@@ -28,6 +28,7 @@
 //! * [`migrate`]    - the native `migrate` flow (per chunk: import, then check)
 //! * [`progress`]   - durations, rates and ETAs for the log
 //! * [`logfile`]    - copy of the log in `<export dir>/i2vm.log`
+//! * [`live`]       - live status page `<export dir>/progress.html`
 //! * [`inspect`]    - the `inspect` command
 //! * [`export`]     - the `export` command
 //! * [`import`]     - the `import` command and the VictoriaMetrics flush
@@ -54,6 +55,7 @@ mod import;
 mod influx;
 mod inspect;
 mod lineproto;
+mod live;
 mod logfile;
 mod migrate;
 mod native;
