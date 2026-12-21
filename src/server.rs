@@ -1,6 +1,6 @@
 //! Read-only status web server.
 //!
-//! Started by `migrate` (port `STATUS_PORT`, default 8080, `0` = off) and by `i2vm serve`.
+//! Started by `migrate` (port `STATUS_PORT`, default 4444, `0` = off) and by `i2vm serve`.
 //! Plain HTTP/1.1 on std's `TcpListener`, one short-lived thread per request, no dependencies.
 //! Only GET and HEAD; nothing on the page can change the migration.
 //!

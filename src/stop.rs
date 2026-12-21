@@ -43,9 +43,7 @@ pub fn install() {
             eprintln!("[i2vm] second stop request - exiting now");
             std::process::exit(130);
         }
-        eprintln!(
-            "[i2vm] stop requested - finishing the current batch (Ctrl+C again to exit at once)"
-        );
+        eprintln!("[i2vm] stop requested - ending cleanly (Ctrl+C again to exit at once)");
     });
     if let Err(e) = res {
         eprintln!("[i2vm] note: cannot install the stop handler: {e}");

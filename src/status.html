@@ -130,7 +130,7 @@ footer { color: var(--ink2); font-size: 12px; margin-top: 16px; }
     <span class="spacer"></span>
     <span class="live" id="live">connecting…</span>
     <span class="controls">
-      <label>refresh <select id="interval"><option value="2">2 s</option><option value="5">5 s</option><option value="10">10 s</option><option value="30">30 s</option></select></label>
+      <label>refresh <select id="interval"><option value="1">1 s</option><option value="2">2 s</option><option value="5">5 s</option><option value="10">10 s</option><option value="30">30 s</option></select></label>
       <button id="pause" type="button">pause</button>
       <select id="theme" aria-label="theme"><option value="auto">auto</option><option value="light">light</option><option value="dark">dark</option></select>
     </span>
@@ -266,7 +266,7 @@ const root = document.documentElement;
 function applyTheme(v) { if (v === "auto") root.removeAttribute("data-theme"); else root.setAttribute("data-theme", v); }
 $("theme").value = store.get("theme", "auto"); applyTheme($("theme").value);
 $("theme").onchange = (e) => { store.set("theme", e.target.value); applyTheme(e.target.value); render(last); };
-$("interval").value = store.get("interval", "2");
+$("interval").value = store.get("interval", "1");
 $("interval").onchange = (e) => { store.set("interval", e.target.value); schedule(0); };
 let paused = false;
 $("pause").onclick = () => { paused = !paused; $("pause").textContent = paused ? "resume" : "pause"; if (!paused) schedule(0); };

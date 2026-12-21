@@ -26,13 +26,13 @@ use crate::state::{ChunkState, State};
 use crate::timeutil::{rfc3339, ChunkSpan};
 
 /// How often the sampler takes a sample (rates, CPU, memory).
-pub const SAMPLE_EVERY: Duration = Duration::from_secs(2);
+pub const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 /// How often `status.json` is written (for `i2vm serve` and after the run).
 const FILE_EVERY: Duration = Duration::from_secs(10);
 /// How often the VictoriaMetrics storage size is polled.
 const VM_SIZE_EVERY: Duration = Duration::from_secs(30);
 /// Samples kept; when full, every second one is dropped and the interval doubles, so the whole
-/// run always fits (2 s resolution for the first 4 hours, then coarser).
+/// run always fits (1 s resolution for the first 2 hours, then 2 s, 4 s, ...).
 const HISTORY_MAX: usize = 7200;
 /// Samples sent per snapshot (downsampled from the history).
 const HISTORY_SENT: usize = 600;

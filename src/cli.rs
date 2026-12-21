@@ -24,7 +24,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
         import   POST the exported line protocol to VictoriaMetrics /write (batched, retries)\n\
         compare  per chunk and series: point count, value sum, first/last timestamp\n\
         migrate  import + check chunk by chunk (default command of the Docker image),\n\
-                 with a live status page on STATUS_PORT (default 8080)\n\
+                 with a live status page on STATUS_PORT (default 4444)\n\
         serve    the status page for an export folder (another or a finished run)\n\n\
         Every option can also be given as an environment variable (shown as [env: ...]).\n\
         Progress is kept in <export-dir>/state.json, so an interrupted run resumes where it\n\
@@ -158,13 +158,14 @@ fn nonempty(v: &Option<String>) -> Option<&str> {
 #[command(next_help_heading = "Status page")]
 pub struct StatusArgs {
     /// Port of the read-only status page (migrate, serve); 0 = no page
-    #[arg(long, env = "STATUS_PORT", default_value_t = 8080)]
+    #[arg(long, env = "STATUS_PORT", default_value_t = 4444)]
     pub status_port: u16,
     /// Address the status page listens on (127.0.0.1 = this machine only)
     #[arg(long, env = "STATUS_BIND", default_value = "0.0.0.0")]
     pub status_bind: String,
     /// migrate: keep serving the page after the run ended, until Ctrl+C / docker stop
-    #[arg(long, env = "STATUS_KEEP")]
+    /// (so the results can still be read and downloaded); false = exit right after the run
+    #[arg(long, env = "STATUS_KEEP", default_value_t = true, action = clap::ArgAction::Set)]
     pub status_keep: bool,
 }
 
