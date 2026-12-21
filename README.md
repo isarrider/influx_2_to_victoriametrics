@@ -28,11 +28,11 @@ docker run --rm --network <your-docker-network> \
   -e END=2026-11-01T00:00:00Z \
   -e VM_URL=http://victoriametrics:8428 \
   -e VM_DB=home_assistant \
-  -p 8080:8080 \
+  -p 4444:4444 \
   ghcr.io/isarrider/influx_2_to_victoriametrics:latest
 ```
 
-* Open `http://<host>:8080/` for the live [status page](#status-page).
+* Open `http://<host>:4444/` for the live [status page](#status-page). It stays up after the run until you press Ctrl+C (or `docker stop`), so you can read and download the results.
 * `influxdb2-data` is InfluxDB's data volume (or a host path such as `/srv/influxdb2:/var/lib/influxdb2:ro`). Always mount it **read-only**.
 * The default command is `migrate`. Other commands: `inspect`, `plan`, `export` (write `.lp.gz` files), `import` (send them), `compare` (check again), `serve` (status page of an export folder).
 * When it finishes, `./export` holds `state.json`, `status.json`, `compare_report.csv` and `compare_report.html`. Nothing else, because the native flow writes no data files.
@@ -198,9 +198,9 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 | `SAMPLE_HOURS` | `24` | `plan`: hours of the newest data in the window to sample |
 | `LOG_FILE` | `<EXPORT_DIR>/i2vm.log` | Copy of the log, appended per run; `off` disables it |
 | **Status page** | | |
-| `STATUS_PORT` | `8080` | Port of the read-only [status page](#status-page) (`migrate`, `serve`); `0` = off |
+| `STATUS_PORT` | `4444` | Port of the read-only [status page](#status-page) (`migrate`, `serve`); `0` = off |
 | `STATUS_BIND` | `0.0.0.0` | Address it listens on; `127.0.0.1` = this machine only |
-| `STATUS_KEEP` | `false` | `migrate`: keep serving the page after the run, until Ctrl+C / `docker stop` |
+| `STATUS_KEEP` | `true` | `migrate`: keep serving the page after the run, until Ctrl+C / `docker stop`. `false`: exit right after the run (scripts, cron) |
 
 ## Progress, times and summary
 
@@ -223,14 +223,14 @@ The estimated TSM bytes of a chunk are each file's size times the share of its t
 
 ### Status page
 
-`migrate` serves a **read-only status page** on port 8080 (`STATUS_PORT`). Publish the port and open it in a browser:
+`migrate` serves a **read-only status page** on port 4444 (`STATUS_PORT`). Publish the port and open it in a browser:
 
 ```bash
-docker run --rm -p 8080:8080 ... ghcr.io/isarrider/influx_2_to_victoriametrics:latest
-# open http://<host>:8080/
+docker run --rm -it -p 4444:4444 ... ghcr.io/isarrider/influx_2_to_victoriametrics:latest
+# open http://<host>:4444/
 ```
 
-It updates itself every 2 seconds (adjustable on the page) and shows:
+It updates itself every second (adjustable on the page; i2vm samples once a second) and shows:
 
 | Section | Content |
 |---|---|
@@ -244,20 +244,22 @@ It updates itself every 2 seconds (adjustable on the page) and shows:
 | Resources | i2vm and the exporter it started (CPU, RSS, threads, bytes read from disk / in total), load, memory, page cache, swap |
 | Configuration | every setting of the run - never passwords or tokens |
 | Log | the most recent lines (filter, follow, progress lines on/off), the last 5000 on request, and links to the reports, `state.json`, `status.json` and `i2vm.log` |
+| ⬇ download all | every file above in one `i2vm-export.tar.gz` (opens with `tar xzf`, 7-Zip, or Windows Explorer) |
 
 Details:
 
 * **Read-only**: only GET and HEAD; nothing on the page can change the migration. Only the files listed above are downloadable. Bind it to one interface with `STATUS_BIND` (e.g. `127.0.0.1` behind a reverse proxy; relative URLs, so a sub-path works), or switch it off with `STATUS_PORT=0`. There is no login: series names and paths are visible to whoever reaches the port.
-* The page ends with the process. **`STATUS_KEEP=true`** keeps serving it after the run until Ctrl+C / `docker stop` (exit code stays that of the run).
+* **The page stays after the run** (`STATUS_KEEP=true`, the default) until Ctrl+C / `docker stop`; the exit code is still that of the run (0 all OK, 1 differences or error, 130 stopped during the run). For scripts and cron jobs set `STATUS_KEEP=false`.
+* **Do I still need the export volume?** For one run straight through: no - without `-v …:/export` Docker keeps the folder in an anonymous volume, and with the page staying open you download everything with ⬇ before pressing Ctrl+C. **Keep the volume** if you may stop and resume (the resume point lives in `state.json`), want `i2vm.log` across runs, or want `serve` later: with `--rm`, the anonymous volume is deleted with the container.
 * **`i2vm serve`** shows the page for an export folder - a run in another container, or a finished one. It reads `status.json`, which `migrate` writes every 10 s and at the end, and changes nothing in the folder:
 
   ```bash
-  docker run --rm -p 8080:8080 -v i2vm-vbus-all:/export:ro \
+  docker run --rm -p 4444:4444 -v i2vm-vbus-all:/export:ro \
     ghcr.io/isarrider/influx_2_to_victoriametrics:latest serve
   ```
 
   For export folders from before 1.5 (no `status.json`) it shows the chunk table from `state.json`.
-* Raw data: `http://<host>:8080/api/status` (JSON, everything the page shows), `/api/log?n=500`, `/files/<name>`, `/healthz`.
+* Raw data: `http://<host>:4444/api/status` (JSON, everything the page shows), `/api/log?n=500`, `/files/<name>`, `/download/i2vm-export.tar.gz`, `/healthz`.
 * Process and memory values come from Linux `/proc`; CPU and "from disk" cover i2vm and the `influxd` / `influx_inspect` it started, not other processes.
 * If the port is taken, the migration runs anyway and logs a note.
 
@@ -442,7 +444,8 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 
 ## Upgrading from 1.4
 
-* New: the live [status page](#status-page) on port 8080 (`STATUS_PORT`, `STATUS_BIND`, `STATUS_KEEP`), `i2vm serve`, and `status.json` in the export folder. Add `-p 8080:8080` to see it; nothing else changes.
+* New: the live [status page](#status-page) on port 4444 (`STATUS_PORT`, `STATUS_BIND`, `STATUS_KEEP`), `i2vm serve`, and `status.json` in the export folder. Add `-p 4444:4444` to see it.
+* **Changed: `migrate` no longer exits by itself** when the run is over - the page stays until Ctrl+C / `docker stop`. Scripts and cron jobs need `STATUS_KEEP=false`.
 
 ## Upgrading from 1.3
 
@@ -503,7 +506,7 @@ On every push:
   * `inspect` must list database / retention policy with the right time range; `DATABASE` alone must be refused because of the two retention policies
   * `migrate` **stopped after 5000 lines** (test knob `I2VM_TEST_STOP_AFTER_LINES`) must exit with 130 and store `partial_lines`; the next run must continue with line 5001, check via `influx_inspect` **in parallel**, and every series must be `OK`
   * `compare` must work from `state.json` alone; **offline** with InfluxDB stopped and the sequential native check → every series `OK`
-  * **status page**: `migrate` with `STATUS_KEEP=true` and the port published; `api/status` must report `finished`, every chunk `OK`, totals, configuration, summary, samples and process data; the page and the report download must work, `../` and POST must be refused; `docker stop` must end it with exit code 0, and `status.json` must say `finished`
+  * **status page**: `migrate` with the defaults (port 4444, `STATUS_KEEP=true`) and the port published; `api/status` must report `finished`, every chunk `OK`, totals, configuration, summary, samples and process data; the page, the report download and the `.tar.gz` bundle (state, status, reports, log) must work, `../` and POST must be refused; `docker stop` must end it with exit code 0, and `status.json` must say `finished`
   * **`i2vm serve`** on the finished folder mounted read-only must serve the same run from `status.json`
 * The 2.x test also runs the parallel check (it's the default).
 
