@@ -1,20 +1,20 @@
 # influx_2_to_victoriametrics
 
-Migrate historical data from **InfluxDB 2.x** to **VictoriaMetrics**, and **verify it series by series** afterwards.
+Migrate historical data from **InfluxDB 2.x or 1.x** to **VictoriaMetrics**, and **verify it series by series** afterwards.
 
-`vmctl` only supports InfluxDB 1.x, and the existing InfluxDB 2.x scripts query through Flux and rebuild the line protocol themselves, which goes wrong with string fields, escaping and series that have different tag sets. This tool reads InfluxDB's files directly instead. `migrate` works chunk by chunk (a month by default):
+`vmctl` only supports InfluxDB 1.x (through its query API), and the existing InfluxDB 2.x scripts query through Flux and rebuild the line protocol themselves, which goes wrong with string fields, escaping and series that have different tag sets. This tool reads InfluxDB's files directly instead - both versions use the same storage engine - so it works without a running InfluxDB. `migrate` works chunk by chunk (a month by default):
 
 1. **import**: i2vm's own decoder reads the TSM files (plus WAL and tombstones) and streams the points as line protocol straight to VictoriaMetrics' `/write`. That's the same endpoint your live writers use, so backfilled and live series get identical names and labels. No temp files, batched, with retries.
-2. **check**: for every series of the chunk, it compares the **point count, value sum, first and last timestamp** in VictoriaMetrics (`/api/v1/export`) against **`influxd inspect export-lp`**, InfluxDB's own exporter, streamed. Because the reference is independent code, both a decoder bug and a lost import would show up.
+2. **check**: for every series of the chunk, it compares the **point count, value sum, first and last timestamp** in VictoriaMetrics (`/api/v1/export`) against InfluxDB's own exporter, streamed: **`influxd inspect export-lp`** (2.x) or **`influx_inspect export`** (1.x). Because the reference is independent code, both a decoder bug and a lost import would show up. The reference is read **while the chunk is imported**, so the disk serves each block once (see [Speed](#speed)).
 3. **stop**: the first chunk with differences stops the run (exit code 1). The CSV report and a static HTML page show what differs.
 
-Plus **inspect**: lists the buckets in a data directory with size and time range, read straight from the TSM files, so it works without a running InfluxDB.
+Plus **inspect**: lists the buckets (2.x) or databases and retention policies (1.x) in a data directory with size and time range, read straight from the TSM files, so it works without a running InfluxDB.
 
-Progress is kept in `state.json`: an interrupted run resumes where it stopped, and a chunk is never imported twice.
+Progress is kept in `state.json`: an interrupted run resumes where it stopped, and a chunk is never imported twice. **Ctrl+C or `docker stop` end it cleanly**, and the next run continues with the exact next line (see [Stopping and resuming](#stopping-and-resuming)).
 
 The 1.0 flow (export to `.lp.gz` files with `influxd`, then import, then compare) is still there with `DECODER=influxd`.
 
-Everything runs in one Docker image based on the official `influxdb:2-alpine` image. The tool itself is a single static Rust binary (`i2vm`, a few MB), so it needs little memory and CPU even on a small SBC (see [Resources](#resources)).
+Everything runs in one Docker image based on the official `influxdb:2-alpine` image, plus `influx_inspect` from the official `influxdb:1.11-alpine` image. The tool itself is a single static Rust binary (`i2vm`, a few MB), so it needs little memory and CPU even on a small SBC (see [Resources](#resources)).
 
 ## Quick start
 
@@ -61,6 +61,45 @@ Suggested settings for the largest bucket:
 * If the directory has a different layout, point `ENGINE_PATH` directly at the `engine` folder.
 
 A compose example is in [`docker-compose.example.yml`](docker-compose.example.yml).
+
+## InfluxDB 1.x
+
+Mount the 1.x data directory (the one containing `data/`, `wal/` and `meta/`, usually `/var/lib/influxdb`) read-only at `/var/lib/influxdb` and name the database. i2vm detects the version from what is mounted (`INFLUX_VERSION=auto`):
+
+```bash
+docker run --rm -v influxdb-data:/var/lib/influxdb:ro \
+  ghcr.io/isarrider/influx_2_to_victoriametrics:latest inspect
+```
+
+```
+InfluxDB 1.x data: /var/lib/influxdb/data  WAL: /var/lib/influxdb/wal
+
+DATABASE   RETENTION_POLICY  SIZE     WAL     SERIES*FIELDS  FIRST                 LAST
+home       autogen           31.0 MB  1.2 MB  9              2024-01-01T00:00:00Z  2024-03-31T23:45:00Z
+_internal  monitor           4.1 MB   0 B     212            2024-03-25T00:00:00Z  2024-03-31T23:50:00Z
+
+Suggested settings for the largest database:
+  DATABASE=home
+  START=2024-01-01T00:00:00Z   (also detected automatically when START is empty)
+  VM_DB=home   (optional: the db label InfluxDB 1.x clients usually set)
+```
+
+```bash
+docker run --rm --network <your-docker-network> \
+  -v influxdb-data:/var/lib/influxdb:ro \
+  -v "$PWD/export:/export" \
+  -e DATABASE=home \
+  -e END=2026-11-01T00:00:00Z \
+  -e VM_URL=http://victoriametrics:8428 \
+  -e VM_DB=home \
+  ghcr.io/isarrider/influx_2_to_victoriametrics:latest
+```
+
+* No API, no credentials: in 1.x the database and retention-policy names are the folder names, so everything works offline.
+* `RETENTION_POLICY` is only needed when the database has more than one. Migrate them one after the other, each with its own export folder - points of the same series in two retention policies (e.g. raw data and a downsampled copy) would otherwise land in the same VictoriaMetrics series.
+* `VM_DB`: Telegraf, Home Assistant and other 1.x clients writing to VictoriaMetrics usually send `?db=<database>`, so VM adds `db="<database>"`. Check your live series (see [Before you start](#before-you-start)) or run `plan`.
+* The check uses `influx_inspect export` (in the image). Data directories with a different layout: set `DATA_PATH` and `WAL_PATH`.
+* `_internal` is InfluxDB's own monitoring database; you normally don't migrate it.
 
 ## Plan first: how is this data already in VictoriaMetrics?
 
@@ -120,10 +159,17 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 |---|---|---|
 | **Source** | | |
 | `DECODER` | `native` | `native`: i2vm's decoder streams to VM (no temp files). `influxd`: the 1.0 flow with `.lp.gz` files |
-| `ENGINE_PATH` | `/var/lib/influxdb2/engine` | InfluxDB engine directory |
+| `INFLUX_VERSION` | `auto` | `auto`: 2.x if `ENGINE_PATH/data` exists, else 1.x if `DATA_PATH` exists. Or `1` / `2` |
+| *2.x* | | |
+| `ENGINE_PATH` | `/var/lib/influxdb2/engine` | InfluxDB 2 engine directory |
 | `BUCKET_ID` | – | Bucket ID. Either this… |
 | `BUCKET` | – | …or the bucket name, resolved via the API (needs `INFLUX_URL` + `INFLUX_TOKEN`) |
 | `INFLUX_URL` / `INFLUX_TOKEN` / `INFLUX_ORG` | – | Only needed for `BUCKET` (name lookup), bucket names in `inspect`, and the START fallback |
+| *1.x* | | |
+| `DATA_PATH` | `/var/lib/influxdb/data` | InfluxDB 1.x data directory (one folder per database) |
+| `WAL_PATH` | `/var/lib/influxdb/wal` | InfluxDB 1.x WAL directory |
+| `DATABASE` | – | Database to migrate (required for 1.x) |
+| `RETENTION_POLICY` | the only one | Required when the database has several |
 | **Time window** | | |
 | `START` | oldest point | RFC3339. Empty = oldest point from the TSM files (offline); if those have no data yet, ask the InfluxDB API |
 | `END` | `now` | RFC3339, exclusive. Set it to your cut-over time |
@@ -136,7 +182,8 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 | `BATCH_BYTES` | `8388608` | Uncompressed bytes per `/write` request |
 | `UPLOAD_COMPRESSION` | `gzip` | `gzip`: works with every VM. `zstd`: less CPU and fewer bytes than gzip, needs a recent VM with zstd ingestion. `none`: least CPU, most bytes (fine on a LAN) |
 | **Check / compare** | | |
-| `CHECK` | `influxd` | Reference for the check: `influxd` (independent, needs `influxd`, which is in the image), `native` (our decoder again: catches import losses only), `off` |
+| `CHECK` | `influxd` | Reference for the check: `influxd` (independent: InfluxDB's own exporter, `influxd inspect export-lp` for 2.x or `influx_inspect export` for 1.x, both in the image), `native` (our decoder again: catches import losses only), `off` |
+| `PARALLEL_CHECK` | `true` | `migrate`: read the check's reference while the chunk is imported (one more CPU core, the disk reads each block once). `false`: one after the other, e.g. on a single-core board |
 | `DB_LABEL` | `db` | VM `-influxDBLabel` |
 | `SEPARATOR` | `_` | VM `-influxMeasurementFieldSeparator` |
 | `SKIP_MEASUREMENT` | `false` | VM runs with `-influxSkipMeasurement` |
@@ -256,6 +303,21 @@ Graphs can look different from InfluxDB even with identical data (see the Victor
 
 ## Re-running and resuming
 
+### Stopping and resuming
+
+Ctrl+C (in `docker run -it` or a terminal) and `docker stop` end a run **cleanly**:
+
+| Interrupted during | What happens | Next run |
+|---|---|---|
+| import | the lines already batched are sent, the number of lines of the chunk VictoriaMetrics confirmed goes to `state.json` (`partial_lines`), exit code 130 | skips exactly these lines and continues with the next one: nothing missing, nothing twice |
+| check | ends within a few thousand lines; the chunk stays imported but unchecked | only checks the chunk |
+| `export` | the half-written chunk file is deleted, a running `influxd` / `influx_inspect` is ended | exports the chunk again |
+
+* A second Ctrl+C ends it immediately (then the current chunk is imported again from its last confirmed line, or from the start if `state.json` was not written yet).
+* `docker stop` waits 10 s by default before it kills; sending the last batch normally takes well under a second. On a slow link use `docker stop -t 60`.
+* The exact resume relies on the files being unchanged between the runs - another reason to [stop InfluxDB](#before-you-start) for the migration. The check of the chunk would show any difference.
+* The rare case that the very last batch fails while stopping: VM may or may not have stored it, so at most that one batch can end up twice. The check shows it; `-dedup.minScrapeInterval=1ms` in VM removes it.
+
 * Running the same command again is safe at any time:
 
   | Chunk state in `state.json` | What a new run does |
@@ -277,11 +339,13 @@ The import is **single-threaded on purpose**: one chunk after the other, one req
 | Stage | Limited by | Note |
 |---|---|---|
 | Reading TSM (native decoder) | Disk reads of the chunk's blocks; only files and blocks that overlap the chunk are read | No temp files |
-| Check (`influxd export-lp`) | Disk reads, `influxd` decoding | Reads the chunk a second time: that's the price of an independent check. `CHECK=native` or `off` skip it |
+| Check (`influxd export-lp` / `influx_inspect export`) | `influxd` decoding | Runs **in parallel** to the import (`PARALLEL_CHECK`): both read the same blocks at about the same time, so the second read comes from the page cache instead of the disk. Only the decoding costs extra (one more CPU core). `CHECK=native` or `off` make it cheaper |
 | Sending (i2vm) | One request at a time | By design |
 | VM parsing | CPU | Rarely the limit with a single sender |
 | VM new series | Index creation for the first sample of each series | Mostly visible in the first chunk |
 | VM disk | Background merges | Matters on SD cards / USB HDDs, not on SSDs |
+
+Why the parallel check reads the disk only once: Linux keeps recently read file blocks in RAM (the page cache). Read one after the other, a whole chunk lies between the first and the second read of a block, and on a board with little RAM it has long been evicted - so the SD card is read twice. Read side by side, both readers are only a few blocks apart, and the second gets the block from RAM. It needs no extra memory in i2vm: the page cache uses RAM that is free anyway.
 
 The one knob is `BATCH_BYTES` (default 8 MiB uncompressed per request). Larger batches mean fewer round trips; VictoriaMetrics accepts up to 64 MB per request by default (`-influx.maxRequestSize`).
 
@@ -302,6 +366,8 @@ Memory stays flat because everything is streamed: the export files line by line,
 
 For comparison, the former Python version (0.x) needed 1.8 s / 57 MB for the import and 80 s / 35 MB for the compare of the same month.
 
+With the parallel check (1.4), `influxd` / `influx_inspect` runs at the same time as the import instead of after it, so its memory is needed during the import too, and it uses a second CPU core. On a board with 1 GB RAM and a running InfluxDB that can be tight: stop InfluxDB, or set `PARALLEL_CHECK=false`. The chunk size hardly changes i2vm's own memory (the check keeps one small summary per series, not the points); a smaller `CHUNK` mainly means shorter steps to resume from and earlier results.
+
 A running InfluxDB on the same board needs its own memory on top; it can be stopped for the migration (see [Only a data directory](#only-a-data-directory-no-running-influxdb)).
 
 ## Without Docker
@@ -313,12 +379,14 @@ cargo build --release          # -> target/release/i2vm
 ```
 
 ```bash
-# influxd (InfluxDB 2.x) in PATH is only needed for CHECK=influxd (default) and DECODER=influxd;
-# without it use CHECK=native or CHECK=off
+# influxd (2.x data) or influx_inspect (1.x data) in PATH is only needed for CHECK=influxd
+# (default) and DECODER=influxd; without it use CHECK=native or CHECK=off
 ./target/release/i2vm migrate --engine-path ~/.influxdbv2/engine --bucket-id <id> \
   --start 2023-01-01T00:00:00Z --end 2026-11-01T00:00:00Z \
   --vm-url http://localhost:8428 --vm-db home_assistant --export-dir ./export
 ```
+
+For 1.x data: `--data-path /var/lib/influxdb/data --wal-path /var/lib/influxdb/wal --database home` instead of `--engine-path` / `--bucket-id`.
 
 `inspect`, `import`, native `export` and `migrate --check native` don't need `influxd`, so they run anywhere the data directory or the export files are. `i2vm --help` and `i2vm <command> --help` list every option with its environment variable.
 
@@ -334,10 +402,16 @@ i2vm reads InfluxDB's on-disk format itself:
 | WAL (data not yet compacted) | all value types; a partial last entry of the active segment is tolerated |
 | InfluxDB still running | the file list is taken again before every chunk and all files of the chunk are opened at once, so a compaction that replaces files meanwhile does no harm (an open file stays readable on Linux) |
 
-Its output is **identical to `influxd inspect export-lp`**, byte for byte, which CI checks on every push (see [Tests](#tests)). That includes two behaviours you should know about, because export-lp has them too:
+Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_inspect export`** (1.x), byte for byte, which CI checks on every push (see [Tests](#tests)). That includes two behaviours you should know about, because export-lp has them too:
 
 * Points that exist in several TSM files (before InfluxDB compacted them) are emitted once per file. With `-dedup.minScrapeInterval=1ms`, VictoriaMetrics keeps one of them.
 * Delete entries that are still in the WAL are not applied. A delete is normally applied to the TSM files within minutes, so this only matters if you delete data and migrate right after.
+
+## Upgrading from 1.3
+
+* New: InfluxDB 1.x as a source (`DATABASE`, `RETENTION_POLICY`, `DATA_PATH`, `WAL_PATH`, `INFLUX_VERSION`), clean stop on Ctrl+C / `docker stop` with exact resume, and the parallel check (`PARALLEL_CHECK`, on by default).
+* `--init` in `docker run` is no longer needed for Ctrl+C to work (it does no harm either).
+* An export folder from earlier versions keeps working; 2.x options are unchanged.
 
 ## Upgrading from 1.0
 
@@ -364,7 +438,7 @@ Its output is **identical to `influxd inspect export-lp`**, byte for byte, which
 * Build it yourself, optionally matching your InfluxDB version (the export tool should be the same version as, or newer than, the InfluxDB that wrote the data):
 
   ```bash
-  docker build --build-arg INFLUXDB_TAG=2.7-alpine -t i2vm .
+  docker build --build-arg INFLUXDB_TAG=2.7-alpine --build-arg INFLUXDB1_TAG=1.11-alpine -t i2vm .
   ```
 
 ## Tests
@@ -384,6 +458,15 @@ On every push:
   * `progress.html` must be finished, contain the summary and no longer reload
   * **offline**: InfluxDB stopped, only the data directory, no API, no START, `UPLOAD_COMPRESSION=none` → START detected from the TSM files, every series `OK`, HTML report written
   * negative test: after one series is deleted in VM, `compare` must fail and report `MISSING_IN_VM`
+
+* **End-to-end InfluxDB 1.x**: [`tests/integration_v1.sh`](tests/integration_v1.sh) runs the same image against InfluxDB `1.11-alpine`:
+
+  * the same data, written through the 1.x HTTP API, a second retention policy with one point, an InfluxQL `DELETE` (tombstones) and the WAL batch
+  * **decoder check**: our decoder and `influx_inspect export` must be **byte-identical**, and the second retention policy must stay out
+  * `inspect` must list database / retention policy with the right time range; `DATABASE` alone must be refused because of the two retention policies
+  * `migrate` **stopped after 5000 lines** (test knob `I2VM_TEST_STOP_AFTER_LINES`) must exit with 130 and store `partial_lines`; the next run must continue with line 5001, check via `influx_inspect` **in parallel**, and every series must be `OK`
+  * `compare` must work from `state.json` alone; **offline** with InfluxDB stopped and the sequential native check → every series `OK`
+* The 2.x test also runs the parallel check (it's the default).
 
 The image is published only when all of them pass.
 
