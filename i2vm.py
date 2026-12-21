@@ -246,7 +246,6 @@ def find_oldest(args):
 # compacted yet is still counted. For START this is harmless: at worst a few empty chunks.
 
 TSM_MAGIC = 0x16D116D1
-TSM_FIELD_SEP = b"#!~#"      # separates series key and field name in a TSM key
 TSM_BLOCK_ENTRY = 28          # min(8) + max(8) + offset(8) + size(4)
 
 
@@ -286,27 +285,6 @@ def tsm_file_range(path):
     return lo, hi, keys
 
 
-def tsm_measurement(key):
-    """Extract the measurement name from a 2.x TSM key (stored as the special tag '\\x00=')."""
-    series = key.split(TSM_FIELD_SEP, 1)[0]
-    i = series.find(b",\x00=")
-    if i < 0:
-        return None
-    rest = series[i + 3:]
-    out, j = bytearray(), 0
-    while j < len(rest):                      # read up to the next unescaped comma
-        c = rest[j:j + 1]
-        if c == b"\\" and j + 1 < len(rest):
-            out += rest[j + 1:j + 2]
-            j += 2
-            continue
-        if c == b",":
-            break
-        out += c
-        j += 1
-    return out.decode("utf-8", "replace")
-
-
 def dir_size(path):
     total = 0
     for root, _dirs, files in os.walk(path):
@@ -319,7 +297,7 @@ def dir_size(path):
 
 
 def bucket_scan(engine_path, bucket_id):
-    """Scan all TSM files of one bucket: time range, keys (series x fields), measurements, sizes."""
+    """Scan all TSM files of one bucket: time range, number of keys (series x fields), sizes."""
     data = os.path.join(engine_path, "data", bucket_id)
     lo, hi, keys, nfiles, bad = None, None, set(), 0, 0
     for root, _dirs, files in os.walk(data):
@@ -338,10 +316,9 @@ def bucket_scan(engine_path, bucket_id):
             lo = r[0] if lo is None else min(lo, r[0])
             hi = r[1] if hi is None else max(hi, r[1])
             keys |= r[2]
-    measurements = {m for m in (tsm_measurement(k) for k in keys) if m is not None}
     return {
         "id": bucket_id, "tsm_files": nfiles, "unreadable": bad,
-        "min_ns": lo, "max_ns": hi, "keys": len(keys), "measurements": len(measurements),
+        "min_ns": lo, "max_ns": hi, "keys": len(keys),
         "data_bytes": dir_size(data),
         "wal_bytes": dir_size(os.path.join(engine_path, "wal", bucket_id)),
     }
@@ -415,10 +392,10 @@ def cmd_inspect(args):
     def fmt(ns):
         return rfc3339(ns_to_dt(ns)) if ns is not None else "-"
 
-    rows = [("BUCKET_ID", "NAME", "SIZE", "WAL", "SERIES*FIELDS", "MEASUREMENTS", "FIRST", "LAST")]
+    rows = [("BUCKET_ID", "NAME", "SIZE", "WAL", "SERIES*FIELDS", "FIRST", "LAST")]
     for s in scans:
         rows.append((s["id"], names.get(s["id"], "?"), human_bytes(s["data_bytes"]), human_bytes(s["wal_bytes"]),
-                     str(s["keys"]), str(s["measurements"]), fmt(s["min_ns"]), fmt(s["max_ns"])))
+                     str(s["keys"]), fmt(s["min_ns"]), fmt(s["max_ns"])))
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     print(f"engine: {args.engine_path}")
     print()
