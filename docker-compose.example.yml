@@ -1,7 +1,9 @@
 # Example: run the migration next to an existing InfluxDB 2 + VictoriaMetrics setup.
 #
-#   docker compose -f docker-compose.example.yml run --rm i2vm             # export + import + compare
-#   docker compose -f docker-compose.example.yml run --rm i2vm compare     # only compare again
+#   docker compose -f docker-compose.example.yml run --rm --service-ports i2vm   # migrate, status page on :8080
+#   docker compose -f docker-compose.example.yml run --rm i2vm compare           # only compare again
+#
+# (`run` publishes the ports only with --service-ports)
 #
 # Adjust the volume name / network to your setup. For a fully consistent export,
 # stop InfluxDB first (docker stop influxdb) - see README.
@@ -10,7 +12,9 @@ services:
     image: ghcr.io/isarrider/influx_2_to_victoriametrics:latest
     volumes:
       - influxdb2-data:/var/lib/influxdb2:ro   # InfluxDB's data volume, read-only
-      - ./export:/export                        # chunk files, state.json, compare_report.csv
+      - ./export:/export                        # state.json, status.json, reports, i2vm.log
+    ports:
+      - "8080:8080"                             # read-only status page: http://<host>:8080/
     environment:
       # source: either BUCKET_ID, or BUCKET + INFLUX_URL + INFLUX_TOKEN
       BUCKET: home_assistant
@@ -23,6 +27,8 @@ services:
       # destination: VM_DB must give the same db label your live data has
       VM_URL: http://victoriametrics:8428
       VM_DB: home_assistant
+      # status page: keep it after the run until docker stop (STATUS_PORT: 0 = off)
+      STATUS_KEEP: "false"
 
 volumes:
   influxdb2-data:

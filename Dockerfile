@@ -63,6 +63,8 @@ LABEL org.opencontainers.image.title="influx_2_to_victoriametrics" \
       org.opencontainers.image.licenses="MIT"
 
 VOLUME ["/export"]
+# read-only status page of migrate / serve (STATUS_PORT); publish with -p 8080:8080
+EXPOSE 8080
 WORKDIR /export
 
 # Replace the InfluxDB server entrypoint: this image only runs the migration tool.
