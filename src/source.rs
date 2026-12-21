@@ -117,8 +117,9 @@ pub fn influxd_stream(
     if loc.version == 2 {
         cmd.args(["--output-path", "-"]);
     } else {
-        // influx_inspect has no "-" for stdout; on Linux /dev/stdout is the pipe below
-        cmd.args(["-out", "/dev/stdout"]);
+        // "-out -": data to stdout, its status messages ("writing out tsm file data for
+        // ...complete.") to stderr. With "-out /dev/stdout" both would land in the data stream.
+        cmd.args(["-out", "-"]);
     }
     let mut child = cmd
         .stdin(Stdio::null())
