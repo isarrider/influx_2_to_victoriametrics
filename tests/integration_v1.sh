@@ -41,7 +41,8 @@ for _ in $(seq 60); do
   curl -fsS -o /dev/null http://127.0.0.1:18086/ping && break
   sleep 2
 done
-q() { curl -fsS -XPOST http://127.0.0.1:18086/query --data-urlencode "q=$1"; echo; }
+# InfluxQL via the HTTP API (db=home: needed by DELETE; harmless for CREATE)
+q() { curl -fsS -XPOST 'http://127.0.0.1:18086/query?db=home' --data-urlencode "q=$1"; echo; }
 q 'CREATE DATABASE home'
 # a second retention policy with one point: the database then has two, so DATABASE alone is
 # ambiguous and RETENTION_POLICY is required
