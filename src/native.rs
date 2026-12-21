@@ -19,10 +19,12 @@
 //! engine/wal/<bucket-id>/<retention-policy>/<shard-id>/_00001.wal ...
 //! ```
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{bail, ensure, Context, Result};
 use flate2::read::MultiGzDecoder;
@@ -30,17 +32,32 @@ use flate2::read::MultiGzDecoder;
 use crate::tsm::{self, BlockEntry};
 use crate::tsmdec::{self, BlockDecoder, Value};
 
-/// One TSM file with its overall time range (read once from the index, then cached).
-struct TsmFile {
-    path: PathBuf,
-    min: i64,
-    max: i64,
+/// A bucket opened for native reading.
+///
+/// InfluxDB may still be running and compacting while we read: files are replaced (new file
+/// written, old one deleted) and WAL segments are removed after a snapshot. So the file list
+/// is taken again before every chunk, and all files a chunk needs are opened immediately - on
+/// Linux an open file stays readable even if InfluxDB deletes it afterwards. The time range of
+/// each TSM file is read once and cached by path, size and modification time.
+pub struct Bucket {
+    engine: PathBuf,
+    bucket_id: String,
+    /// path -> (size, mtime, time range or None for an empty file)
+    ranges: RefCell<HashMap<PathBuf, CachedRange>>,
+    counts: Cell<(usize, usize)>,
 }
 
-/// A bucket opened for native reading.
-pub struct Bucket {
-    files: Vec<TsmFile>,
-    wals: Vec<PathBuf>,
+/// Cached per TSM file: size, modification time, time range (None = empty file).
+type CachedRange = (u64, SystemTime, Option<(i64, i64)>);
+
+/// Current TSM files (with time range) and WAL segments.
+type Listing = (Vec<(PathBuf, Option<(i64, i64)>)>, Vec<PathBuf>);
+
+/// The files of one chunk, already opened.
+struct Opened {
+    /// (path, handle for the index, handle for the blocks, tombstones)
+    tsm: Vec<(PathBuf, File, File, Tombstones)>,
+    wal: Vec<(PathBuf, File)>,
 }
 
 /// Sorted subdirectories of `dir` (numeric names sort numerically).
@@ -78,7 +95,7 @@ fn files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
 }
 
 impl Bucket {
-    /// Find all TSM and WAL files of the bucket and read each TSM file's time range once.
+    /// Open a bucket and read each TSM file's time range once.
     pub fn open(engine: &Path, bucket_id: &str) -> Result<Bucket> {
         let data = engine.join("data").join(bucket_id);
         ensure!(
@@ -86,34 +103,94 @@ impl Bucket {
             "{} not found (run `i2vm inspect` to list the buckets)",
             data.display()
         );
-        let mut files = Vec::new();
-        for rp in subdirs(&data) {
+        let b = Bucket {
+            engine: engine.to_owned(),
+            bucket_id: bucket_id.to_owned(),
+            ranges: RefCell::new(HashMap::new()),
+            counts: Cell::new((0, 0)),
+        };
+        b.list()?; // fills the range cache and the counts
+        Ok(b)
+    }
+
+    /// Current TSM files (with time range) and WAL segments.
+    fn list(&self) -> Result<Listing> {
+        let mut tsm = Vec::new();
+        let mut ranges = self.ranges.borrow_mut();
+        for rp in subdirs(&self.engine.join("data").join(&self.bucket_id)) {
             for shard in subdirs(&rp) {
                 for path in files_with_ext(&shard, "tsm") {
-                    match tsm::file_range(&path) {
-                        Ok(Some(r)) => files.push(TsmFile {
-                            path,
-                            min: r.min_ns,
-                            max: r.max_ns,
-                        }),
-                        Ok(None) => {}
-                        Err(e) => bail!("cannot read {}: {e:#}", path.display()),
-                    }
+                    let Ok(meta) = fs::metadata(&path) else {
+                        continue;
+                    }; // just removed by a compaction
+                    let (len, mtime) = (
+                        meta.len(),
+                        meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                    );
+                    let cached = ranges
+                        .get(&path)
+                        .filter(|(l, m, _)| *l == len && *m == mtime)
+                        .map(|c| c.2);
+                    let range = match cached {
+                        Some(r) => r,
+                        None => match tsm::file_range(&path) {
+                            Ok(r) => {
+                                let r = r.map(|r| (r.min_ns, r.max_ns));
+                                ranges.insert(path.clone(), (len, mtime, r));
+                                r
+                            }
+                            Err(_) if !path.exists() => continue, // removed while reading
+                            Err(e) => bail!("cannot read {}: {e:#}", path.display()),
+                        },
+                    };
+                    tsm.push((path, range));
                 }
             }
         }
-        let mut wals = Vec::new();
-        for rp in subdirs(&engine.join("wal").join(bucket_id)) {
+        let mut wal = Vec::new();
+        for rp in subdirs(&self.engine.join("wal").join(&self.bucket_id)) {
             for shard in subdirs(&rp) {
-                wals.extend(files_with_ext(&shard, "wal"));
+                wal.extend(files_with_ext(&shard, "wal"));
             }
         }
-        Ok(Bucket { files, wals })
+        self.counts.set((tsm.len(), wal.len()));
+        Ok((tsm, wal))
     }
 
-    /// Number of TSM / WAL files (for the log).
+    /// Open every file the window `[lo, hi]` needs. Retries if InfluxDB removes a file between
+    /// listing and opening (compaction, WAL snapshot).
+    fn open_window(&self, lo: i64, hi: i64) -> Result<Opened> {
+        'retry: for _ in 0..10 {
+            let (tsm, wal) = self.list()?;
+            let mut opened = Opened {
+                tsm: Vec::new(),
+                wal: Vec::new(),
+            };
+            for (path, range) in tsm {
+                let Some((min, max)) = range else { continue };
+                if max < lo || min > hi {
+                    continue;
+                }
+                let (Ok(a), Ok(b)) = (File::open(&path), File::open(&path)) else {
+                    continue 'retry;
+                };
+                let tomb = read_tombstones(&path.with_extension("tombstone"))?;
+                opened.tsm.push((path, a, b, tomb));
+            }
+            for path in wal {
+                match File::open(&path) {
+                    Ok(f) => opened.wal.push((path, f)),
+                    Err(_) => continue 'retry,
+                }
+            }
+            return Ok(opened);
+        }
+        bail!("files keep changing while reading - stop InfluxDB for the migration")
+    }
+
+    /// Number of TSM / WAL files at the last listing (for the log).
     pub fn counts(&self) -> (usize, usize) {
-        (self.files.len(), self.wals.len())
+        self.counts.get()
     }
 
     /// Stream every point with `lo <= ts <= hi` (ns) as one line-protocol line to `emit`.
@@ -124,16 +201,17 @@ impl Bucket {
         hi: i64,
         emit: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<u64> {
+        let opened = self.open_window(lo, hi)?;
         let mut n = 0u64;
         let mut dec = BlockDecoder::default();
         let mut line = Vec::with_capacity(256);
-        for f in self.files.iter().filter(|f| f.max >= lo && f.min <= hi) {
-            n += stream_tsm(&f.path, lo, hi, &mut dec, &mut line, emit)
-                .with_context(|| format!("reading {}", f.path.display()))?;
+        for (path, idx, blocks, tomb) in opened.tsm {
+            n += stream_tsm(idx, blocks, &tomb, lo, hi, &mut dec, &mut line, emit)
+                .with_context(|| format!("reading {}", path.display()))?;
         }
-        for w in &self.wals {
-            n += stream_wal(w, lo, hi, &mut line, emit)
-                .with_context(|| format!("reading {}", w.display()))?;
+        for (path, f) in opened.wal {
+            n += stream_wal(f, lo, hi, &mut line, emit)
+                .with_context(|| format!("reading {}", path.display()))?;
         }
         Ok(n)
     }
@@ -150,19 +228,20 @@ fn is_deleted(ts: &Option<&Vec<(i64, i64)>>, t: i64) -> bool {
     ts.is_some_and(|r| r.iter().any(|(a, b)| *a <= t && t <= *b))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_tsm(
-    path: &Path,
+    idx: File,
+    mut file: File,
+    tombstones: &Tombstones,
     lo: i64,
     hi: i64,
     dec: &mut BlockDecoder,
     line: &mut Vec<u8>,
     emit: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<u64> {
-    let tombstones = read_tombstones(&path.with_extension("tombstone"))?;
-    let mut file = File::open(path)?;
     let mut block = Vec::new();
     let mut n = 0u64;
-    tsm::read_index(path, |key, _typ, blocks: &[BlockEntry]| {
+    tsm::read_index_from(idx, |key, _typ, blocks: &[BlockEntry]| {
         let deleted = tombstones.get(key);
         // a key deleted completely (MinInt64..MaxInt64) is skipped without reading any block
         if deleted.is_some_and(|r| r.iter().any(|(a, b)| *a == i64::MIN && *b == i64::MAX)) {
@@ -280,13 +359,13 @@ fn read_tombstones(path: &Path) -> Result<Tombstones> {
 // The segment InfluxDB is currently writing may end with a partial entry: reading stops there.
 
 fn stream_wal(
-    path: &Path,
+    file: File,
     lo: i64,
     hi: i64,
     line: &mut Vec<u8>,
     emit: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<u64> {
-    let mut rd = BufReader::new(File::open(path)?);
+    let mut rd = BufReader::new(file);
     let mut n = 0u64;
     let mut comp = Vec::new();
     let mut snappy = snap::raw::Decoder::new();
@@ -477,6 +556,38 @@ mod tests {
             .unwrap(),
             2
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn file_replaced_by_compaction_after_open() {
+        let root = std::env::temp_dir().join(format!("i2vm-compact-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let shard = root.join("data/b1/autogen/1");
+        fs::create_dir_all(&shard).unwrap();
+        let key = b"cpu#!~#v";
+        fs::write(
+            shard.join("000000001-000000001.tsm"),
+            tsm_with_points(key, &[&[(10, 1.0), (20, 2.0)]]),
+        )
+        .unwrap();
+        let b = Bucket::open(&root, "b1").unwrap();
+        // InfluxDB compacts: new file with the same data plus one point, old file removed
+        fs::write(
+            shard.join("000000002-000000002.tsm"),
+            tsm_with_points(key, &[&[(10, 1.0), (20, 2.0), (30, 3.0)]]),
+        )
+        .unwrap();
+        fs::remove_file(shard.join("000000001-000000001.tsm")).unwrap();
+        let mut out = Vec::new();
+        let n = b
+            .stream(0, 100, &mut |l| {
+                out.extend_from_slice(l);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(b.counts(), (1, 0));
         fs::remove_dir_all(&root).unwrap();
     }
 

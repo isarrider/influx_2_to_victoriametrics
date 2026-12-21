@@ -55,9 +55,17 @@ pub struct BlockEntry {
 /// large index needs only a few KB of RAM. Returns `false` for an empty file/index.
 pub fn read_index(
     path: &Path,
+    f: impl FnMut(&[u8], u8, &[BlockEntry]) -> Result<()>,
+) -> Result<bool> {
+    read_index_from(File::open(path)?, f)
+}
+
+/// Like [`read_index`], from an already opened file. The native decoder opens all files of a
+/// chunk up front: on Linux an open file stays readable even if a compaction deletes it.
+pub fn read_index_from(
+    mut file: File,
     mut f: impl FnMut(&[u8], u8, &[BlockEntry]) -> Result<()>,
 ) -> Result<bool> {
-    let mut file = File::open(path)?;
     let size = file.metadata()?.len();
     if size < MIN_FILE {
         return Ok(false);
