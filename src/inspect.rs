@@ -1,4 +1,5 @@
-//! `i2vm inspect` - list the buckets in an engine dir and suggest BUCKET_ID / START.
+//! `i2vm inspect` - list the buckets (2.x) or databases / retention policies (1.x) and suggest
+//! BUCKET_ID or DATABASE, and START.
 //!
 //! Works fully offline (TSM index reader); bucket *names* need the API, because they live in
 //! InfluxDB's metadata store (influxd.bolt), not in the engine directory.
@@ -14,6 +15,7 @@ use anyhow::{bail, Result};
 
 use crate::cli::SourceArgs;
 use crate::influx;
+use crate::location;
 use crate::timeutil::{floor_day, ns_to_time, rfc3339};
 use crate::tsm::{self, BucketScan};
 
@@ -34,7 +36,31 @@ pub fn human_bytes(n: u64) -> String {
     unreachable!()
 }
 
+/// Column-aligned table, two spaces between columns, no trailing blanks.
+fn print_table(rows: &[Vec<String>]) {
+    let cols = rows.first().map_or(0, |r| r.len());
+    let widths: Vec<usize> = (0..cols)
+        .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
+        .collect();
+    for r in rows {
+        let line: Vec<String> = r
+            .iter()
+            .zip(&widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect();
+        println!("{}", line.join("  ").trim_end());
+    }
+}
+
+fn fmt_ns(ns: Option<i64>) -> String {
+    ns.map(|v| rfc3339(ns_to_time(v)))
+        .unwrap_or_else(|| "-".into())
+}
+
 pub fn run(src: &SourceArgs) -> Result<u8> {
+    if location::version(src)? == 1 {
+        return run_v1(src);
+    }
     let data = src.engine_path.join("data");
     if !data.is_dir() {
         bail!(
@@ -46,23 +72,15 @@ pub fn run(src: &SourceArgs) -> Result<u8> {
     let names = influx::bucket_names(src);
 
     // one scan per bucket directory
-    let mut ids: Vec<String> = std::fs::read_dir(&data)?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    ids.sort();
+    let ids = location::dir_names(&data);
+    let wal = src.engine_path.join("wal");
     let mut scans: Vec<BucketScan> = ids
         .iter()
-        .map(|id| tsm::bucket_scan(&src.engine_path, id))
+        .map(|id| tsm::bucket_scan(&data.join(id), &wal.join(id), id))
         .collect();
     scans.sort_by_key(|s| std::cmp::Reverse(s.data_bytes));
 
-    let fmt = |ns: Option<i64>| {
-        ns.map(|v| rfc3339(ns_to_time(v)))
-            .unwrap_or_else(|| "-".into())
-    };
-    let mut rows: Vec<[String; 7]> = vec![[
+    let mut rows: Vec<Vec<String>> = vec![[
         "BUCKET_ID",
         "NAME",
         "SIZE",
@@ -71,33 +89,22 @@ pub fn run(src: &SourceArgs) -> Result<u8> {
         "FIRST",
         "LAST",
     ]
-    .map(String::from)];
+    .map(String::from)
+    .to_vec()];
     for s in &scans {
-        rows.push([
+        rows.push(vec![
             s.id.clone(),
             names.get(&s.id).cloned().unwrap_or_else(|| "?".into()),
             human_bytes(s.data_bytes),
             human_bytes(s.wal_bytes),
             s.keys.to_string(),
-            fmt(s.min_ns),
-            fmt(s.max_ns),
+            fmt_ns(s.min_ns),
+            fmt_ns(s.max_ns),
         ]);
     }
-
-    // column-aligned table, two spaces between columns, no trailing blanks
-    let widths: Vec<usize> = (0..7)
-        .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
-        .collect();
-    println!("engine: {}", src.engine_path.display());
+    println!("InfluxDB 2.x engine: {}", src.engine_path.display());
     println!();
-    for r in &rows {
-        let line: Vec<String> = r
-            .iter()
-            .zip(&widths)
-            .map(|(c, w)| format!("{c:<w$}"))
-            .collect();
-        println!("{}", line.join("  ").trim_end());
-    }
+    print_table(&rows);
     println!();
     if names.is_empty() {
         println!("Names need INFLUX_URL + INFLUX_TOKEN. Without them: the system buckets _monitoring and");
@@ -119,6 +126,75 @@ pub fn run(src: &SourceArgs) -> Result<u8> {
             "  START={}   (also detected automatically when START is empty)",
             rfc3339(floor_day(ns_to_time(b.min_ns.unwrap_or_default())))
         );
+    }
+    Ok(0)
+}
+
+/// InfluxDB 1.x: one row per database / retention policy. Fully offline - in 1.x the names
+/// are the folder names.
+fn run_v1(src: &SourceArgs) -> Result<u8> {
+    let mut scans: Vec<(String, String, BucketScan)> = Vec::new();
+    for db in location::dir_names(&src.data_path) {
+        for rp in location::rp_names(&src.data_path.join(&db)) {
+            let scan = tsm::bucket_scan(
+                &src.data_path.join(&db).join(&rp),
+                &src.wal_path.join(&db).join(&rp),
+                &format!("{db}/{rp}"),
+            );
+            scans.push((db.clone(), rp, scan));
+        }
+    }
+    scans.sort_by_key(|(_, _, s)| std::cmp::Reverse(s.data_bytes));
+    let mut rows: Vec<Vec<String>> = vec![[
+        "DATABASE",
+        "RETENTION_POLICY",
+        "SIZE",
+        "WAL",
+        "SERIES*FIELDS",
+        "FIRST",
+        "LAST",
+    ]
+    .map(String::from)
+    .to_vec()];
+    for (db, rp, s) in &scans {
+        rows.push(vec![
+            db.clone(),
+            rp.clone(),
+            human_bytes(s.data_bytes),
+            human_bytes(s.wal_bytes),
+            s.keys.to_string(),
+            fmt_ns(s.min_ns),
+            fmt_ns(s.max_ns),
+        ]);
+    }
+    println!(
+        "InfluxDB 1.x data: {}  WAL: {}",
+        src.data_path.display(),
+        src.wal_path.display()
+    );
+    println!();
+    print_table(&rows);
+    println!();
+    println!(
+        "FIRST/LAST come from the TSM files; data still in the WAL (last minutes) is not included."
+    );
+    // `_internal` is InfluxDB's own monitoring database
+    if let Some((db, rp, s)) = scans
+        .iter()
+        .find(|(db, _, s)| s.min_ns.is_some() && db != "_internal")
+    {
+        let several = scans.iter().filter(|(d, _, _)| d == db).count() > 1;
+        println!();
+        println!("Suggested settings for the largest database:");
+        println!("  DATABASE={db}");
+        if several {
+            println!("  RETENTION_POLICY={rp}   (the database has several - migrate each one separately)");
+        }
+        println!(
+            "  START={}   (also detected automatically when START is empty)",
+            rfc3339(floor_day(ns_to_time(s.min_ns.unwrap_or_default())))
+        );
+        println!("  VM_DB={db}   (optional: the db label InfluxDB 1.x clients usually set)");
     }
     Ok(0)
 }

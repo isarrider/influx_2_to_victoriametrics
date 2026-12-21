@@ -1,0 +1,163 @@
+//! Where the data to migrate lives on disk - InfluxDB 1.x or 2.x.
+//!
+//! Both versions use the same storage engine (TSM files + WAL), only the directory layout and
+//! the naming differ:
+//!
+//! | version | data                                              | WAL                                  | unit            |
+//! |---------|---------------------------------------------------|--------------------------------------|-----------------|
+//! | 2.x     | `<ENGINE_PATH>/data/<bucket-id>/autogen/<shard>`  | `<ENGINE_PATH>/wal/<bucket-id>/...`  | bucket          |
+//! | 1.x     | `<DATA_PATH>/<database>/<retention-policy>/<shard>` | `<WAL_PATH>/<database>/<rp>/...`   | database + RP   |
+//!
+//! `INFLUX_VERSION=auto` (default) picks 2.x if `<ENGINE_PATH>/data` exists, else 1.x if
+//! `DATA_PATH` exists.
+
+use std::path::PathBuf;
+
+use anyhow::{bail, Result};
+
+use crate::cli::{InfluxVersion, SourceArgs};
+use crate::influx;
+
+/// A resolved source: one bucket (2.x) or one database / retention policy (1.x).
+#[derive(Clone, Debug)]
+pub struct Location {
+    /// 1 or 2
+    pub version: u8,
+    /// directory that contains one folder per bucket / database
+    pub data_root: PathBuf,
+    /// same for the WAL
+    pub wal_root: PathBuf,
+    /// bucket ID (2.x) or database name (1.x)
+    pub db: String,
+    /// retention policy folder to read; `None` = all (2.x: there is only `autogen`)
+    pub rp: Option<String>,
+}
+
+impl Location {
+    /// For the log, e.g. `bucket 6613aae8b26feb5a` or `database ha, retention policy autogen`.
+    pub fn describe(&self) -> String {
+        match (self.version, &self.rp) {
+            (2, _) => format!("bucket {}", self.db),
+            (_, Some(rp)) => format!("database {}, retention policy {rp}", self.db),
+            (_, None) => format!("database {}", self.db),
+        }
+    }
+
+    /// `<data_root>/<db>`
+    pub fn data_dir(&self) -> PathBuf {
+        self.data_root.join(&self.db)
+    }
+
+    /// `<wal_root>/<db>`
+    pub fn wal_dir(&self) -> PathBuf {
+        self.wal_root.join(&self.db)
+    }
+
+    /// The 2.x engine directory (parent of `data`), for `influxd inspect export-lp`.
+    pub fn engine_path(&self) -> PathBuf {
+        self.data_root
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.data_root.clone())
+    }
+}
+
+/// Sorted names of the subdirectories of `dir`.
+pub fn dir_names(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Retention-policy folders of a 1.x database folder (without the `_series` index folder).
+pub fn rp_names(db_dir: &std::path::Path) -> Vec<String> {
+    dir_names(db_dir)
+        .into_iter()
+        .filter(|n| !n.starts_with('_'))
+        .collect()
+}
+
+/// Which InfluxDB version the mounted data is.
+pub fn version(src: &SourceArgs) -> Result<u8> {
+    match src.influx_version {
+        InfluxVersion::V1 => Ok(1),
+        InfluxVersion::V2 => Ok(2),
+        InfluxVersion::Auto => {
+            if src.engine_path.join("data").is_dir() {
+                Ok(2)
+            } else if src.data_path.is_dir() {
+                Ok(1)
+            } else {
+                bail!(
+                    "no InfluxDB data found: neither {}/data (2.x, ENGINE_PATH) nor {} (1.x, DATA_PATH). \
+                     Mount the data read-only, e.g. -v influxdb2-data:/var/lib/influxdb2:ro (2.x) or \
+                     -v influxdb-data:/var/lib/influxdb:ro (1.x)",
+                    src.engine_path.display(),
+                    src.data_path.display()
+                )
+            }
+        }
+    }
+}
+
+/// Resolve the source from the options (2.x: BUCKET_ID / BUCKET; 1.x: DATABASE / RETENTION_POLICY).
+pub fn resolve(src: &mut SourceArgs) -> Result<Location> {
+    if version(src)? == 2 {
+        let id = influx::resolve_bucket(src)?;
+        return Ok(Location {
+            version: 2,
+            data_root: src.engine_path.join("data"),
+            wal_root: src.engine_path.join("wal"),
+            db: id,
+            rp: None,
+        });
+    }
+    let dbs = dir_names(&src.data_path);
+    let Some(db) = src.database().map(str::to_owned) else {
+        bail!(
+            "InfluxDB 1.x: set DATABASE. Databases in {}: {} (run `i2vm inspect` for details)",
+            src.data_path.display(),
+            if dbs.is_empty() {
+                "none".into()
+            } else {
+                dbs.join(", ")
+            }
+        );
+    };
+    if !dbs.contains(&db) {
+        bail!(
+            "database '{db}' not found in {} (there: {})",
+            src.data_path.display(),
+            dbs.join(", ")
+        );
+    }
+    let rps = rp_names(&src.data_path.join(&db));
+    let rp = match src.retention_policy() {
+        Some(rp) if rps.iter().any(|r| r == rp) => rp.to_owned(),
+        Some(rp) => bail!(
+            "retention policy '{rp}' not found in database '{db}' (there: {})",
+            rps.join(", ")
+        ),
+        // one RP: take it; several: points of the same series in different RPs would end up in
+        // the same VictoriaMetrics series, so the user has to choose
+        None if rps.len() == 1 => rps[0].clone(),
+        None => bail!(
+            "database '{db}' has several retention policies ({}): set RETENTION_POLICY",
+            rps.join(", ")
+        ),
+    };
+    Ok(Location {
+        version: 1,
+        data_root: src.data_path.clone(),
+        wal_root: src.wal_path.clone(),
+        db,
+        rp: Some(rp),
+    })
+}

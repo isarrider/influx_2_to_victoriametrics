@@ -176,7 +176,6 @@ fn tsm_files(path: &Path, out: &mut Vec<std::path::PathBuf>) {
 /// Summary of one bucket, from all its TSM files.
 pub struct BucketScan {
     pub id: String,
-    pub tsm_files: usize,
     pub min_ns: Option<i64>,
     pub max_ns: Option<i64>,
     /// Distinct TSM keys = series x fields.
@@ -185,9 +184,10 @@ pub struct BucketScan {
     pub wal_bytes: u64,
 }
 
-/// Scan all TSM files of one bucket: time range, number of keys, sizes.
-pub fn bucket_scan(engine: &Path, bucket_id: &str) -> BucketScan {
-    let data = engine.join("data").join(bucket_id);
+/// Scan all TSM files of one bucket (2.x) or retention policy (1.x): time range, number of
+/// keys, sizes. `data` / `wal`: its data and WAL folders, `id`: the name shown.
+pub fn bucket_scan(data: &Path, wal: &Path, id: &str) -> BucketScan {
+    let data = data.to_path_buf();
     let mut files = Vec::new();
     tsm_files(&data, &mut files);
     let (mut lo, mut hi): (Option<i64>, Option<i64>) = (None, None);
@@ -204,13 +204,12 @@ pub fn bucket_scan(engine: &Path, bucket_id: &str) -> BucketScan {
         }
     }
     BucketScan {
-        id: bucket_id.to_owned(),
-        tsm_files: files.len(),
+        id: id.to_owned(),
         min_ns: lo,
         max_ns: hi,
         keys: keys.len(),
         data_bytes: dir_size(&data),
-        wal_bytes: dir_size(&engine.join("wal").join(bucket_id)),
+        wal_bytes: dir_size(wal),
     }
 }
 
@@ -305,10 +304,11 @@ pub mod tests {
         )
         .unwrap();
         fs::write(shard2.join("bad.tsm"), b"not a tsm file at all").unwrap();
-        let s = bucket_scan(&root, "b1");
+        let s = bucket_scan(&root.join("data/b1"), &root.join("wal/b1"), "b1");
+        // the unreadable file is skipped with a warning
         assert_eq!(
-            (s.min_ns, s.max_ns, s.keys, s.tsm_files),
-            (Some(50), Some(400), 2, 3)
+            (s.min_ns, s.max_ns, s.keys, s.id.as_str()),
+            (Some(50), Some(400), 2, "b1")
         );
         fs::remove_dir_all(&root).unwrap();
     }

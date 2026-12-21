@@ -32,8 +32,8 @@ use crate::cli::{CommonArgs, CompareArgs, SourceArgs, StringFields, VmArgs, Wind
 use crate::compare::metric_name;
 use crate::export::window;
 use crate::http::{self, Req};
-use crate::influx;
 use crate::lineproto::{self, FieldValue};
+use crate::location;
 use crate::native::Bucket;
 use crate::timeutil::{ns, ns_to_time, rfc3339, Time};
 
@@ -148,16 +148,17 @@ pub fn run(
     sample_hours: u64,
 ) -> Result<u8> {
     common.ensure_export_dir()?;
-    let bucket_id = influx::resolve_bucket(src)?;
-    let (start, end) = window(src, win, &bucket_id)?;
-    let bucket = Bucket::open(&src.engine_path, &bucket_id)?;
+    let loc = location::resolve(src)?;
+    let bucket = Bucket::open(&loc)?;
+    let (start, end) = window(src, win, &bucket)?;
+    let bucket_id = loc.describe();
 
     // 1. sample: the last `sample_hours` before the end of the data (or of the window)
     let data_max = bucket.time_range().map(|r| r.1).unwrap_or(ns(end));
     let hi = data_max.min(ns(end) - 1);
     let lo = (hi - sample_hours as i64 * 3_600_000_000_000).max(ns(start));
     log!(
-        "plan: sampling {} .. {} ({sample_hours} h) of bucket {bucket_id}",
+        "plan: sampling {} .. {} ({sample_hours} h) of {bucket_id}",
         rfc3339(ns_to_time(lo)),
         rfc3339(ns_to_time(hi))
     );
@@ -344,7 +345,7 @@ pub fn run(
     }
     println!();
     println!(
-        "plan for bucket {bucket_id} -> {} (sample: {} series)",
+        "plan for {bucket_id} -> {} (sample: {} series)",
         vm.vm_url,
         rows.len()
     );

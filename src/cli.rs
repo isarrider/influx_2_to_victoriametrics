@@ -180,15 +180,40 @@ pub enum Decoder {
     Influxd,
 }
 
+/// InfluxDB version of the mounted data.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InfluxVersion {
+    Auto,
+    #[value(name = "1")]
+    V1,
+    #[value(name = "2")]
+    V2,
+}
+
 #[derive(Args, Debug)]
-#[command(next_help_heading = "InfluxDB 2.x source")]
+#[command(next_help_heading = "InfluxDB source (1.x or 2.x)")]
 pub struct SourceArgs {
     /// How the data is read
     #[arg(long, env = "DECODER", value_enum, default_value = "native")]
     pub decoder: Decoder,
-    /// InfluxDB engine dir (mount it read-only)
+    /// InfluxDB version of the data; auto: 2.x if ENGINE_PATH/data exists, else 1.x
+    #[arg(long, env = "INFLUX_VERSION", value_enum, default_value = "auto")]
+    pub influx_version: InfluxVersion,
+    /// InfluxDB 2.x engine dir (mount it read-only)
     #[arg(long, env = "ENGINE_PATH", default_value = "/var/lib/influxdb2/engine")]
     pub engine_path: PathBuf,
+    /// InfluxDB 1.x data dir (mount /var/lib/influxdb read-only)
+    #[arg(long, env = "DATA_PATH", default_value = "/var/lib/influxdb/data")]
+    pub data_path: PathBuf,
+    /// InfluxDB 1.x WAL dir
+    #[arg(long, env = "WAL_PATH", default_value = "/var/lib/influxdb/wal")]
+    pub wal_path: PathBuf,
+    /// InfluxDB 1.x database (find it with `i2vm inspect`)
+    #[arg(long, env = "DATABASE")]
+    pub database: Option<String>,
+    /// InfluxDB 1.x retention policy; needed only if the database has several
+    #[arg(long, env = "RETENTION_POLICY")]
+    pub retention_policy: Option<String>,
     /// Bucket ID (find it with `i2vm inspect`)
     #[arg(long, env = "BUCKET_ID")]
     pub bucket_id: Option<String>,
@@ -207,6 +232,12 @@ pub struct SourceArgs {
 }
 
 impl SourceArgs {
+    pub fn database(&self) -> Option<&str> {
+        nonempty(&self.database)
+    }
+    pub fn retention_policy(&self) -> Option<&str> {
+        nonempty(&self.retention_policy)
+    }
     pub fn bucket_id(&self) -> Option<&str> {
         nonempty(&self.bucket_id)
     }

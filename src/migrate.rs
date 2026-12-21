@@ -31,9 +31,9 @@ use crate::cli::{Check, CommonArgs, CompareArgs, SourceArgs, VmArgs, WindowArgs}
 use crate::compare::{Report, Truth};
 use crate::export::window;
 use crate::import::{self, Batcher};
-use crate::influx;
 use crate::inspect::human_bytes;
 use crate::live::{self, Page};
+use crate::location;
 use crate::native::Bucket;
 use crate::progress::{count, dur, eta, now_wall, opt_dur, Throttle};
 use crate::state::State;
@@ -87,15 +87,16 @@ pub fn run(
 ) -> Result<u8> {
     let run_t0 = Instant::now();
     let run_wall0 = now_wall();
-    let bucket_id = influx::resolve_bucket(src)?;
-    st.bucket_id = Some(bucket_id.clone());
-    let (start, end) = window(src, win, &bucket_id)?;
-
+    // InfluxDB 1.x (database/retention policy) or 2.x (bucket)
+    let loc = location::resolve(src)?;
+    st.set_location(&loc);
     let t0 = Instant::now();
-    let bucket = Bucket::open(&src.engine_path, &bucket_id)?;
+    let bucket = Bucket::open(&loc)?;
+    let (start, end) = window(src, win, &bucket)?;
+    let bucket_id = loc.describe();
     let (ntsm, nwal) = bucket.counts();
     log!(
-        "bucket {bucket_id}: {ntsm} TSM files, {nwal} WAL segments ({}); {} .. {} per {}; check: {}; upload: {}",
+        "{bucket_id}: {ntsm} TSM files, {nwal} WAL segments ({}); {} .. {} per {}; check: {}; upload: {}",
         dur(t0.elapsed()),
         rfc3339(start),
         rfc3339(end),
@@ -134,11 +135,7 @@ pub fn run(
     let total_est: u64 = todo_est.iter().sum();
     let vm_size0 = import::vm_storage_bytes(vm);
 
-    let title = format!(
-        "bucket {bucket_id} · {} .. {}",
-        rfc3339(start),
-        rfc3339(end)
-    );
+    let title = format!("{bucket_id} · {} .. {}", rfc3339(start), rfc3339(end));
     let dir = common.export_dir.clone();
     let page = |activity: &str| -> Page {
         Page {
@@ -266,10 +263,7 @@ pub fn run(
             };
             let t = Instant::now();
             let truth = match cmp.check {
-                Check::Influxd => Truth::Influxd {
-                    engine: &src.engine_path,
-                    bucket_id: &bucket_id,
-                },
+                Check::Influxd => Truth::Influxd(&loc),
                 _ => Truth::Native(&bucket),
             };
             let mut thr = Throttle::new(PROGRESS_EVERY);
@@ -451,7 +445,7 @@ fn summary_rows(
 ) -> Vec<(String, String)> {
     let mut r: Vec<(String, String)> = Vec::new();
     let mut add = |k: &str, v: String| r.push((k.to_owned(), v));
-    add("Bucket", bucket_id.to_owned());
+    add("Source", bucket_id.to_owned());
     add("Window", format!("{} .. {}", rfc3339(start), rfc3339(end)));
     add(
         "Chunks",

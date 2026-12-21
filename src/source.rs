@@ -2,7 +2,7 @@
 //!
 //! | source            | used for                                                     |
 //! |-------------------|--------------------------------------------------------------|
-//! | [`influxd_stream`]| the independent check: `influxd inspect export-lp` to stdout |
+//! | [`influxd_stream`]| the independent check: `influxd inspect export-lp` (2.x) or `influx_inspect export` (1.x) to stdout |
 //! | [`gz_file`]       | export files written by `i2vm export` (1.0 flow)             |
 //! | `native::Bucket`  | the migration itself (our own decoder)                       |
 //!
@@ -16,6 +16,7 @@ use std::process::{Command, Stdio};
 use anyhow::{bail, Context, Result};
 use flate2::read::MultiGzDecoder;
 
+use crate::location::Location;
 use crate::timeutil::{rfc3339_nano, Time};
 
 /// Find `influxd` in PATH.
@@ -53,35 +54,78 @@ pub fn gz_file(path: &Path, f: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<u6
     lines(MultiGzDecoder::new(file), f)
 }
 
-/// Stream `[start, end)` of a bucket through `influxd inspect export-lp --output-path -`,
+/// Find a program in PATH.
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+/// InfluxDB's own exporter for `[start, end)` of `loc`, without the output options:
+///
+/// | version | command                                                                         |
+/// |---------|---------------------------------------------------------------------------------|
+/// | 2.x     | `influxd inspect export-lp --bucket-id … --engine-path … --start … --end …`     |
+/// | 1.x     | `influx_inspect export -datadir … -waldir … -database … -retention … -start … -end … -lponly` |
+///
+/// Both ends are inclusive, so the end is given as "1 ns before the next chunk".
+pub fn exporter(loc: &Location, start: Time, end: Time) -> Result<Command> {
+    let (s, e) = (rfc3339_nano(start, 0), rfc3339_nano(end, 1));
+    if loc.version == 2 {
+        let bin = find_influxd().context(
+            "influxd not found in PATH - it is needed for CHECK=influxd / DECODER=influxd \
+             (use the Docker image, install InfluxDB 2.x, or set CHECK=native / CHECK=off)",
+        )?;
+        let mut c = Command::new(bin);
+        c.args(["inspect", "export-lp", "--bucket-id", &loc.db])
+            .arg("--engine-path")
+            .arg(loc.engine_path())
+            .args(["--start", &s, "--end", &e]);
+        Ok(c)
+    } else {
+        let bin = find_in_path("influx_inspect").context(
+            "influx_inspect not found in PATH - it is needed for CHECK=influxd / DECODER=influxd with \
+             InfluxDB 1.x (use the Docker image, install InfluxDB 1.x, or set CHECK=native / CHECK=off)",
+        )?;
+        let mut c = Command::new(bin);
+        c.args(["export", "-datadir"])
+            .arg(&loc.data_root)
+            .arg("-waldir")
+            .arg(&loc.wal_root)
+            .args(["-database", &loc.db]);
+        if let Some(rp) = &loc.rp {
+            c.args(["-retention", rp]);
+        }
+        c.args(["-start", &s, "-end", &e, "-lponly"]);
+        Ok(c)
+    }
+}
+
+/// Stream `[start, end)` of `loc` through InfluxDB's own exporter (see [`exporter`]) to stdout,
 /// without any temp file.
 ///
-/// stderr is drained by a thread (export-lp may log a lot), and its tail is shown if
-/// influxd fails.
+/// stderr is drained by a thread (the exporters may log a lot), and its tail is shown if the
+/// exporter fails. If `f` returns an error (e.g. stop requested), the exporter is killed.
 pub fn influxd_stream(
-    engine: &Path,
-    bucket_id: &str,
+    loc: &Location,
     start: Time,
     end: Time,
     f: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<u64> {
-    let influxd = find_influxd().context(
-        "influxd not found in PATH - it is needed for CHECK=influxd (use the Docker image, \
-         install InfluxDB 2.x, or set CHECK=native / CHECK=off)",
-    )?;
-    let mut child = Command::new(&influxd)
-        .args(["inspect", "export-lp", "--bucket-id", bucket_id])
-        .arg("--engine-path")
-        .arg(engine)
-        .args(["--start", &rfc3339_nano(start, 0)])
-        // inclusive end, just before the next chunk (see timeutil::rfc3339_nano)
-        .args(["--end", &rfc3339_nano(end, 1)])
-        .args(["--output-path", "-"])
+    let mut cmd = exporter(loc, start, end)?;
+    if loc.version == 2 {
+        cmd.args(["--output-path", "-"]);
+    } else {
+        // influx_inspect has no "-" for stdout; on Linux /dev/stdout is the pipe below
+        cmd.args(["-out", "/dev/stdout"]);
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("cannot run {}", influxd.display()))?;
+        .context("cannot start the InfluxDB exporter")?;
     let stderr = child.stderr.take().unwrap();
     let err_thread = std::thread::spawn(move || {
         // keep only the last 4 KB
@@ -108,7 +152,7 @@ pub fn influxd_stream(
     let n = res?;
     if !status.success() {
         bail!(
-            "influxd export-lp failed ({status}):\n{}",
+            "InfluxDB exporter failed ({status}):\n{}",
             String::from_utf8_lossy(&tail).trim()
         );
     }

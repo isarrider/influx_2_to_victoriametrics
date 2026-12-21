@@ -58,6 +58,11 @@ pub struct State {
     /// Bucket the chunks came from (so `compare` can stream it again without BUCKET_ID).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket_id: Option<String>,
+    /// InfluxDB 1.x: database and retention policy the chunks came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_policy: Option<String>,
     /// Chunk label -> progress. A BTreeMap keeps the labels sorted, i.e. in time order.
     #[serde(default)]
     pub chunks: BTreeMap<String, ChunkState>,
@@ -93,6 +98,29 @@ impl State {
             .filter(|(_, c)| c.exported)
             .map(|(l, _)| l.clone())
             .collect()
+    }
+
+    /// Remember where the data came from (so `compare` can find it again without options).
+    pub fn set_location(&mut self, loc: &crate::location::Location) {
+        if loc.version == 2 {
+            self.bucket_id = Some(loc.db.clone());
+        } else {
+            self.database = Some(loc.db.clone());
+            self.retention_policy = loc.rp.clone();
+        }
+    }
+
+    /// Fill missing source options from what this export folder was made from.
+    pub fn fill_source(&self, src: &mut crate::cli::SourceArgs) {
+        if src.bucket_id().is_none() && src.bucket().is_none() {
+            src.bucket_id = self.bucket_id.clone();
+        }
+        if src.database().is_none() {
+            src.database = self.database.clone();
+        }
+        if src.retention_policy().is_none() {
+            src.retention_policy = self.retention_policy.clone();
+        }
     }
 
     /// Labels of all chunks that were exported or imported, in time order.

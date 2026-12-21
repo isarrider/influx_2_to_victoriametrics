@@ -19,16 +19,18 @@
 //! engine/wal/<bucket-id>/<retention-policy>/<shard-id>/_00001.wal ...
 //! ```
 
-use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 use anyhow::{bail, ensure, Context, Result};
 use flate2::read::MultiGzDecoder;
 
+use crate::location::Location;
 use crate::tsm::{self, BlockEntry};
 use crate::tsmdec::{self, BlockDecoder, Value};
 
@@ -40,13 +42,12 @@ use crate::tsmdec::{self, BlockDecoder, Value};
 /// Linux an open file stays readable even if InfluxDB deletes it afterwards. The time range of
 /// each TSM file is read once and cached by path, size and modification time.
 pub struct Bucket {
-    engine: PathBuf,
-    bucket_id: String,
+    loc: Location,
     /// path -> (size, mtime, time range or None for an empty file)
-    ranges: RefCell<HashMap<PathBuf, CachedRange>>,
-    counts: Cell<(usize, usize)>,
+    ranges: Mutex<HashMap<PathBuf, CachedRange>>,
+    counts: Mutex<(usize, usize)>,
     /// TSM block bytes read so far (for progress and the summary)
-    read_bytes: Cell<u64>,
+    read_bytes: AtomicU64,
 }
 
 /// Cached per TSM file: size, modification time, time range (None = empty file).
@@ -97,30 +98,41 @@ fn files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
 }
 
 impl Bucket {
-    /// Open a bucket and read each TSM file's time range once.
-    pub fn open(engine: &Path, bucket_id: &str) -> Result<Bucket> {
-        let data = engine.join("data").join(bucket_id);
+    /// Open a bucket (2.x) or database/retention policy (1.x) and read each TSM file's time
+    /// range once.
+    pub fn open(loc: &Location) -> Result<Bucket> {
+        let data = loc.data_dir();
         ensure!(
             data.is_dir(),
-            "{} not found (run `i2vm inspect` to list the buckets)",
+            "{} not found (run `i2vm inspect` to list what is there)",
             data.display()
         );
         let b = Bucket {
-            engine: engine.to_owned(),
-            bucket_id: bucket_id.to_owned(),
-            ranges: RefCell::new(HashMap::new()),
-            counts: Cell::new((0, 0)),
-            read_bytes: Cell::new(0),
+            loc: loc.clone(),
+            ranges: Mutex::new(HashMap::new()),
+            counts: Mutex::new((0, 0)),
+            read_bytes: AtomicU64::new(0),
         };
         b.list()?; // fills the range cache and the counts
         Ok(b)
     }
 
+    /// Retention-policy folders to read below `dir`: the chosen one (1.x) or all (2.x).
+    fn rp_dirs(&self, dir: &Path) -> Vec<PathBuf> {
+        match &self.loc.rp {
+            Some(rp) => vec![dir.join(rp)]
+                .into_iter()
+                .filter(|p| p.is_dir())
+                .collect(),
+            None => subdirs(dir),
+        }
+    }
+
     /// Current TSM files (with time range) and WAL segments.
     fn list(&self) -> Result<Listing> {
         let mut tsm = Vec::new();
-        let mut ranges = self.ranges.borrow_mut();
-        for rp in subdirs(&self.engine.join("data").join(&self.bucket_id)) {
+        let mut ranges = self.ranges.lock().unwrap();
+        for rp in self.rp_dirs(&self.loc.data_dir()) {
             for shard in subdirs(&rp) {
                 for path in files_with_ext(&shard, "tsm") {
                     let Ok(meta) = fs::metadata(&path) else {
@@ -151,12 +163,12 @@ impl Bucket {
             }
         }
         let mut wal = Vec::new();
-        for rp in subdirs(&self.engine.join("wal").join(&self.bucket_id)) {
+        for rp in self.rp_dirs(&self.loc.wal_dir()) {
             for shard in subdirs(&rp) {
                 wal.extend(files_with_ext(&shard, "wal"));
             }
         }
-        self.counts.set((tsm.len(), wal.len()));
+        *self.counts.lock().unwrap() = (tsm.len(), wal.len());
         Ok((tsm, wal))
     }
 
@@ -193,7 +205,7 @@ impl Bucket {
 
     /// Overall time range of the TSM files (ns), from the cached index ranges.
     pub fn time_range(&self) -> Option<(i64, i64)> {
-        let ranges = self.ranges.borrow();
+        let ranges = self.ranges.lock().unwrap();
         ranges
             .values()
             .filter_map(|(_, _, r)| *r)
@@ -205,13 +217,13 @@ impl Bucket {
 
     /// TSM block bytes read so far.
     pub fn read_bytes(&self) -> u64 {
-        self.read_bytes.get()
+        self.read_bytes.load(Ordering::Relaxed)
     }
 
     /// Estimated TSM bytes holding `[lo, hi]`: each file's size times the share of its time
     /// range that overlaps the window. Good enough for an ETA and the summary, not exact.
     pub fn estimate_bytes(&self, lo: i64, hi: i64) -> u64 {
-        let ranges = self.ranges.borrow();
+        let ranges = self.ranges.lock().unwrap();
         let mut total = 0f64;
         for (len, _, range) in ranges.values() {
             let Some((min, max)) = range else { continue };
@@ -238,7 +250,7 @@ impl Bucket {
 
     /// Number of TSM / WAL files at the last listing (for the log).
     pub fn counts(&self) -> (usize, usize) {
-        self.counts.get()
+        *self.counts.lock().unwrap()
     }
 
     /// Stream every point with `lo <= ts <= hi` (ns) as one line-protocol line to `emit`.
@@ -248,6 +260,16 @@ impl Bucket {
         lo: i64,
         hi: i64,
         emit: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<u64> {
+        self.stream_impl(lo, hi, emit, true)
+    }
+
+    fn stream_impl(
+        &self,
+        lo: i64,
+        hi: i64,
+        emit: &mut dyn FnMut(&[u8]) -> Result<()>,
+        count: bool,
     ) -> Result<u64> {
         let opened = self.open_window(lo, hi)?;
         let mut n = 0u64;
@@ -260,7 +282,7 @@ impl Bucket {
                 &tomb,
                 lo,
                 hi,
-                &self.read_bytes,
+                count.then_some(&self.read_bytes),
                 &mut dec,
                 &mut line,
                 emit,
@@ -293,7 +315,7 @@ fn stream_tsm(
     tombstones: &Tombstones,
     lo: i64,
     hi: i64,
-    read_bytes: &Cell<u64>,
+    read_bytes: Option<&AtomicU64>,
     dec: &mut BlockDecoder,
     line: &mut Vec<u8>,
     emit: &mut dyn FnMut(&[u8]) -> Result<()>,
@@ -311,7 +333,9 @@ fn stream_tsm(
             block.resize(b.size as usize, 0);
             file.seek(SeekFrom::Start(b.offset))?;
             file.read_exact(&mut block).context("block truncated")?;
-            read_bytes.set(read_bytes.get() + b.size as u64);
+            if let Some(c) = read_bytes {
+                c.fetch_add(b.size as u64, Ordering::Relaxed);
+            }
             dec.decode(&block, |t, v| {
                 if t >= lo && t <= hi && !is_deleted(&deleted, t) {
                     line.clear();
@@ -502,6 +526,17 @@ mod tests {
     use super::*;
     use crate::tsmdec::tests::{encode_floats, put_uvarint};
 
+    /// 2.x-style location for a test engine dir with bucket "b1".
+    fn test_loc(root: &Path) -> Location {
+        Location {
+            version: 2,
+            data_root: root.join("data"),
+            wal_root: root.join("wal"),
+            db: "b1".into(),
+            rp: None,
+        }
+    }
+
     /// Build a TSM file with one float key and real (encoded) blocks.
     fn tsm_with_points(key: &[u8], blocks: &[&[(i64, f64)]]) -> Vec<u8> {
         let mut out = 0x16D1_16D1u32.to_be_bytes().to_vec();
@@ -592,7 +627,7 @@ mod tests {
         seg.extend_from_slice(&[1, 0, 0]); // partial trailing entry (active segment)
         fs::write(walds.join("_00001.wal"), seg).unwrap();
 
-        let b = Bucket::open(&root, "b1").unwrap();
+        let b = Bucket::open(&test_loc(&root)).unwrap();
         assert_eq!(b.counts(), (1, 1));
         let mut out = Vec::new();
         let n = b
@@ -631,7 +666,7 @@ mod tests {
             tsm_with_points(key, &[&[(10, 1.0), (20, 2.0)]]),
         )
         .unwrap();
-        let b = Bucket::open(&root, "b1").unwrap();
+        let b = Bucket::open(&test_loc(&root)).unwrap();
         // InfluxDB compacts: new file with the same data plus one point, old file removed
         fs::write(
             shard.join("000000002-000000002.tsm"),

@@ -3,7 +3,8 @@
 //! | DECODER  | how the file is written                                                  |
 //! |----------|--------------------------------------------------------------------------|
 //! | native   | i2vm's own TSM/WAL decoder (no influxd needed)                           |
-//! | influxd  | `influxd inspect export-lp --compress` (InfluxDB's own exporter)         |
+//! | influxd  | InfluxDB's own exporter with gzip: `influxd inspect export-lp` (2.x) or  |
+//! |          | `influx_inspect export` (1.x)                                            |
 //!
 //! Both produce the same lines (CI compares them). The files are needed for the 1.0 flow
 //! (`DECODER=influxd` migrate) and for inspecting data; the native `migrate` streams instead.
@@ -12,7 +13,6 @@
 //! never leaves a truncated file that looks finished.
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::Command;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
@@ -21,26 +21,25 @@ use flate2::read::MultiGzDecoder;
 
 use crate::cli::{CommonArgs, Decoder, SourceArgs, WindowArgs};
 use crate::influx;
+use crate::location;
 use crate::native::Bucket;
 use crate::source;
 use crate::state::{chunk_file, State};
-use crate::timeutil::{self, chunks, floor_day, ns, ns_to_time, rfc3339, rfc3339_nano, Time};
-use crate::tsm;
+use crate::timeutil::{self, chunks, floor_day, ns, ns_to_time, rfc3339, Time};
 
 /// The migration window `[start, end)`.
 ///
 /// START, if not given: 1st the TSM files (offline, works on a plain directory copy),
-/// 2nd the InfluxDB API (also sees data that is still only in the WAL).
-pub fn window(src: &SourceArgs, win: &WindowArgs, bucket_id: &str) -> Result<(Time, Time)> {
+/// 2nd the InfluxDB 2.x API (also sees data that is still only in the WAL).
+pub fn window(src: &SourceArgs, win: &WindowArgs, bucket: &Bucket) -> Result<(Time, Time)> {
     let mut start = win.start().map(timeutil::parse_time).transpose()?;
     if start.is_none() {
-        let scan = tsm::bucket_scan(&src.engine_path, bucket_id);
-        if let Some(min) = scan.min_ns {
+        if let Some((min, _)) = bucket.time_range() {
             let oldest = ns_to_time(min);
             log!(
                 "oldest point in TSM files: {} ({} files)",
                 rfc3339(oldest),
-                scan.tsm_files
+                bucket.counts().0
             );
             start = Some(floor_day(oldest));
         }
@@ -51,7 +50,7 @@ pub fn window(src: &SourceArgs, win: &WindowArgs, bucket_id: &str) -> Result<(Ti
             if !(src.bucket().is_some() && src.has_api()) {
                 bail!(
                     "START is not set and the TSM files contain no data yet (still only in the WAL?): \
-                     set START, or BUCKET + INFLUX_URL + INFLUX_TOKEN"
+                     set START (or, for 2.x, BUCKET + INFLUX_URL + INFLUX_TOKEN)"
                 );
             }
             influx::find_oldest(src)?
@@ -96,26 +95,18 @@ pub fn run(
     win: &WindowArgs,
     st: &mut State,
 ) -> Result<()> {
-    let bucket_id = influx::resolve_bucket(src)?;
-    st.bucket_id = Some(bucket_id.clone());
-    let (start, end) = window(src, win, &bucket_id)?;
-    let influxd = match src.decoder {
-        Decoder::Influxd => Some(source::find_influxd().context(
-            "influxd not found in PATH (use the Docker image, install InfluxDB 2.x, or DECODER=native)",
-        )?),
-        Decoder::Native => None,
-    };
-    let native = match src.decoder {
-        Decoder::Native => Some(Bucket::open(&src.engine_path, &bucket_id)?),
-        Decoder::Influxd => None,
-    };
+    let loc = location::resolve(src)?;
+    st.set_location(&loc);
+    let bucket = Bucket::open(&loc)?;
+    let (start, end) = window(src, win, &bucket)?;
+    let native = src.decoder == Decoder::Native;
     log!(
-        "export bucket {bucket_id} from {} ({}), {} .. {} per {}",
-        src.engine_path.display(),
-        if native.is_some() {
+        "export {} ({}), {} .. {} per {}",
+        loc.describe(),
+        if native {
             "native decoder"
         } else {
-            "influxd"
+            "InfluxDB exporter"
         },
         rfc3339(start),
         rfc3339(end),
@@ -132,32 +123,33 @@ pub fn run(
         }
         let part = path.with_extension("gz.part");
         let t0 = Instant::now();
-        if let Some(b) = &native {
+        if native {
             // our decoder -> gzip file
             let f = std::fs::File::create(&part)?;
             let mut gz = flate2::write::GzEncoder::new(
                 std::io::BufWriter::new(f),
                 flate2::Compression::fast(),
             );
-            b.stream(ns(c.start), ns(c.end) - 1, &mut |l| Ok(gz.write_all(l)?))?;
+            let r = bucket.stream(ns(c.start), ns(c.end) - 1, &mut |l| Ok(gz.write_all(l)?));
+            if let Err(e) = r {
+                // error: the half-written chunk is dropped, the next run writes it again
+                drop(gz);
+                let _ = std::fs::remove_file(&part);
+                return Err(e);
+            }
             gz.finish()?.flush()?;
         } else {
-            let influxd = influxd.as_ref().unwrap();
-            let out = Command::new(influxd)
-                .args(["inspect", "export-lp", "--bucket-id", &bucket_id])
-                .arg("--engine-path")
-                .arg(&src.engine_path)
-                .args(["--start", &rfc3339_nano(c.start, 0)])
-                // inclusive end, just before the next chunk (see timeutil::rfc3339_nano)
-                .args(["--end", &rfc3339_nano(c.end, 1)])
-                .arg("--compress")
-                .arg("--output-path")
-                .arg(&part)
-                .output()
-                .with_context(|| format!("cannot run {}", influxd.display()))?;
+            // InfluxDB's own exporter, gzip-compressed, straight into the file
+            let mut cmd = source::exporter(&loc, c.start, c.end)?;
+            if loc.version == 2 {
+                cmd.arg("--compress").arg("--output-path").arg(&part);
+            } else {
+                cmd.arg("-compress").arg("-out").arg(&part);
+            }
+            let out = cmd.output().context("cannot run the InfluxDB exporter")?;
             if !out.status.success() {
                 bail!(
-                    "export-lp failed for {}:\n{}",
+                    "export failed for {}:\n{}",
                     c.label,
                     String::from_utf8_lossy(&out.stderr).trim()
                 );

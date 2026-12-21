@@ -31,6 +31,7 @@
 //! * [`progress`]   - durations, rates and ETAs for the log
 //! * [`logfile`]    - copy of the log in `<export dir>/i2vm.log`
 //! * [`live`]       - live status page `<export dir>/progress.html`
+//! * [`location`]   - where the data lives: InfluxDB 1.x or 2.x layout
 //! * [`inspect`]    - the `inspect` command
 //! * [`export`]     - the `export` command
 //! * [`import`]     - the `import` command and the VictoriaMetrics flush
@@ -58,6 +59,7 @@ mod influx;
 mod inspect;
 mod lineproto;
 mod live;
+mod location;
 mod logfile;
 mod migrate;
 mod native;
@@ -133,14 +135,14 @@ fn run(command: Command) -> anyhow::Result<u8> {
         }
         Command::Compare {
             common,
-            src,
+            mut src,
             vm,
             cmp,
             win: _,
         } => {
             common.ensure_export_dir()?;
             let mut st = state::State::load(&common.export_dir)?;
-            compare::run(&common, &src, &vm, &cmp, &mut st)
+            compare::run(&common, &mut src, &vm, &cmp, &mut st)
         }
         Command::Migrate {
             common,
@@ -168,7 +170,7 @@ fn run(command: Command) -> anyhow::Result<u8> {
                     if no_compare {
                         return Ok(0);
                     }
-                    compare::run(&common, &src, &vm, &cmp, &mut st)
+                    compare::run(&common, &mut src, &vm, &cmp, &mut st)
                 }
             }
         }

@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::BufReader;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -26,6 +26,7 @@ use crate::cli::{Check, CommonArgs, CompareArgs, SourceArgs, StringFields, VmArg
 use crate::http::{self, Req};
 use crate::import;
 use crate::lineproto::{self, FieldValue};
+use crate::location::{self, Location};
 use crate::native;
 use crate::report::{self, ChunkSummary};
 use crate::source;
@@ -146,11 +147,9 @@ impl<'a> LpAgg<'a> {
 pub enum Truth<'a> {
     /// an export file written by `i2vm export`
     File(PathBuf),
-    /// `influxd inspect export-lp`, streamed (independent of our decoder)
-    Influxd {
-        engine: &'a Path,
-        bucket_id: &'a str,
-    },
+    /// InfluxDB's own exporter, streamed (independent of our decoder):
+    /// `influxd inspect export-lp` (2.x) or `influx_inspect export` (1.x)
+    Influxd(&'a Location),
     /// our own decoder (catches import losses, not decoder bugs)
     Native(&'a native::Bucket),
 }
@@ -159,7 +158,8 @@ impl Truth<'_> {
     pub fn name(&self) -> &'static str {
         match self {
             Truth::File(_) => "export file",
-            Truth::Influxd { .. } => "influxd",
+            Truth::Influxd(l) if l.version == 1 => "influx_inspect",
+            Truth::Influxd(_) => "influxd",
             Truth::Native(_) => "native decoder",
         }
     }
@@ -183,13 +183,39 @@ impl Truth<'_> {
         };
         match self {
             Truth::File(p) => source::gz_file(p, &mut f)?,
-            Truth::Influxd { engine, bucket_id } => {
-                source::influxd_stream(engine, bucket_id, start, end, &mut f)?
-            }
+            Truth::Influxd(loc) => source::influxd_stream(loc, start, end, &mut f)?,
             Truth::Native(b) => b.stream(ns(start), ns(end) - 1, &mut f)?,
         };
         Ok(())
     }
+}
+
+/// The expected data of a chunk, aggregated per predicted VictoriaMetrics series.
+pub struct Expected {
+    pub aggs: HashMap<String, Agg>,
+    /// unparsable lines
+    pub bad: u64,
+    /// which source it came from (for the log)
+    pub source: &'static str,
+}
+
+/// Read and aggregate the expected data of `[start, end)` from `truth`. Independent of the
+/// report, so it can run in a thread while the chunk is being imported.
+pub fn expected(
+    truth: &Truth,
+    cmp: &CompareArgs,
+    vm_db: Option<&str>,
+    start: Time,
+    end: Time,
+    on_lines: &mut dyn FnMut(u64),
+) -> Result<Expected> {
+    let mut agg = LpAgg::new(cmp, vm_db, ms(start), ms(end) - 1);
+    truth.feed(start, end, &mut agg, on_lines)?;
+    Ok(Expected {
+        aggs: agg.aggs,
+        bad: agg.bad,
+        source: truth.name(),
+    })
 }
 
 /// One line of VictoriaMetrics' `/api/v1/export` (JSON lines, one object per series).
@@ -328,6 +354,7 @@ impl Report {
 
     /// Compare one chunk: expected data from `truth`, actual data from VictoriaMetrics.
     /// Writes the rows, logs one line and returns the per-status counts.
+    /// Compare one chunk: expected data from `truth`, actual data from VictoriaMetrics.
     #[allow(clippy::too_many_arguments)]
     pub fn chunk(
         &mut self,
@@ -340,12 +367,37 @@ impl Report {
         import_s: Option<f64>,
         on_lines: &mut dyn FnMut(u64),
     ) -> Result<BTreeMap<String, u64>> {
-        let t_check = std::time::Instant::now();
+        let t = std::time::Instant::now();
+        let exp = expected(truth, cmp, vm.vm_db(), start, end, on_lines)?;
+        self.compare(
+            vm,
+            cmp,
+            label,
+            start,
+            end,
+            exp,
+            import_s,
+            t.elapsed().as_secs_f64(),
+        )
+    }
+
+    /// Compare already aggregated expected data with VictoriaMetrics; writes the rows, logs
+    /// one line and returns the per-status counts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compare(
+        &mut self,
+        vm: &VmArgs,
+        cmp: &CompareArgs,
+        label: &str,
+        start: Time,
+        end: Time,
+        exp: Expected,
+        import_s: Option<f64>,
+        check_s: f64,
+    ) -> Result<BTreeMap<String, u64>> {
         // [start, end) in ms, inclusive upper bound = end - 1 ms
         let (lo, hi) = (ms(start), ms(end) - 1);
-        let mut agg = LpAgg::new(cmp, vm.vm_db(), lo, hi);
-        truth.feed(start, end, &mut agg, on_lines)?;
-        let (lp, bad) = (agg.aggs, agg.bad);
+        let (lp, bad) = (exp.aggs, exp.bad);
         let vmagg = aggregate_vm(vm, cmp, lo, hi)?;
         let keys: BTreeSet<&String> = lp.keys().chain(vmagg.keys()).collect();
         let mut stats: BTreeMap<String, u64> = BTreeMap::new();
@@ -383,11 +435,7 @@ impl Report {
         };
         log!(
             "{flag} {label}: {ok}/{n} series ok, points {} {pts_lp} / VM {pts_vm}{bad}",
-            match truth {
-                Truth::File(_) => "export",
-                Truth::Influxd { .. } => "influxd",
-                Truth::Native(_) => "native",
-            }
+            exp.source
         );
         if ok != n {
             self.failed.push(label.to_owned());
@@ -399,7 +447,7 @@ impl Report {
             pts_lp,
             pts_vm,
             import_s,
-            check_s: Some(t_check.elapsed().as_secs_f64()),
+            check_s: Some(check_s),
         });
         for (s, c) in &stats {
             *self.total.entry(s.clone()).or_default() += c;
@@ -454,7 +502,7 @@ impl Report {
 /// flow), otherwise the source chosen by `CHECK` (default: influxd, streamed).
 pub fn run(
     common: &CommonArgs,
-    src: &SourceArgs,
+    src: &mut SourceArgs,
     vm: &VmArgs,
     cmp: &CompareArgs,
     st: &mut State,
@@ -466,11 +514,10 @@ pub fn run(
             common.export_dir.display()
         );
     }
-    let bucket_id = src
-        .bucket_id()
-        .map(str::to_owned)
-        .or_else(|| st.bucket_id.clone());
     import::flush(vm); // make sure everything imported so far is searchable
+                       // where the data came from: options, else what this export folder recorded
+    st.fill_source(src);
+    let mut loc: Option<Location> = None;
     let mut native_bucket: Option<native::Bucket> = None;
     let mut rep = Report::create(common, cmp)?;
     for label in &labels {
@@ -490,26 +537,20 @@ pub fn run(
                 &mut |_| {},
             )?
         } else {
-            let id = bucket_id
-                .as_deref()
-                .context("no export file and no bucket ID known: set BUCKET_ID")?;
+            if cmp.check == Check::Off {
+                bail!("CHECK=off: nothing to compare against");
+            }
+            if loc.is_none() {
+                loc = Some(
+                    location::resolve(src)
+                        .context("no export file for the chunk, and the source is not known")?,
+                );
+            }
+            let l = loc.as_ref().unwrap();
             match cmp.check {
-                Check::Influxd => rep.chunk(
-                    vm,
-                    cmp,
-                    label,
-                    start,
-                    end,
-                    &Truth::Influxd {
-                        engine: &src.engine_path,
-                        bucket_id: id,
-                    },
-                    None,
-                    &mut |_| {},
-                )?,
                 Check::Native => {
                     if native_bucket.is_none() {
-                        native_bucket = Some(native::Bucket::open(&src.engine_path, id)?);
+                        native_bucket = Some(native::Bucket::open(l)?);
                     }
                     rep.chunk(
                         vm,
@@ -522,7 +563,16 @@ pub fn run(
                         &mut |_| {},
                     )?
                 }
-                Check::Off => bail!("CHECK=off: nothing to compare against"),
+                _ => rep.chunk(
+                    vm,
+                    cmp,
+                    label,
+                    start,
+                    end,
+                    &Truth::Influxd(l),
+                    None,
+                    &mut |_| {},
+                )?,
             }
         };
         st.chunk(label).compare = Some(stats);
