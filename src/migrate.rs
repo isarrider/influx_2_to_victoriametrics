@@ -329,7 +329,7 @@ pub fn run(
 
     // summary
     import::flush(vm);
-    let vm_size1 = import::vm_storage_bytes(vm);
+    let vm_size1 = settled_vm_size(vm, vm_size0);
     let rows = summary_rows(
         &bucket_id,
         start,
@@ -359,6 +359,22 @@ pub fn run(
             Ok(0)
         }
     }
+}
+
+/// VictoriaMetrics keeps fresh data in in-memory parts and writes them to disk every few
+/// seconds (`-inmemoryDataFlushInterval`, 5 s by default); only then does `vm_data_size_bytes`
+/// grow. So poll for up to 30 s until the size changed and then stayed stable for one round.
+fn settled_vm_size(vm: &VmArgs, before: Option<u64>) -> Option<u64> {
+    let mut last = import::vm_storage_bytes(vm)?;
+    for _ in 0..6 {
+        std::thread::sleep(Duration::from_secs(5));
+        let now = import::vm_storage_bytes(vm)?;
+        if now == last && Some(now) != before {
+            return Some(now);
+        }
+        last = now;
+    }
+    Some(last)
 }
 
 /// Bytes per point, e.g. `2.31 B/point`.
