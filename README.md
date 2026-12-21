@@ -62,6 +62,40 @@ Suggested settings for the largest bucket:
 
 A compose example is in [`docker-compose.example.yml`](docker-compose.example.yml).
 
+## Plan first: how is this data already in VictoriaMetrics?
+
+If VictoriaMetrics already holds live data from the same sources, run `plan` before migrating. It only reads, so it is safe against production:
+
+```bash
+docker run --rm -v influxdb2-data:/var/lib/influxdb2:ro -v "$PWD/export:/export" \
+  -e BUCKET_ID=<id> -e START=2026-01-01T00:00:00Z -e END=2026-07-01T00:00:00Z \
+  -e VM_URL=http://victoriametrics:8428 \
+  ghcr.io/isarrider/influx_2_to_victoriametrics:latest plan
+```
+
+It decodes a sample (the newest `SAMPLE_HOURS` of data in the window, default 24), predicts the series the migration would create, looks them up in VictoriaMetrics (last 90 days) and prints:
+
+```
+STATUS         SERIES  EXAMPLE
+MATCH_DB           28  °C_value{domain="sensor",entity_id="wohnzimmer_temp"}  [db="home_assistant"]
+LABELS_DIFFER       2  W_value{entity_id="pv",friendly_name="PV"}  [friendly_name: InfluxDB "PV" vs VM "PV power"]
+NOT_IN_VM           1  …
+
+Suggested settings:
+  VM_DB=home_assistant          (your live series carry db="home_assistant")
+  END: no overlap - VictoriaMetrics has no data for these series inside 2026-01-01T00:00:00Z .. 2026-07-01T00:00:00Z
+```
+
+| Status | Meaning | What to do |
+|---|---|---|
+| `MATCH` | same name and labels as the live data | nothing |
+| `MATCH_DB` | same, the live data has a `db` label | use the suggested `VM_DB` |
+| `LABELS_DIFFER` | same name, other labels (e.g. a renamed `friendly_name`) | history and live data would become separate series in Grafana; decide whether that is fine |
+| `NAMING` | found only under another name | use the suggested `SEPARATOR` / `SKIP_*` setting and the matching VM flag |
+| `NOT_IN_VM` | not found | a series that no longer exists live, or a different naming scheme |
+
+If VictoriaMetrics already holds data for these series **inside the migration window**, `plan` suggests `END` = the first such point, so the backfill does not duplicate it. Every series goes to `plan.csv` in the export folder.
+
 ## Before you start
 
 | Check | Why | Risk if skipped |
@@ -111,7 +145,8 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 | `MATCH` | `{db="<VM_DB>"}` | Series selector for the VM side |
 | `REL_TOL` | `1e-9` | Relative tolerance for comparing sums |
 | `NO_COMPARE` | `false` | Same as `CHECK=off` for `migrate` |
-| `EXPORT_DIR` | `/export` | Where chunk files, `state.json`, the reports and `i2vm.log` go |
+| `EXPORT_DIR` | `/export` | The export folder: `state.json`, `progress.html`, the reports, `plan.csv`, `i2vm.log` (and `.lp.gz` files only with `DECODER=influxd` / `export`) |
+| `SAMPLE_HOURS` | `24` | `plan`: hours of the newest data in the window to sample |
 | `LOG_FILE` | `<EXPORT_DIR>/i2vm.log` | Copy of the log, appended per run; `off` disables it |
 
 ## Progress, times and summary
@@ -132,6 +167,23 @@ While `migrate` runs, a progress line appears every 15 seconds, and every chunk 
 | total ETA | throughput of the run so far (estimated TSM bytes per second, import + check) applied to the chunks still to do |
 
 The estimated TSM bytes of a chunk are each file's size times the share of its time range that overlaps the chunk: good for an ETA, not exact.
+
+### Watching it: `progress.html`
+
+`migrate` keeps a live status page in the export folder: status and current step with ETAs, one row per chunk (pending / running / imported / OK / DIFF, lines, import and check time, start and end), the summary at the end, and the last log lines. While the run is active it reloads every 15 seconds; the final version stops reloading.
+
+It is a plain file; i2vm opens no port. On a headless machine, serve the export folder for the duration of the migration with any static web server, read-only, e.g.:
+
+```bash
+docker run --rm -d --name i2vm-web -p 8080:80 \
+  -v /path/to/export:/usr/share/nginx/html:ro nginx:alpine
+# open http://<host>:8080/progress.html ... and when done:
+docker stop i2vm-web
+```
+
+Without a browser, `tail -f /path/to/export/i2vm.log` shows the same progress lines.
+
+### Log file
 
 Everything logged also goes to **`i2vm.log` in the export folder**, appended with a timestamp per line and a separator line per run, so the history survives `docker run --rm`. `LOG_FILE=/path/x.log` puts it elsewhere, `LOG_FILE=off` disables it.
 
@@ -293,6 +345,10 @@ Its output is **identical to `influxd inspect export-lp`**, byte for byte, which
 * An export directory from 1.0 keeps working: chunks done in 1.0 are skipped, and `compare` still uses their `.lp.gz` files.
 * New: `CHECK`, `DECODER`, `UPLOAD_COMPRESSION`.
 
+## Upgrading from 1.2
+
+* New: `plan` (pre-check against data already in VictoriaMetrics) and the live page `progress.html`. Nothing else changes.
+
 ## Upgrading from 1.1
 
 * New: `UPLOAD_COMPRESSION=zstd`, progress lines with ETAs, start/end/duration per chunk (log, `state.json`, HTML), summary at the end, a note when InfluxDB seems to be running, and the log file `i2vm.log` in the export folder. Nothing else changes.
@@ -324,6 +380,8 @@ On every push:
   * `migrate` (native, checked against `influxd`, upload with **zstd**) with the engine volume mounted read-only **while InfluxDB is running**, START auto-detected → every series must be `OK`; the log must contain the summary and the note about the running InfluxDB, `state.json` the chunk times, the HTML report the summary
   * a second run must skip all chunks (resume)
   * `inspect` must list the bucket with the right time range and suggest its ID
+  * `plan` against the empty VM must report `NOT_IN_VM` and no overlap; after the migration it must report `MATCH_DB`, suggest `VM_DB=home_assistant` and an `END` (overlap)
+  * `progress.html` must be finished, contain the summary and no longer reload
   * **offline**: InfluxDB stopped, only the data directory, no API, no START, `UPLOAD_COMPRESSION=none` → START detected from the TSM files, every series `OK`, HTML report written
   * negative test: after one series is deleted in VM, `compare` must fail and report `MISSING_IN_VM`
 
