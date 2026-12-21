@@ -1,0 +1,124 @@
+//! i2vm - migrate InfluxDB 2.x data to VictoriaMetrics and verify it, series by series.
+//!
+//! Commands:
+//!
+//! | command   | what it does                                                                    |
+//! |-----------|---------------------------------------------------------------------------------|
+//! | `inspect` | list the buckets in an engine dir with size, series and time range (offline)    |
+//! | `export`  | `influxd inspect export-lp`, one gzip file per time chunk                       |
+//! | `import`  | POST the exported line protocol to VictoriaMetrics `/write` (batched, retries)  |
+//! | `compare` | per chunk and series: point count, value sum, first/last timestamp              |
+//! | `migrate` | export + import + compare (default command of the Docker image)                 |
+//!
+//! Every option can also be given as an environment variable (see `--help`).
+//! Progress is kept in `<export-dir>/state.json`: an interrupted run resumes where it stopped
+//! and a chunk is never imported twice (unless `--force`).
+//!
+//! Module map:
+//!
+//! * [`cli`]        - command line / environment variables (clap)
+//! * [`timeutil`]   - RFC3339 parsing and formatting, time chunks
+//! * [`state`]      - `state.json` (resume support)
+//! * [`http`]       - HTTP with basic auth and retries (ureq)
+//! * [`influx`]     - optional InfluxDB API calls (bucket name -> ID, oldest point, names)
+//! * [`tsm`]        - offline reader for the index of InfluxDB's TSM files
+//! * [`inspect`]    - the `inspect` command
+//! * [`export`]     - the `export` command
+//! * [`import`]     - the `import` command and the VictoriaMetrics flush
+//! * [`lineproto`]  - InfluxDB line protocol parser (for compare)
+//! * [`compare`]    - the `compare` command
+//! * [`report`]     - the static HTML report
+
+// Log to stderr with a fixed prefix; stdout is reserved for command output (`inspect`).
+// Defined before the module declarations so every module can use it.
+macro_rules! log {
+    ($($t:tt)*) => { eprintln!("[i2vm] {}", format!($($t)*)) };
+}
+
+mod cli;
+mod compare;
+mod export;
+mod http;
+mod import;
+mod influx;
+mod inspect;
+mod lineproto;
+mod report;
+mod state;
+mod timeutil;
+mod tsm;
+
+use std::process::ExitCode;
+
+use clap::Parser;
+
+use cli::{Cli, Command};
+
+/// The version shown in logs, `--version` and the HTML report.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli.command) {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            // `{:#}` prints the whole anyhow context chain on one line.
+            log!("ERROR: {e:#}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Dispatch one command. Returns the process exit code:
+/// 0 = success, 1 = compare found differences (errors are returned as `Err`).
+fn run(command: Command) -> anyhow::Result<u8> {
+    let name = command.name();
+    log!("i2vm {VERSION}: {name}");
+    match command {
+        Command::Inspect { src } => inspect::run(&src),
+        Command::Export {
+            common,
+            mut src,
+            win,
+        } => {
+            common.ensure_export_dir()?;
+            let mut st = state::State::load(&common.export_dir)?;
+            export::run(&common, &mut src, &win, &mut st)?;
+            Ok(0)
+        }
+        Command::Import { common, vm, win } => {
+            common.ensure_export_dir()?;
+            let mut st = state::State::load(&common.export_dir)?;
+            import::run(&common, &vm, &win, &mut st)?;
+            Ok(0)
+        }
+        Command::Compare {
+            common,
+            vm,
+            cmp,
+            win: _,
+        } => {
+            common.ensure_export_dir()?;
+            let mut st = state::State::load(&common.export_dir)?;
+            compare::run(&common, &vm, &cmp, &mut st)
+        }
+        Command::Migrate {
+            common,
+            mut src,
+            win,
+            vm,
+            cmp,
+            no_compare,
+        } => {
+            common.ensure_export_dir()?;
+            // One State for all three steps, so they see each other's progress.
+            let mut st = state::State::load(&common.export_dir)?;
+            export::run(&common, &mut src, &win, &mut st)?;
+            import::run(&common, &vm, &win, &mut st)?;
+            if no_compare {
+                return Ok(0);
+            }
+            compare::run(&common, &vm, &cmp, &mut st)
+        }
+    }
+}

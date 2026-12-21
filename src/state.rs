@@ -1,0 +1,131 @@
+//! `state.json` - remembers which chunks are exported, imported and compared.
+//!
+//! The file is the resume mechanism: every step skips chunks the state marks as done, so a run
+//! that was interrupted (or repeated) continues where it stopped and never imports a chunk twice.
+//! It is written atomically (temp file + rename) after every chunk.
+//!
+//! The format is the same as in the former Python version (0.x), so existing export
+//! directories keep working.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// Progress of one chunk (e.g. `2024-01`).
+#[derive(Serialize, Deserialize, Default, Debug, Clone)]
+pub struct ChunkState {
+    /// `influxd inspect export-lp` finished and the `.lp.gz` file is complete.
+    #[serde(default)]
+    pub exported: bool,
+    /// All lines were accepted by VictoriaMetrics.
+    #[serde(default)]
+    pub imported: bool,
+    /// Chunk window `[start, end)` as RFC3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
+    /// Line count and size of the export file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// Lines sent to VictoriaMetrics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_lines: Option<u64>,
+    /// Result of the last compare: status -> number of series.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare: Option<BTreeMap<String, u64>>,
+}
+
+#[derive(Serialize, Deserialize, Default, Debug)]
+pub struct State {
+    /// i2vm version that last wrote the file.
+    #[serde(default)]
+    pub version: String,
+    /// Chunk label -> progress. A BTreeMap keeps the labels sorted, i.e. in time order.
+    #[serde(default)]
+    pub chunks: BTreeMap<String, ChunkState>,
+    #[serde(skip)]
+    path: PathBuf,
+}
+
+impl State {
+    /// Load `<dir>/state.json`, or start empty if it does not exist yet.
+    pub fn load(dir: &Path) -> Result<State> {
+        let path = dir.join("state.json");
+        let mut st = if path.exists() {
+            let raw = fs::read_to_string(&path)
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            serde_json::from_str::<State>(&raw)
+                .with_context(|| format!("{} is not valid", path.display()))?
+        } else {
+            State::default()
+        };
+        st.path = path;
+        Ok(st)
+    }
+
+    /// Progress entry of one chunk (created on first use).
+    pub fn chunk(&mut self, label: &str) -> &mut ChunkState {
+        self.chunks.entry(label.to_owned()).or_default()
+    }
+
+    /// Labels of all exported chunks, in time order.
+    pub fn exported_labels(&self) -> Vec<String> {
+        self.chunks
+            .iter()
+            .filter(|(_, c)| c.exported)
+            .map(|(l, _)| l.clone())
+            .collect()
+    }
+
+    /// Write atomically: a crash never leaves a half-written state.json behind.
+    pub fn save(&mut self) -> Result<()> {
+        self.version = crate::VERSION.to_owned();
+        let tmp = self.path.with_extension("json.tmp");
+        let body = serde_json::to_string_pretty(self)?;
+        fs::write(&tmp, body).with_context(|| format!("cannot write {}", tmp.display()))?;
+        fs::rename(&tmp, &self.path)
+            .with_context(|| format!("cannot replace {}", self.path.display()))?;
+        Ok(())
+    }
+}
+
+/// Path of a chunk's export file.
+pub fn chunk_file(dir: &Path, label: &str) -> PathBuf {
+    dir.join(format!("{label}.lp.gz"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_python_era_state() {
+        // state.json as written by i2vm 0.2.0 (Python)
+        let raw = r#"{"chunks": {"2024-01": {"bytes": 10, "compare": {"OK": 9}, "end": "2024-02-01T00:00:00Z",
+            "exported": true, "imported": true, "imported_lines": 5, "lines": 5,
+            "start": "2024-01-01T00:00:00Z"}}, "version": "0.2.0"}"#;
+        let st: State = serde_json::from_str(raw).unwrap();
+        let c = &st.chunks["2024-01"];
+        assert!(c.exported && c.imported);
+        assert_eq!(c.lines, Some(5));
+        assert_eq!(c.compare.as_ref().unwrap()["OK"], 9);
+    }
+
+    #[test]
+    fn save_and_reload() {
+        let dir = std::env::temp_dir().join(format!("i2vm-state-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut st = State::load(&dir).unwrap();
+        st.chunk("2024-02").exported = true;
+        st.save().unwrap();
+        let st2 = State::load(&dir).unwrap();
+        assert_eq!(st2.exported_labels(), vec!["2024-02".to_string()]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

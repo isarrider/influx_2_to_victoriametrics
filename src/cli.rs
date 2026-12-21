@@ -1,0 +1,304 @@
+//! Command line and environment variables.
+//!
+//! Every option has an environment variable of the same meaning (shown in `--help`), because the
+//! tool mostly runs as a Docker container configured with `-e VAR=...`.
+//!
+//! Empty environment variables (`-e START=`, common in compose files) mean "not set": clap passes
+//! them through as empty strings, so the getters below turn `""` into `None`.
+
+use std::path::PathBuf;
+
+use anyhow::Context;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+/// Top-level command line.
+#[derive(Parser, Debug)]
+#[command(
+    name = "i2vm",
+    version,
+    about = "Migrate InfluxDB 2.x data to VictoriaMetrics and verify it, series by series",
+    long_about = "Migrate InfluxDB 2.x data to VictoriaMetrics and verify it, series by series.\n\n\
+        inspect  list the buckets in the engine dir with size, series and time range (offline)\n\
+        export   influxd inspect export-lp, one gzip file per time chunk\n\
+        import   POST the exported line protocol to VictoriaMetrics /write (batched, gzip, retries)\n\
+        compare  per chunk and series: point count, value sum, first/last timestamp\n\
+        migrate  export + import + compare in one go (default command of the Docker image)\n\n\
+        Every option can also be given as an environment variable (shown as [env: ...]).\n\
+        Progress is kept in <export-dir>/state.json, so an interrupted run resumes where it\n\
+        stopped and chunks are never imported twice (unless --force)."
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// The five commands. Each one only takes the option groups it needs.
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// List buckets in the engine dir (size, series, first/last time) - offline
+    Inspect {
+        #[command(flatten)]
+        src: SourceArgs,
+    },
+    /// Export chunks with `influxd inspect export-lp`
+    Export {
+        #[command(flatten)]
+        common: CommonArgs,
+        #[command(flatten)]
+        src: SourceArgs,
+        #[command(flatten)]
+        win: WindowArgs,
+    },
+    /// Import exported chunks into VictoriaMetrics
+    Import {
+        #[command(flatten)]
+        common: CommonArgs,
+        #[command(flatten)]
+        vm: VmArgs,
+        #[command(flatten)]
+        win: WindowArgs,
+    },
+    /// Compare exported chunks with VictoriaMetrics
+    Compare {
+        #[command(flatten)]
+        common: CommonArgs,
+        #[command(flatten)]
+        vm: VmArgs,
+        #[command(flatten)]
+        cmp: CompareArgs,
+        #[command(flatten)]
+        win: WindowArgs,
+    },
+    /// Export + import + compare
+    Migrate {
+        #[command(flatten)]
+        common: CommonArgs,
+        #[command(flatten)]
+        src: SourceArgs,
+        #[command(flatten)]
+        win: WindowArgs,
+        #[command(flatten)]
+        vm: VmArgs,
+        #[command(flatten)]
+        cmp: CompareArgs,
+        /// Skip the compare step
+        #[arg(long, env = "NO_COMPARE")]
+        no_compare: bool,
+    },
+}
+
+impl Command {
+    /// Name for the start-up log line.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Command::Inspect { .. } => "inspect",
+            Command::Export { .. } => "export",
+            Command::Import { .. } => "import",
+            Command::Compare { .. } => "compare",
+            Command::Migrate { .. } => "migrate",
+        }
+    }
+}
+
+/// Turn an empty string (from `-e VAR=`) into `None`.
+fn nonempty(v: &Option<String>) -> Option<&str> {
+    v.as_deref().filter(|s| !s.is_empty())
+}
+
+// ---------------------------------------------------------------------------------------------
+// paths
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Args, Debug)]
+#[command(next_help_heading = "Paths")]
+pub struct CommonArgs {
+    /// Where chunk files, state.json and the reports go
+    #[arg(long, env = "EXPORT_DIR", default_value = "/export")]
+    pub export_dir: PathBuf,
+}
+
+impl CommonArgs {
+    pub fn ensure_export_dir(&self) -> anyhow::Result<()> {
+        std::fs::create_dir_all(&self.export_dir)
+            .with_context(|| format!("cannot create export dir {}", self.export_dir.display()))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// InfluxDB source
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Args, Debug)]
+#[command(next_help_heading = "InfluxDB 2.x source")]
+pub struct SourceArgs {
+    /// InfluxDB engine dir (mount it read-only)
+    #[arg(long, env = "ENGINE_PATH", default_value = "/var/lib/influxdb2/engine")]
+    pub engine_path: PathBuf,
+    /// Bucket ID (find it with `i2vm inspect`)
+    #[arg(long, env = "BUCKET_ID")]
+    pub bucket_id: Option<String>,
+    /// Bucket name, resolved to an ID via the API (needs INFLUX_URL + INFLUX_TOKEN)
+    #[arg(long, env = "BUCKET")]
+    pub bucket: Option<String>,
+    /// Only needed for BUCKET, bucket names in inspect and the START fallback, e.g. http://influxdb:8086
+    #[arg(long, env = "INFLUX_URL")]
+    pub influx_url: Option<String>,
+    /// InfluxDB API token
+    #[arg(long, env = "INFLUX_TOKEN", hide_env_values = true)]
+    pub influx_token: Option<String>,
+    /// InfluxDB organisation (only if a bucket name exists in several orgs)
+    #[arg(long, env = "INFLUX_ORG")]
+    pub influx_org: Option<String>,
+}
+
+impl SourceArgs {
+    pub fn bucket_id(&self) -> Option<&str> {
+        nonempty(&self.bucket_id)
+    }
+    pub fn bucket(&self) -> Option<&str> {
+        nonempty(&self.bucket)
+    }
+    pub fn influx_url(&self) -> Option<&str> {
+        nonempty(&self.influx_url)
+    }
+    pub fn influx_token(&self) -> Option<&str> {
+        nonempty(&self.influx_token)
+    }
+    pub fn influx_org(&self) -> Option<&str> {
+        nonempty(&self.influx_org)
+    }
+    /// True if the optional InfluxDB API can be used.
+    pub fn has_api(&self) -> bool {
+        self.influx_url().is_some() && self.influx_token().is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// time window
+// ---------------------------------------------------------------------------------------------
+
+/// Size of one export file / compare unit.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chunk {
+    Year,
+    Month,
+    Week,
+    Day,
+}
+
+#[derive(Args, Debug)]
+#[command(next_help_heading = "Time window")]
+pub struct WindowArgs {
+    /// RFC3339; empty = oldest point from the TSM files (offline), fallback: InfluxDB API
+    #[arg(long, env = "START")]
+    pub start: Option<String>,
+    /// RFC3339 or 'now', exclusive. Set it to the moment your writers switched to VM [default: now]
+    #[arg(long, env = "END")]
+    pub end: Option<String>,
+    /// Size of one export file / compare unit
+    #[arg(long, env = "CHUNK", value_enum, default_value = "month")]
+    pub chunk: Chunk,
+    /// Redo chunks that state.json marks as done (re-importing creates duplicates)
+    #[arg(long, env = "FORCE")]
+    pub force: bool,
+}
+
+impl WindowArgs {
+    pub fn start(&self) -> Option<&str> {
+        nonempty(&self.start)
+    }
+    pub fn end(&self) -> Option<&str> {
+        nonempty(&self.end)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// VictoriaMetrics
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Args, Debug)]
+#[command(next_help_heading = "VictoriaMetrics")]
+pub struct VmArgs {
+    /// Single-node URL (or vminsert/vmselect behind vmauth)
+    #[arg(long, env = "VM_URL", default_value = "http://victoriametrics:8428")]
+    pub vm_url: String,
+    /// Value for /write?db=... - must match the db label of your live data; empty = none
+    #[arg(long, env = "VM_DB")]
+    pub vm_db: Option<String>,
+    /// Basic auth user
+    #[arg(long, env = "VM_USER")]
+    pub vm_user: Option<String>,
+    /// Basic auth password
+    #[arg(long, env = "VM_PASSWORD", hide_env_values = true)]
+    pub vm_password: Option<String>,
+    /// Uncompressed bytes per /write request
+    #[arg(long, env = "BATCH_BYTES", default_value_t = 8 * 1024 * 1024)]
+    pub batch_bytes: usize,
+    /// HTTP read timeout in seconds (the compare export of a big chunk can take a while)
+    #[arg(long, env = "TIMEOUT", default_value_t = 3600)]
+    pub timeout: u64,
+}
+
+impl VmArgs {
+    pub fn vm_db(&self) -> Option<&str> {
+        nonempty(&self.vm_db)
+    }
+    pub fn auth(&self) -> crate::http::Auth {
+        crate::http::Auth {
+            user: nonempty(&self.vm_user).map(str::to_owned),
+            password: nonempty(&self.vm_password).map(str::to_owned),
+        }
+    }
+    /// Base URL without trailing slash, plus `path`.
+    pub fn url(&self, path: &str) -> String {
+        format!("{}{}", self.vm_url.trim_end_matches('/'), path)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// compare (mirror the VictoriaMetrics flags, so the compare predicts VM's metric names)
+// ---------------------------------------------------------------------------------------------
+
+/// How VictoriaMetrics treats string fields.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StringFields {
+    /// VM default: a string field becomes a series with value 0
+    Zero,
+    /// String-field series are dropped (e.g. via relabeling)
+    Skip,
+}
+
+#[derive(Args, Debug)]
+#[command(next_help_heading = "Compare (mirror your VictoriaMetrics flags)")]
+pub struct CompareArgs {
+    /// VM -influxDBLabel
+    #[arg(long, env = "DB_LABEL", default_value = "db")]
+    pub db_label: String,
+    /// VM -influxMeasurementFieldSeparator
+    #[arg(long, env = "SEPARATOR", default_value = "_")]
+    pub separator: String,
+    /// VM runs with -influxSkipMeasurement
+    #[arg(long, env = "SKIP_MEASUREMENT")]
+    pub skip_measurement: bool,
+    /// VM runs with -influxSkipSingleField
+    #[arg(long, env = "SKIP_SINGLE_FIELD")]
+    pub skip_single_field: bool,
+    /// VictoriaMetrics stores string fields (e.g. HA's friendly_name_str) as series with value 0
+    #[arg(long, env = "STRING_FIELDS", value_enum, default_value = "zero")]
+    pub string_fields: StringFields,
+    /// Series selector for the VM side [default: {db="<VM_DB>"}]
+    #[arg(long, env = "MATCH")]
+    pub r#match: Option<String>,
+    /// Relative tolerance when comparing sums
+    #[arg(long, env = "REL_TOL", default_value_t = 1e-9)]
+    pub rel_tol: f64,
+    /// CSV report path [default: <export-dir>/compare_report.csv]
+    #[arg(long, env = "REPORT")]
+    pub report: Option<PathBuf>,
+}
+
+impl CompareArgs {
+    pub fn match_selector(&self) -> Option<&str> {
+        nonempty(&self.r#match)
+    }
+}
