@@ -148,18 +148,21 @@ echo "== compare from state.json alone (no DATABASE option)"
 docker run --rm --network "$NET" -v i2vm-influx1-data:/var/lib/influxdb:ro -v "$WORK/export:/export" \
   -e VM_URL=http://victoriametrics:8428 -e VM_DB=home "$IMAGE" compare
 
-echo "== offline: InfluxDB stopped, sequential native check, START from the TSM files"
+echo "== offline: InfluxDB stopped, sequential native check, START from the TSM files,"
+echo "   upload after each batch and no read-ahead (the non-default paths)"
 docker stop i2vm-influx1 >/dev/null
 docker run --rm --network "$NET" \
   -v i2vm-influx1-data:/var/lib/influxdb:ro -v "$WORK/export-offline:/export" \
   -e DATABASE=home -e RETENTION_POLICY=autogen -e END=2024-04-01T00:00:00Z \
   -e VM_URL=http://victoriametrics:8428 -e VM_DB=offline -e CHECK=native -e PARALLEL_CHECK=false \
-  -e STATUS_KEEP=false \
+  -e STATUS_KEEP=false -e PIPELINE=false -e READ_AHEAD=0 \
   "$IMAGE" migrate 2>&1 | tee "$WORK/offline.log"
 grep -q "oldest point in TSM files: 2024-01-01T00:00:00Z" "$WORK/offline.log" \
   || { echo "FAIL: START not detected from TSM files"; exit 1; }
 grep -q "all series match" "$WORK/offline.log" || { echo "FAIL: offline migration does not match"; exit 1; }
 grep -q "via native decoder)" "$WORK/offline.log" || { echo "FAIL: sequential native check not used"; exit 1; }
+grep -q "after each batch; read-ahead: off" "$WORK/offline.log" || { echo "FAIL: PIPELINE=false / READ_AHEAD=0 not applied"; exit 1; }
+grep -q "while decoding; read-ahead: 8 MiB" "$WORK/migrate.log" || { echo "FAIL: defaults (pipeline, read-ahead) not shown"; exit 1; }
 
 echo "== status page: migrate with the defaults (port 4444, STATUS_KEEP=true): the page stays after the run"
 mkdir -p "$WORK/export-status"
