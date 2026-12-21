@@ -86,6 +86,7 @@ run_i2vm() {
     -v "$WORK/export:/export" \
     -e DATABASE=home -e RETENTION_POLICY=autogen -e END=2024-04-01T00:00:00Z \
     -e VM_URL=http://victoriametrics:8428 -e VM_DB=home -e UPLOAD_COMPRESSION=zstd \
+    -e STATUS_KEEP=false \
     "$@" "$IMAGE" "$cmd"
 }
 
@@ -153,18 +154,19 @@ docker run --rm --network "$NET" \
   -v i2vm-influx1-data:/var/lib/influxdb:ro -v "$WORK/export-offline:/export" \
   -e DATABASE=home -e RETENTION_POLICY=autogen -e END=2024-04-01T00:00:00Z \
   -e VM_URL=http://victoriametrics:8428 -e VM_DB=offline -e CHECK=native -e PARALLEL_CHECK=false \
+  -e STATUS_KEEP=false \
   "$IMAGE" migrate 2>&1 | tee "$WORK/offline.log"
 grep -q "oldest point in TSM files: 2024-01-01T00:00:00Z" "$WORK/offline.log" \
   || { echo "FAIL: START not detected from TSM files"; exit 1; }
 grep -q "all series match" "$WORK/offline.log" || { echo "FAIL: offline migration does not match"; exit 1; }
 grep -q "via native decoder)" "$WORK/offline.log" || { echo "FAIL: sequential native check not used"; exit 1; }
 
-echo "== status page: migrate with STATUS_KEEP, the page stays after the run, then docker stop"
+echo "== status page: migrate with the defaults (port 4444, STATUS_KEEP=true): the page stays after the run"
 mkdir -p "$WORK/export-status"
-docker run -d --name i2vm-status --network "$NET" -p 127.0.0.1:18080:8080 \
+docker run -d --name i2vm-status --network "$NET" -p 127.0.0.1:18080:4444 \
   -v i2vm-influx1-data:/var/lib/influxdb:ro -v "$WORK/export-status:/export" \
   -e DATABASE=home -e RETENTION_POLICY=autogen -e END=2024-04-01T00:00:00Z \
-  -e VM_URL=http://victoriametrics:8428 -e VM_DB=status -e CHECK=native -e STATUS_KEEP=true \
+  -e VM_URL=http://victoriametrics:8428 -e VM_DB=status -e CHECK=native \
   "$IMAGE" migrate >/dev/null
 phase=""
 for _ in $(seq 90); do
@@ -198,13 +200,18 @@ PY
 curl -fsS http://127.0.0.1:18080/files/compare_report.csv | head -1 | grep -q '^chunk,' || { echo "FAIL: report download"; exit 1; }
 [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/files/../state.json)" = 404 ] || { echo "FAIL: path escape"; exit 1; }
 [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18080/api/status)" = 405 ] || { echo "FAIL: POST allowed"; exit 1; }
+curl -fsS -o "$WORK/bundle.tar.gz" http://127.0.0.1:18080/download/i2vm-export.tar.gz
+tar tzf "$WORK/bundle.tar.gz" | tee "$WORK/bundle.txt"
+for f in state.json status.json compare_report.csv compare_report.html i2vm.log; do
+  grep -qx "i2vm-export/$f" "$WORK/bundle.txt" || { echo "FAIL: $f missing in the download bundle"; exit 1; }
+done
 docker stop -t 20 i2vm-status >/dev/null
 rc=$(docker wait i2vm-status 2>/dev/null || docker inspect -f '{{.State.ExitCode}}' i2vm-status)
 [ "$rc" = 0 ] || { echo "FAIL: exit code after docker stop with STATUS_KEEP: $rc"; exit 1; }
 grep -q '"phase":"finished"' "$WORK/export-status/status.json" || { echo "FAIL: status.json not finished"; exit 1; }
 
 echo "== i2vm serve: the page of the finished run from the folder (mounted read-only)"
-docker run -d --name i2vm-serve -p 127.0.0.1:18081:8080 -v "$WORK/export-status:/export:ro" "$IMAGE" serve >/dev/null
+docker run -d --name i2vm-serve -p 127.0.0.1:18081:4444 -v "$WORK/export-status:/export:ro" "$IMAGE" serve >/dev/null
 for _ in $(seq 20); do curl -fsS -o /dev/null http://127.0.0.1:18081/healthz 2>/dev/null && break; sleep 1; done
 curl -fsS http://127.0.0.1:18081/api/status | python3 -c '
 import json, sys

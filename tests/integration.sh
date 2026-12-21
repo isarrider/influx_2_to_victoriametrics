@@ -68,6 +68,7 @@ run_i2vm() {
     -e BUCKET=home_assistant -e INFLUX_URL=http://influxdb:8086 -e INFLUX_TOKEN="$TOKEN" -e INFLUX_ORG=test \
     -e END=2024-04-01T00:00:00Z \
     -e VM_URL=http://victoriametrics:8428 -e VM_DB=home_assistant -e UPLOAD_COMPRESSION=zstd \
+    -e STATUS_KEEP=false \
     "$IMAGE" "$@"
 }
 
@@ -167,6 +168,7 @@ run_offline() {
     -v "$WORK/export-offline:/export" \
     -e BUCKET_ID="$BUCKET_ID" -e END=2024-04-01T00:00:00Z \
     -e VM_URL=http://victoriametrics:8428 -e VM_DB=offline -e UPLOAD_COMPRESSION=none \
+    -e STATUS_KEEP=false \
     "$IMAGE" "$@"
 }
 run_offline inspect | tee "$WORK/inspect-offline.log"
