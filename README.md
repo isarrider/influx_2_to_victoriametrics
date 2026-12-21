@@ -70,7 +70,7 @@ A compose example is in [`docker-compose.example.yml`](docker-compose.example.ym
 | `END` = the moment your writers switched to VictoriaMetrics | Otherwise the backfill overlaps data VM already has, so you get duplicates | 🟡 Compare reports `DIFF_COUNT` / `EXTRA_IN_VM` |
 | `VM_DB` gives the same `db` label as your live data | VM adds `db=<VM_DB>` from `/write?db=…`; a different value means separate series | 🟡 History and live data show up as two series in Grafana |
 | Your VM InfluxDB flags are mirrored (see [Configuration](#configuration)) | Compare has to predict VM's metric names | 🟢 Only affects the compare |
-| InfluxDB may keep running | Export reads the files read-only. Once your writers point to VM, the data no longer changes anyway | 🟢 – |
+| **Stop InfluxDB** (recommended) | i2vm only reads the files, InfluxDB itself is not needed. Stopped, nothing compacts or changes between import and check, and the board has more RAM and IO for the migration. i2vm warns if the WAL changed in the last 5 minutes | 🟡 Running works too (files are re-listed per chunk), but is slower and can show harmless differences while InfluxDB writes |
 
 To check which `db` label your live series have:
 
@@ -100,7 +100,7 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 | `VM_DB` | – | Sent as `/write?db=…` and becomes the `db` label. Empty = no label |
 | `VM_USER` / `VM_PASSWORD` | – | Basic auth |
 | `BATCH_BYTES` | `8388608` | Uncompressed bytes per `/write` request |
-| `UPLOAD_COMPRESSION` | `gzip` | `gzip` saves bandwidth; `none` saves CPU on small boards when VM is on the LAN |
+| `UPLOAD_COMPRESSION` | `gzip` | `gzip`: works with every VM. `zstd`: less CPU and fewer bytes than gzip, needs a recent VM with zstd ingestion. `none`: least CPU, most bytes (fine on a LAN) |
 | **Check / compare** | | |
 | `CHECK` | `influxd` | Reference for the check: `influxd` (independent, needs `influxd`, which is in the image), `native` (our decoder again: catches import losses only), `off` |
 | `DB_LABEL` | `db` | VM `-influxDBLabel` |
@@ -112,6 +112,38 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 | `REL_TOL` | `1e-9` | Relative tolerance for comparing sums |
 | `NO_COMPARE` | `false` | Same as `CHECK=off` for `migrate` |
 | `EXPORT_DIR` | `/export` | Where chunk files, `state.json` and the report go |
+
+## Progress, times and summary
+
+While `migrate` runs, a progress line appears every 15 seconds, and every chunk ends with its exact times:
+
+```
+[i2vm]   2026-03 import  42% · 5.83 M lines · 412 k/s · chunk ETA 1m35s · total ETA 1h12m
+[i2vm]   2026-03 check   71% · 9.87 M lines · 380 k/s · chunk ETA 14.2s · total ETA 1h03m
+[i2vm] 2026-03: done in 1m48s (import 52.3s, check 55.7s via influxd) · 2026-12-21 20:31:02 → 2026-12-21 20:32:50 · total ETA 1h02m
+```
+
+| Value | How it is computed |
+|---|---|
+| import % | TSM block bytes read so far / estimated TSM bytes of the chunk |
+| check % | lines checked / lines imported for the chunk |
+| chunk ETA | time so far, extrapolated by the share done; during the import it includes the expected check (ratio check/import of the chunks so far, 1:1 at the start) |
+| total ETA | throughput of the run so far (estimated TSM bytes per second, import + check) applied to the chunks still to do |
+
+The estimated TSM bytes of a chunk are each file's size times the share of its time range that overlaps the chunk: good for an ETA, not exact.
+
+Times are wall-clock in the container's time zone. For local time, pass `-e TZ=Europe/Berlin -v /etc/localtime:/etc/localtime:ro`; otherwise UTC. Every chunk's start, end, import and check time is also stored in `state.json` and shown in the HTML report.
+
+At the end, a **summary** goes to the log and to the top of the HTML report:
+
+| Line | Meaning |
+|---|---|
+| Points imported | lines sent to VM in this run |
+| InfluxDB TSM size (window) | estimated on-disk size of the migrated window in InfluxDB, and bytes per point |
+| TSM blocks read | what the decoder actually read |
+| Line protocol sent | raw size → size on the wire, with the compression ratio |
+| VictoriaMetrics growth | `vm_data_size_bytes` from VM's `/metrics` after minus before the run, and bytes per point. It is measured **before** VM's background merges (merged data is usually smaller), and it includes anything else written to VM meanwhile, so it is exact only on a VM that receives nothing else. `n/a` if `/metrics` is not reachable (e.g. behind vmauth) |
+| Time / Throughput | total, import and check times; lines per second |
 
 ## Reading the compare report
 
@@ -258,6 +290,10 @@ Its output is **identical to `influxd inspect export-lp`**, byte for byte, which
 * An export directory from 1.0 keeps working: chunks done in 1.0 are skipped, and `compare` still uses their `.lp.gz` files.
 * New: `CHECK`, `DECODER`, `UPLOAD_COMPRESSION`.
 
+## Upgrading from 1.1
+
+* New: `UPLOAD_COMPRESSION=zstd`, progress lines with ETAs, start/end/duration per chunk (log, `state.json`, HTML), summary at the end, and a note when InfluxDB seems to be running. Nothing else changes.
+
 ## Upgrading from 0.x (Python)
 
 1.0.0 is a rewrite in Rust with the same commands, options, environment variables, `state.json` format and reports. An export directory from 0.x can be reused as it is: chunks marked as exported/imported are skipped, and `compare` works on the existing `.lp.gz` files. The only visible change is in the start-up log line (`i2vm 1.0.0`).
@@ -282,7 +318,7 @@ On every push:
   * it starts InfluxDB 2 and VictoriaMetrics, and writes three months of Home-Assistant-like data (floats, ints, bools, string fields, escaped tags, a measurement with a space, a series with a different tag set, sub-millisecond timestamps)
   * a predicate delete creates real tombstones, and a batch with tricky values (all types, escapes, float formats like `1e+21` and `1.5e-07`) is kept in the WAL
   * **decoder check**: our decoder and `influxd inspect export-lp` export the same window; after sorting, both must be **byte-identical**
-  * `migrate` (native, checked against `influxd`) with the engine volume mounted read-only **while InfluxDB is running**, START auto-detected → every series must be `OK`
+  * `migrate` (native, checked against `influxd`, upload with **zstd**) with the engine volume mounted read-only **while InfluxDB is running**, START auto-detected → every series must be `OK`; the log must contain the summary and the note about the running InfluxDB, `state.json` the chunk times, the HTML report the summary
   * a second run must skip all chunks (resume)
   * `inspect` must list the bucket with the right time range and suggest its ID
   * **offline**: InfluxDB stopped, only the data directory, no API, no START, `UPLOAD_COMPRESSION=none` → START detected from the TSM files, every series `OK`, HTML report written
