@@ -16,20 +16,21 @@
 //! the arrays of the one series currently being parsed (16 bytes per point).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use flate2::read::MultiGzDecoder;
 use serde::Deserialize;
 
-use crate::cli::{CommonArgs, CompareArgs, StringFields, VmArgs};
+use crate::cli::{Check, CommonArgs, CompareArgs, SourceArgs, StringFields, VmArgs};
 use crate::http::{self, Req};
 use crate::import;
 use crate::lineproto::{self, FieldValue};
+use crate::native;
 use crate::report::{self, ChunkSummary};
+use crate::source;
 use crate::state::{chunk_file, State};
-use crate::timeutil::{self, fmt_ms, ms};
+use crate::timeutil::{self, fmt_ms, ms, ns, Time};
 
 /// Running aggregate of one series.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -71,50 +72,57 @@ fn metric_name(cmp: &CompareArgs, meas: &str, field: &str, nfields: usize) -> St
     }
 }
 
-/// Aggregate one export file over `[lo_ms, hi_ms]`. Returns the aggregates and the number of
-/// unparsable lines.
-fn aggregate_lp(
-    path: &Path,
+/// Aggregates line-protocol lines (from any source) per predicted VictoriaMetrics series,
+/// over the window `[lo_ms, hi_ms]`.
+pub struct LpAgg<'a> {
+    cmp: &'a CompareArgs,
+    vm_db: Option<&'a str>,
     lo_ms: i64,
     hi_ms: i64,
-    cmp: &CompareArgs,
-    vm_db: Option<&str>,
-) -> Result<(HashMap<String, Agg>, u64)> {
-    let f = std::fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    let mut rd = BufReader::with_capacity(1 << 16, MultiGzDecoder::new(f));
-    let mut aggs: HashMap<String, Agg> = HashMap::new();
-    let mut bad = 0u64;
-    let mut buf = Vec::with_capacity(4096);
-    loop {
-        buf.clear();
-        if rd.read_until(b'\n', &mut buf)? == 0 {
-            break;
+    pub aggs: HashMap<String, Agg>,
+    /// unparsable lines
+    pub bad: u64,
+}
+
+impl<'a> LpAgg<'a> {
+    pub fn new(cmp: &'a CompareArgs, vm_db: Option<&'a str>, lo_ms: i64, hi_ms: i64) -> Self {
+        LpAgg {
+            cmp,
+            vm_db,
+            lo_ms,
+            hi_ms,
+            aggs: HashMap::new(),
+            bad: 0,
         }
-        let text = String::from_utf8_lossy(&buf);
+    }
+
+    /// Add one line (with or without trailing newline).
+    pub fn add(&mut self, raw: &[u8]) {
+        let text = String::from_utf8_lossy(raw);
         let line = text.trim_end_matches(['\n', '\r']);
         if line.is_empty() || line.starts_with('#') {
-            continue;
+            return;
         }
         let Some(p) = lineproto::parse_line(line) else {
-            bad += 1;
-            if bad <= 5 {
+            self.bad += 1;
+            if self.bad <= 5 {
                 log!(
                     "  WARN unparsable line: {}",
                     line.chars().take(200).collect::<String>()
                 );
             }
-            continue;
+            return;
         };
         // VictoriaMetrics stores milliseconds: truncate (floor) like it does
         let ts_ms = p.ts_ns.div_euclid(1_000_000);
-        if ts_ms < lo_ms || ts_ms > hi_ms {
-            continue;
+        if ts_ms < self.lo_ms || ts_ms > self.hi_ms {
+            return;
         }
         // VM adds the db label from /write?db=... unless the line already has such a tag
         let mut labels = p.tags.clone();
-        if let Some(db) = vm_db {
-            if !labels.iter().any(|(k, _)| *k == cmp.db_label) {
-                labels.push((cmp.db_label.clone(), db.to_owned()));
+        if let Some(db) = self.vm_db {
+            if !labels.iter().any(|(k, _)| *k == self.cmp.db_label) {
+                labels.push((self.cmp.db_label.clone(), db.to_owned()));
             }
         }
         let nfields = p.fields.len();
@@ -122,17 +130,55 @@ fn aggregate_lp(
             let v = match val {
                 FieldValue::Num(v) => *v,
                 // VictoriaMetrics stores string fields as a series with value 0
-                FieldValue::Str if cmp.string_fields == StringFields::Zero => 0.0,
+                FieldValue::Str if self.cmp.string_fields == StringFields::Zero => 0.0,
                 FieldValue::Str | FieldValue::Invalid => continue,
             };
             let key = series_key(
-                &metric_name(cmp, &p.measurement, field, nfields),
+                &metric_name(self.cmp, &p.measurement, field, nfields),
                 &mut labels.clone(),
             );
-            aggs.entry(key).or_default().add(Some(v), ts_ms);
+            self.aggs.entry(key).or_default().add(Some(v), ts_ms);
         }
     }
-    Ok((aggs, bad))
+}
+
+/// Where the expected ("true") data of a chunk comes from.
+pub enum Truth<'a> {
+    /// an export file written by `i2vm export`
+    File(PathBuf),
+    /// `influxd inspect export-lp`, streamed (independent of our decoder)
+    Influxd {
+        engine: &'a Path,
+        bucket_id: &'a str,
+    },
+    /// our own decoder (catches import losses, not decoder bugs)
+    Native(&'a native::Bucket),
+}
+
+impl Truth<'_> {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Truth::File(_) => "export file",
+            Truth::Influxd { .. } => "influxd",
+            Truth::Native(_) => "native decoder",
+        }
+    }
+
+    /// Feed the chunk's lines to `agg`.
+    fn feed(&self, start: Time, end: Time, agg: &mut LpAgg) -> Result<()> {
+        let mut f = |l: &[u8]| -> Result<()> {
+            agg.add(l);
+            Ok(())
+        };
+        match self {
+            Truth::File(p) => source::gz_file(p, &mut f)?,
+            Truth::Influxd { engine, bucket_id } => {
+                source::influxd_stream(engine, bucket_id, start, end, &mut f)?
+            }
+            Truth::Native(b) => b.stream(ns(start), ns(end) - 1, &mut f)?,
+        };
+        Ok(())
+    }
 }
 
 /// One line of VictoriaMetrics' `/api/v1/export` (JSON lines, one object per series).
@@ -222,63 +268,6 @@ fn status(a: Option<&Agg>, b: Option<&Agg>, rel_tol: f64) -> String {
     }
 }
 
-/// Result of one chunk.
-struct ChunkResult {
-    stats: BTreeMap<String, u64>,
-    pts_lp: u64,
-    pts_vm: u64,
-    bad: u64,
-}
-
-fn compare_chunk<W: std::io::Write>(
-    common: &CommonArgs,
-    vm: &VmArgs,
-    cmp: &CompareArgs,
-    label: &str,
-    lo_ms: i64,
-    hi_ms: i64,
-    w: &mut csv::Writer<W>,
-) -> Result<ChunkResult> {
-    let (lp, bad) = aggregate_lp(
-        &chunk_file(&common.export_dir, label),
-        lo_ms,
-        hi_ms,
-        cmp,
-        vm.vm_db(),
-    )?;
-    let vmagg = aggregate_vm(vm, cmp, lo_ms, hi_ms)?;
-    let keys: BTreeSet<&String> = lp.keys().chain(vmagg.keys()).collect();
-    let mut stats: BTreeMap<String, u64> = BTreeMap::new();
-    let opt = |v: Option<String>| v.unwrap_or_default();
-    for k in keys {
-        let (a, b) = (lp.get(k), vmagg.get(k));
-        let st = status(a, b, cmp.rel_tol);
-        *stats.entry(st.clone()).or_default() += 1;
-        w.write_record([
-            label.to_owned(),
-            st,
-            k.clone(),
-            opt(a.map(|a| a.count.to_string())),
-            opt(b.map(|b| b.count.to_string())),
-            opt(a
-                .zip(b)
-                .map(|(a, b)| (b.count as i64 - a.count as i64).to_string())),
-            opt(a.map(|a| format!("{:?}", a.sum))),
-            opt(b.map(|b| format!("{:?}", b.sum))),
-            opt(a.and_then(|a| a.first).map(fmt_ms)),
-            opt(b.and_then(|b| b.first).map(fmt_ms)),
-            opt(a.and_then(|a| a.last).map(fmt_ms)),
-            opt(b.and_then(|b| b.last).map(fmt_ms)),
-        ])?;
-    }
-    Ok(ChunkResult {
-        stats,
-        pts_lp: lp.values().map(|a| a.count).sum(),
-        pts_vm: vmagg.values().map(|b| b.count).sum(),
-        bad,
-    })
-}
-
 pub const CSV_HEADER: [&str; 12] = [
     "chunk",
     "status",
@@ -294,87 +283,220 @@ pub const CSV_HEADER: [&str; 12] = [
     "vm_last",
 ];
 
-/// Run the compare. Returns 0 if every series matches, 1 otherwise.
-pub fn run(common: &CommonArgs, vm: &VmArgs, cmp: &CompareArgs, st: &mut State) -> Result<u8> {
-    let labels = st.exported_labels();
-    if labels.is_empty() {
-        bail!("nothing exported in {} yet", common.export_dir.display());
-    }
-    let report_csv: PathBuf = cmp
-        .report
-        .clone()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| common.export_dir.join("compare_report.csv"));
-    import::flush(vm); // make sure everything imported so far is searchable
+/// The compare report of one run: CSV rows, per-chunk summary, totals, then the HTML page.
+pub struct Report {
+    csv_path: PathBuf,
+    w: csv::Writer<std::fs::File>,
+    summary: Vec<ChunkSummary>,
+    total: BTreeMap<String, u64>,
+    tot_lp: u64,
+    tot_vm: u64,
+    failed: Vec<String>,
+}
 
-    let mut total: BTreeMap<String, u64> = BTreeMap::new();
-    let (mut tot_lp, mut tot_vm) = (0u64, 0u64);
-    let mut failed: Vec<String> = Vec::new();
-    let mut summary: Vec<ChunkSummary> = Vec::new();
-    {
-        let mut w = csv::Writer::from_path(&report_csv)
-            .with_context(|| format!("cannot write {}", report_csv.display()))?;
+impl Report {
+    pub fn create(common: &CommonArgs, cmp: &CompareArgs) -> Result<Report> {
+        let csv_path = cmp
+            .report
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| common.export_dir.join("compare_report.csv"));
+        let mut w = csv::Writer::from_path(&csv_path)
+            .with_context(|| format!("cannot write {}", csv_path.display()))?;
         w.write_record(CSV_HEADER)?;
-        for label in &labels {
-            let cs = st.chunk(label).clone();
-            let start = timeutil::parse_stored(&cs.start, "start", label)?;
-            let end = timeutil::parse_stored(&cs.end, "end", label)?;
-            // [start, end) in ms, inclusive upper bound = end - 1 ms
-            let r = compare_chunk(common, vm, cmp, label, ms(start), ms(end) - 1, &mut w)?;
-            let ok = r.stats.get("OK").copied().unwrap_or(0);
-            let n: u64 = r.stats.values().sum();
-            let flag = if ok == n { "OK  " } else { "DIFF" };
-            let bad = if r.bad > 0 {
-                format!(", {} unparsable lines", r.bad)
-            } else {
-                String::new()
-            };
-            log!(
-                "{flag} {label}: {ok}/{n} series ok, points export {} / VM {}{bad}",
-                r.pts_lp,
-                r.pts_vm
-            );
-            if ok != n {
-                failed.push(label.clone());
-            }
-            summary.push(ChunkSummary {
-                label: label.clone(),
-                ok,
-                n,
-                pts_lp: r.pts_lp,
-                pts_vm: r.pts_vm,
-            });
-            for (s, c) in &r.stats {
-                *total.entry(s.clone()).or_default() += c;
-            }
-            tot_lp += r.pts_lp;
-            tot_vm += r.pts_vm;
-            st.chunk(label).compare = Some(r.stats);
+        Ok(Report {
+            csv_path,
+            w,
+            summary: Vec::new(),
+            total: BTreeMap::new(),
+            tot_lp: 0,
+            tot_vm: 0,
+            failed: Vec::new(),
+        })
+    }
+
+    /// Compare one chunk: expected data from `truth`, actual data from VictoriaMetrics.
+    /// Writes the rows, logs one line and returns the per-status counts.
+    pub fn chunk(
+        &mut self,
+        vm: &VmArgs,
+        cmp: &CompareArgs,
+        label: &str,
+        start: Time,
+        end: Time,
+        truth: &Truth,
+    ) -> Result<BTreeMap<String, u64>> {
+        // [start, end) in ms, inclusive upper bound = end - 1 ms
+        let (lo, hi) = (ms(start), ms(end) - 1);
+        let mut agg = LpAgg::new(cmp, vm.vm_db(), lo, hi);
+        truth.feed(start, end, &mut agg)?;
+        let (lp, bad) = (agg.aggs, agg.bad);
+        let vmagg = aggregate_vm(vm, cmp, lo, hi)?;
+        let keys: BTreeSet<&String> = lp.keys().chain(vmagg.keys()).collect();
+        let mut stats: BTreeMap<String, u64> = BTreeMap::new();
+        let opt = |v: Option<String>| v.unwrap_or_default();
+        for k in keys {
+            let (a, b) = (lp.get(k), vmagg.get(k));
+            let st = status(a, b, cmp.rel_tol);
+            *stats.entry(st.clone()).or_default() += 1;
+            self.w.write_record([
+                label.to_owned(),
+                st,
+                k.clone(),
+                opt(a.map(|a| a.count.to_string())),
+                opt(b.map(|b| b.count.to_string())),
+                opt(a
+                    .zip(b)
+                    .map(|(a, b)| (b.count as i64 - a.count as i64).to_string())),
+                opt(a.map(|a| format!("{:?}", a.sum))),
+                opt(b.map(|b| format!("{:?}", b.sum))),
+                opt(a.and_then(|a| a.first).map(fmt_ms)),
+                opt(b.and_then(|b| b.first).map(fmt_ms)),
+                opt(a.and_then(|a| a.last).map(fmt_ms)),
+                opt(b.and_then(|b| b.last).map(fmt_ms)),
+            ])?;
         }
-        w.flush()?;
+        let pts_lp: u64 = lp.values().map(|a| a.count).sum();
+        let pts_vm: u64 = vmagg.values().map(|b| b.count).sum();
+        let ok = stats.get("OK").copied().unwrap_or(0);
+        let n: u64 = stats.values().sum();
+        let flag = if ok == n { "OK  " } else { "DIFF" };
+        let bad = if bad > 0 {
+            format!(", {bad} unparsable lines")
+        } else {
+            String::new()
+        };
+        log!(
+            "{flag} {label}: {ok}/{n} series ok, points {} {pts_lp} / VM {pts_vm}{bad}",
+            match truth {
+                Truth::File(_) => "export",
+                Truth::Influxd { .. } => "influxd",
+                Truth::Native(_) => "native",
+            }
+        );
+        if ok != n {
+            self.failed.push(label.to_owned());
+        }
+        self.summary.push(ChunkSummary {
+            label: label.to_owned(),
+            ok,
+            n,
+            pts_lp,
+            pts_vm,
+        });
+        for (s, c) in &stats {
+            *self.total.entry(s.clone()).or_default() += c;
+        }
+        self.tot_lp += pts_lp;
+        self.tot_vm += pts_vm;
+        self.w.flush()?;
+        Ok(stats)
+    }
+
+    /// Totals to the log, HTML report, exit code (0 = all match, 1 = differences).
+    pub fn finish(mut self) -> Result<u8> {
+        self.w.flush()?;
+        drop(self.w);
+        log!("");
+        log!(
+            "points: expected {}, VM {}, delta {:+}",
+            self.tot_lp,
+            self.tot_vm,
+            self.tot_vm as i64 - self.tot_lp as i64
+        );
+        let mut order: Vec<(&String, &u64)> = self.total.iter().collect();
+        order.sort_by_key(|(s, _)| (s.as_str() != "OK", s.to_string()));
+        for (s, c) in order {
+            log!("  {s:<24} {c}");
+        }
+        let html = self.csv_path.with_extension("html");
+        report::write_html(
+            &self.csv_path,
+            &html,
+            &self.summary,
+            &self.total,
+            self.tot_lp,
+            self.tot_vm,
+        )?;
+        log!("report: {}", self.csv_path.display());
+        log!("        {}", html.display());
+        if !self.failed.is_empty() {
+            log!("chunks with differences: {}", self.failed.join(", "));
+            return Ok(1);
+        }
+        log!("all series match");
+        Ok(0)
+    }
+}
+
+/// `i2vm compare`: compare every known chunk again.
+///
+/// Expected data per chunk: the chunk's export file if there is one (1.0 / `DECODER=influxd`
+/// flow), otherwise the source chosen by `CHECK` (default: influxd, streamed).
+pub fn run(
+    common: &CommonArgs,
+    src: &SourceArgs,
+    vm: &VmArgs,
+    cmp: &CompareArgs,
+    st: &mut State,
+) -> Result<u8> {
+    let labels = st.known_labels();
+    if labels.is_empty() {
+        bail!(
+            "nothing exported or imported in {} yet",
+            common.export_dir.display()
+        );
+    }
+    let bucket_id = src
+        .bucket_id()
+        .map(str::to_owned)
+        .or_else(|| st.bucket_id.clone());
+    import::flush(vm); // make sure everything imported so far is searchable
+    let mut native_bucket: Option<native::Bucket> = None;
+    let mut rep = Report::create(common, cmp)?;
+    for label in &labels {
+        let cs = st.chunk(label).clone();
+        let start = timeutil::parse_stored(&cs.start, "start", label)?;
+        let end = timeutil::parse_stored(&cs.end, "end", label)?;
+        let file = chunk_file(&common.export_dir, label);
+        let stats = if cs.exported && file.exists() {
+            rep.chunk(vm, cmp, label, start, end, &Truth::File(file))?
+        } else {
+            let id = bucket_id
+                .as_deref()
+                .context("no export file and no bucket ID known: set BUCKET_ID")?;
+            match cmp.check {
+                Check::Influxd => rep.chunk(
+                    vm,
+                    cmp,
+                    label,
+                    start,
+                    end,
+                    &Truth::Influxd {
+                        engine: &src.engine_path,
+                        bucket_id: id,
+                    },
+                )?,
+                Check::Native => {
+                    if native_bucket.is_none() {
+                        native_bucket = Some(native::Bucket::open(&src.engine_path, id)?);
+                    }
+                    rep.chunk(
+                        vm,
+                        cmp,
+                        label,
+                        start,
+                        end,
+                        &Truth::Native(native_bucket.as_ref().unwrap()),
+                    )?
+                }
+                Check::Off => bail!("CHECK=off: nothing to compare against"),
+            }
+        };
+        st.chunk(label).compare = Some(stats);
     }
     st.save()?;
-
-    log!("");
-    log!(
-        "points: export {tot_lp}, VM {tot_vm}, delta {:+}",
-        tot_vm as i64 - tot_lp as i64
-    );
-    let mut order: Vec<(&String, &u64)> = total.iter().collect();
-    order.sort_by_key(|(s, _)| (s.as_str() != "OK", s.to_string()));
-    for (s, c) in order {
-        log!("  {s:<24} {c}");
-    }
-    let report_html = report_csv.with_extension("html");
-    report::write_html(&report_csv, &report_html, &summary, &total, tot_lp, tot_vm)?;
-    log!("report: {}", report_csv.display());
-    log!("        {}", report_html.display());
-    if !failed.is_empty() {
-        log!("chunks with differences: {}", failed.join(", "));
-        return Ok(1);
-    }
-    log!("all series match");
-    Ok(0)
+    rep.finish()
 }
 
 #[cfg(test)]
@@ -459,7 +581,17 @@ mod tests {
         writeln!(e, "garbage").unwrap();
         e.finish().unwrap();
 
-        let (aggs, bad) = aggregate_lp(&p, 0, 10_000, &cmp_args(&[]), Some("ha")).unwrap();
+        let feed = |c: &CompareArgs, db: Option<&str>| {
+            let mut a = LpAgg::new(c, db, 0, 10_000);
+            source::gz_file(&p, &mut |l| {
+                a.add(l);
+                Ok(())
+            })
+            .unwrap();
+            (a.aggs, a.bad)
+        };
+        let c = cmp_args(&[]);
+        let (aggs, bad) = feed(&c, Some("ha"));
         assert_eq!(bad, 1);
         let v = &aggs[r#"°C_value{db="ha",entity_id="wz"}"#];
         assert_eq!(
@@ -471,8 +603,8 @@ mod tests {
             2
         );
 
-        let (aggs, _) =
-            aggregate_lp(&p, 0, 10_000, &cmp_args(&["--string-fields", "skip"]), None).unwrap();
+        let c = cmp_args(&["--string-fields", "skip"]);
+        let (aggs, _) = feed(&c, None);
         assert_eq!(aggs.len(), 1);
         assert!(aggs.contains_key(r#"°C_value{entity_id="wz"}"#));
         std::fs::remove_dir_all(&dir).unwrap();

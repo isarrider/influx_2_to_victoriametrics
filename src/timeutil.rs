@@ -59,6 +59,15 @@ pub fn rfc3339_nano(t: Time, minus_ns: i64) -> String {
     format!("{}.{:09}Z", base.format("%Y-%m-%dT%H:%M:%S"), frac)
 }
 
+/// Nanoseconds since the epoch (InfluxDB's resolution). Saturates outside 1677..2262.
+pub fn ns(t: Time) -> i64 {
+    t.timestamp_nanos_opt().unwrap_or(if t.timestamp() < 0 {
+        i64::MIN
+    } else {
+        i64::MAX
+    })
+}
+
 /// Milliseconds since the epoch (VictoriaMetrics' resolution).
 pub fn ms(t: Time) -> i64 {
     t.timestamp_millis()

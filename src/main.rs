@@ -8,7 +8,7 @@
 //! | `export`  | `influxd inspect export-lp`, one gzip file per time chunk                       |
 //! | `import`  | POST the exported line protocol to VictoriaMetrics `/write` (batched, retries)  |
 //! | `compare` | per chunk and series: point count, value sum, first/last timestamp              |
-//! | `migrate` | export + import + compare (default command of the Docker image)                 |
+//! | `migrate` | per chunk: import (native decoder), then check against influxd (default)        |
 //!
 //! Every option can also be given as an environment variable (see `--help`).
 //! Progress is kept in `<export-dir>/state.json`: an interrupted run resumes where it stopped
@@ -22,6 +22,10 @@
 //! * [`http`]       - HTTP with basic auth and retries (ureq)
 //! * [`influx`]     - optional InfluxDB API calls (bucket name -> ID, oldest point, names)
 //! * [`tsm`]        - offline reader for the index of InfluxDB's TSM files
+//! * [`tsmdec`]     - TSM block codecs and export-lp compatible line output
+//! * [`native`]     - native bucket reader (TSM + tombstones + WAL)
+//! * [`source`]     - line sources: influxd stream, export files
+//! * [`migrate`]    - the native `migrate` flow (per chunk: import, then check)
 //! * [`inspect`]    - the `inspect` command
 //! * [`export`]     - the `export` command
 //! * [`import`]     - the `import` command and the VictoriaMetrics flush
@@ -43,10 +47,14 @@ mod import;
 mod influx;
 mod inspect;
 mod lineproto;
+mod migrate;
+mod native;
 mod report;
+mod source;
 mod state;
 mod timeutil;
 mod tsm;
+mod tsmdec;
 
 use std::process::ExitCode;
 
@@ -94,31 +102,44 @@ fn run(command: Command) -> anyhow::Result<u8> {
         }
         Command::Compare {
             common,
+            src,
             vm,
             cmp,
             win: _,
         } => {
             common.ensure_export_dir()?;
             let mut st = state::State::load(&common.export_dir)?;
-            compare::run(&common, &vm, &cmp, &mut st)
+            compare::run(&common, &src, &vm, &cmp, &mut st)
         }
         Command::Migrate {
             common,
             mut src,
             win,
             vm,
-            cmp,
+            mut cmp,
             no_compare,
         } => {
             common.ensure_export_dir()?;
-            // One State for all three steps, so they see each other's progress.
+            // One State for all steps, so they see each other's progress.
             let mut st = state::State::load(&common.export_dir)?;
-            export::run(&common, &mut src, &win, &mut st)?;
-            import::run(&common, &vm, &win, &mut st)?;
-            if no_compare {
-                return Ok(0);
+            match src.decoder {
+                // stream chunk by chunk: import, then check (no temp files)
+                cli::Decoder::Native => {
+                    if no_compare {
+                        cmp.check = cli::Check::Off;
+                    }
+                    migrate::run(&common, &mut src, &win, &vm, &cmp, &mut st)
+                }
+                // the 1.0 flow: export all chunks to files, import them, compare
+                cli::Decoder::Influxd => {
+                    export::run(&common, &mut src, &win, &mut st)?;
+                    import::run(&common, &vm, &win, &mut st)?;
+                    if no_compare {
+                        return Ok(0);
+                    }
+                    compare::run(&common, &src, &vm, &cmp, &mut st)
+                }
             }
-            compare::run(&common, &vm, &cmp, &mut st)
         }
     }
 }

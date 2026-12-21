@@ -40,7 +40,7 @@ pub enum Command {
         #[command(flatten)]
         src: SourceArgs,
     },
-    /// Export chunks with `influxd inspect export-lp`
+    /// Export chunks to .lp.gz files (native decoder or influxd, see DECODER)
     Export {
         #[command(flatten)]
         common: CommonArgs,
@@ -58,10 +58,12 @@ pub enum Command {
         #[command(flatten)]
         win: WindowArgs,
     },
-    /// Compare exported chunks with VictoriaMetrics
+    /// Compare imported chunks with VictoriaMetrics again
     Compare {
         #[command(flatten)]
         common: CommonArgs,
+        #[command(flatten)]
+        src: SourceArgs,
         #[command(flatten)]
         vm: VmArgs,
         #[command(flatten)]
@@ -128,9 +130,21 @@ impl CommonArgs {
 // InfluxDB source
 // ---------------------------------------------------------------------------------------------
 
+/// How the InfluxDB data is read.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decoder {
+    /// i2vm's own TSM/WAL decoder: streams straight to VictoriaMetrics, no temp files
+    Native,
+    /// `influxd inspect export-lp` into .lp.gz files, then import (the 1.0 flow)
+    Influxd,
+}
+
 #[derive(Args, Debug)]
 #[command(next_help_heading = "InfluxDB 2.x source")]
 pub struct SourceArgs {
+    /// How the data is read
+    #[arg(long, env = "DECODER", value_enum, default_value = "native")]
+    pub decoder: Decoder,
     /// InfluxDB engine dir (mount it read-only)
     #[arg(long, env = "ENGINE_PATH", default_value = "/var/lib/influxdb2/engine")]
     pub engine_path: PathBuf,
@@ -216,6 +230,13 @@ impl WindowArgs {
 // VictoriaMetrics
 // ---------------------------------------------------------------------------------------------
 
+/// Compression of the upload to VictoriaMetrics.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadCompression {
+    Gzip,
+    None,
+}
+
 #[derive(Args, Debug)]
 #[command(next_help_heading = "VictoriaMetrics")]
 pub struct VmArgs {
@@ -234,6 +255,9 @@ pub struct VmArgs {
     /// Uncompressed bytes per /write request
     #[arg(long, env = "BATCH_BYTES", default_value_t = 8 * 1024 * 1024)]
     pub batch_bytes: usize,
+    /// Compression of the /write requests: gzip saves bandwidth, none saves CPU (fine on a LAN)
+    #[arg(long, env = "UPLOAD_COMPRESSION", value_enum, default_value = "gzip")]
+    pub upload_compression: UploadCompression,
     /// HTTP read timeout in seconds (the compare export of a big chunk can take a while)
     #[arg(long, env = "TIMEOUT", default_value_t = 3600)]
     pub timeout: u64,
@@ -268,9 +292,23 @@ pub enum StringFields {
     Skip,
 }
 
+/// What VictoriaMetrics is checked against.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Check {
+    /// `influxd inspect export-lp`, streamed: independent code, catches decoder bugs and import losses
+    Influxd,
+    /// i2vm's own decoder: catches import losses only (for setups without influxd)
+    Native,
+    /// no check
+    Off,
+}
+
 #[derive(Args, Debug)]
 #[command(next_help_heading = "Compare (mirror your VictoriaMetrics flags)")]
 pub struct CompareArgs {
+    /// What VictoriaMetrics is checked against (chunks with an export file use that file)
+    #[arg(long, env = "CHECK", value_enum, default_value = "influxd")]
+    pub check: Check,
     /// VM -influxDBLabel
     #[arg(long, env = "DB_LABEL", default_value = "db")]
     pub db_label: String,

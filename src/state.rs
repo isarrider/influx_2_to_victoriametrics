@@ -46,6 +46,9 @@ pub struct State {
     /// i2vm version that last wrote the file.
     #[serde(default)]
     pub version: String,
+    /// Bucket the chunks came from (so `compare` can stream it again without BUCKET_ID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket_id: Option<String>,
     /// Chunk label -> progress. A BTreeMap keeps the labels sorted, i.e. in time order.
     #[serde(default)]
     pub chunks: BTreeMap<String, ChunkState>,
@@ -79,6 +82,15 @@ impl State {
         self.chunks
             .iter()
             .filter(|(_, c)| c.exported)
+            .map(|(l, _)| l.clone())
+            .collect()
+    }
+
+    /// Labels of all chunks that were exported or imported, in time order.
+    pub fn known_labels(&self) -> Vec<String> {
+        self.chunks
+            .iter()
+            .filter(|(_, c)| c.exported || c.imported)
             .map(|(l, _)| l.clone())
             .collect()
     }
