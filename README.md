@@ -12,7 +12,7 @@ Plus **inspect**: lists the buckets in a data directory with size and time range
 
 Progress is kept in `state.json`: an interrupted run resumes where it stopped, and a chunk is never imported twice.
 
-Everything runs in one Docker image based on the official `influxdb:2-alpine` image. The tool itself (`i2vm.py`) is a single Python file with no dependencies outside the standard library.
+Everything runs in one Docker image based on the official `influxdb:2-alpine` image. The tool itself is a single static Rust binary (`i2vm`, a few MB), so it needs little memory and CPU even on a small SBC (see [Resources](#resources)).
 
 ## Quick start
 
@@ -184,16 +184,43 @@ The import is **single-threaded on purpose**: one chunk after the other, one req
 
 The one knob is `BATCH_BYTES` (default 8 MiB uncompressed per request). Larger batches mean fewer round trips; VictoriaMetrics accepts up to 64 MB per request by default (`-influx.maxRequestSize`).
 
+## Resources
+
+What i2vm itself needs on the machine with the InfluxDB data. Measured on one month with 100 series (50 sensors, one point per minute, each with a value and a string attribute like Home Assistant writes it): 2.16 M lines, 4.32 M points, 14 MB gzipped. Two-core x86 VM, mock VictoriaMetrics; expect roughly 2-3x the time on a Raspberry Pi 5.
+
+| Step | CPU time | Peak RAM | Scales with |
+|---|---|---|---|
+| `inspect` / START detection | well under a second | small | number of series (reads only TSM indexes) |
+| Export (`influxd inspect export-lp`) | depends on disk | `influxd`'s own, not measured | data volume |
+| Import | 0.6 s | 13 MB | `BATCH_BYTES` (constant otherwise) |
+| Compare | 10 s | 14 MB | points of the densest series per chunk (16 bytes each) |
+
+Memory stays flat because everything is streamed: the export files line by line, VictoriaMetrics' answer series by series. Only one series' arrays are held during the compare; a series with a point every 10 s needs about 4 MB per monthly chunk. `CHUNK=week` reduces that further if ever needed.
+
+For comparison, the former Python version (0.x) needed 1.8 s / 57 MB for the import and 80 s / 35 MB for the compare of the same month.
+
+A running InfluxDB on the same board needs its own memory on top; it can be stopped for the migration (see [Only a data directory](#only-a-data-directory-no-running-influxdb)).
+
 ## Without Docker
 
+Build the binary with Rust (1.80 or newer):
+
 ```bash
-# needs influxd (InfluxDB 2.x) in PATH for the export step, Python 3.9+
-./i2vm.py migrate --engine-path ~/.influxdbv2/engine --bucket-id <id> \
+cargo build --release          # -> target/release/i2vm
+```
+
+```bash
+# influxd (InfluxDB 2.x) must be in PATH for the export step
+./target/release/i2vm migrate --engine-path ~/.influxdbv2/engine --bucket-id <id> \
   --start 2023-01-01T00:00:00Z --end 2026-11-01T00:00:00Z \
   --vm-url http://localhost:8428 --vm-db home_assistant --export-dir ./export
 ```
 
-`import` and `compare` don't need `influxd`, so they can run anywhere the export files are.
+`inspect`, `import` and `compare` don't need `influxd`, so they can run anywhere the data directory or the export files are. `i2vm --help` and `i2vm <command> --help` list every option with its environment variable.
+
+## Upgrading from 0.x (Python)
+
+1.0.0 is a rewrite in Rust with the same commands, options, environment variables, `state.json` format and reports. An export directory from 0.x can be reused as it is: chunks marked as exported/imported are skipped, and `compare` works on the existing `.lp.gz` files. The only visible change is in the start-up log line (`i2vm 1.0.0`).
 
 ## Image
 
@@ -207,16 +234,19 @@ The one knob is `BATCH_BYTES` (default 8 MiB uncompressed per request). Larger b
 
 ## Tests
 
-On every push, [`tests/integration.sh`](tests/integration.sh) runs against InfluxDB `2.7-alpine` and `2-alpine`:
+On every push:
 
-* it starts InfluxDB 2 and VictoriaMetrics, and writes three months of Home-Assistant-like data (floats, ints, bools, string fields, escaped tags, a measurement with a space, a series with a different tag set, sub-millisecond timestamps)
-* `migrate` with the engine volume mounted read-only **while InfluxDB is running**, START auto-detected → every series must be `OK`
-* a second run must skip all chunks (resume)
-* `inspect` must list the bucket with the right time range and suggest its ID
-* **offline**: InfluxDB stopped, only the data directory, no API, no START → START detected from the TSM files, every series `OK`, HTML report written
-* negative test: after one series is deleted in VM, `compare` must fail and report `MISSING_IN_VM`
+* **Rust job**: `cargo fmt --check`, `cargo clippy -D warnings` and the unit tests (line-protocol parser and escaping, chunk boundaries, TSM index reader incl. truncated files, compare naming and statuses, state.json compatibility with 0.x, report formatting).
+* **End-to-end**: [`tests/integration.sh`](tests/integration.sh) builds the Docker image and runs it against InfluxDB `2.7-alpine` and `2-alpine`:
 
-The image is published only when the tests pass.
+  * it starts InfluxDB 2 and VictoriaMetrics, and writes three months of Home-Assistant-like data (floats, ints, bools, string fields, escaped tags, a measurement with a space, a series with a different tag set, sub-millisecond timestamps)
+  * `migrate` with the engine volume mounted read-only **while InfluxDB is running**, START auto-detected → every series must be `OK`
+  * a second run must skip all chunks (resume)
+  * `inspect` must list the bucket with the right time range and suggest its ID
+  * **offline**: InfluxDB stopped, only the data directory, no API, no START → START detected from the TSM files, every series `OK`, HTML report written
+  * negative test: after one series is deleted in VM, `compare` must fail and report `MISSING_IN_VM`
+
+The image is published only when all of them pass.
 
 ## License
 
