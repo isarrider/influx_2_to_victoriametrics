@@ -73,7 +73,7 @@ docker run --rm -v influxdb2-data:/var/lib/influxdb2:ro -v "$PWD/export:/export"
   ghcr.io/isarrider/influx_2_to_victoriametrics:latest plan
 ```
 
-It decodes a sample (the newest `SAMPLE_HOURS` of data in the window, default 24), predicts the series the migration would create, looks them up in VictoriaMetrics (last 90 days) and prints:
+It decodes a sample (the newest `SAMPLE_HOURS` of data in the window, default 24), predicts the series the migration would create, looks them up in VictoriaMetrics (from `START`, or the last 90 days if that reaches further back, so both live data and earlier backfills are found) and prints:
 
 ```
 STATUS         SERIES  EXAMPLE
