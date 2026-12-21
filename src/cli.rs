@@ -233,7 +233,11 @@ impl WindowArgs {
 /// Compression of the upload to VictoriaMetrics.
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UploadCompression {
+    /// works with every VictoriaMetrics
     Gzip,
+    /// faster and smaller than gzip; needs a recent VictoriaMetrics (zstd ingestion support)
+    Zstd,
+    /// no compression: least CPU, most bytes (fine on a LAN)
     None,
 }
 
@@ -255,7 +259,7 @@ pub struct VmArgs {
     /// Uncompressed bytes per /write request
     #[arg(long, env = "BATCH_BYTES", default_value_t = 8 * 1024 * 1024)]
     pub batch_bytes: usize,
-    /// Compression of the /write requests: gzip saves bandwidth, none saves CPU (fine on a LAN)
+    /// Compression of the /write requests: gzip (any VM), zstd (recent VM; less CPU, fewer bytes), none (least CPU, LAN)
     #[arg(long, env = "UPLOAD_COMPRESSION", value_enum, default_value = "gzip")]
     pub upload_compression: UploadCompression,
     /// HTTP read timeout in seconds (the compare export of a big chunk can take a while)

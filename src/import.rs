@@ -31,6 +31,10 @@ pub struct Batcher<'a> {
     in_buf: u64,
     /// lines accepted by VictoriaMetrics so far
     pub sent: u64,
+    /// line-protocol bytes before compression
+    pub raw_bytes: u64,
+    /// bytes actually sent (after compression)
+    pub wire_bytes: u64,
 }
 
 impl<'a> Batcher<'a> {
@@ -43,6 +47,8 @@ impl<'a> Batcher<'a> {
             buf: Vec::with_capacity(vm.batch_bytes + 4096),
             in_buf: 0,
             sent: 0,
+            raw_bytes: 0,
+            wire_bytes: 0,
         }
     }
 
@@ -76,17 +82,25 @@ impl<'a> Batcher<'a> {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let gz;
+        let packed;
         let (body, headers): (&[u8], &[(&str, &str)]) = match self.vm.upload_compression {
             UploadCompression::Gzip => {
                 // fastest level: the CPU of a small SBC matters more than a few bytes on the LAN
                 let mut enc =
                     GzEncoder::new(Vec::with_capacity(self.buf.len() / 4), Compression::fast());
                 enc.write_all(&self.buf)?;
-                gz = enc.finish()?;
+                packed = enc.finish()?;
                 (
-                    &gz,
+                    &packed,
                     &[("Content-Encoding", "gzip"), ("Content-Type", "text/plain")],
+                )
+            }
+            UploadCompression::Zstd => {
+                // level 1: fast, still smaller than gzip; VictoriaMetrics decodes it on ingestion
+                packed = zstd::bulk::compress(&self.buf, 1)?;
+                (
+                    &packed,
+                    &[("Content-Encoding", "zstd"), ("Content-Type", "text/plain")],
                 )
             }
             UploadCompression::None => (&self.buf, &[("Content-Type", "text/plain")]),
@@ -113,6 +127,8 @@ impl<'a> Batcher<'a> {
             bail!("unexpected HTTP {} from VictoriaMetrics", resp.status());
         }
         self.sent += self.in_buf;
+        self.raw_bytes += self.buf.len() as u64;
+        self.wire_bytes += body.len() as u64;
         self.buf.clear();
         self.in_buf = 0;
         Ok(())
@@ -180,4 +196,39 @@ pub fn flush(vm: &VmArgs) {
             log!("note: {path} not available ({e:#}); with vmcluster/vmauth call it on vmselect/vminsert yourself");
         }
     }
+}
+
+/// Total on-disk size VictoriaMetrics reports (`vm_data_size_bytes` from `/metrics`: data parts
+/// and index). `None` if /metrics is not reachable (e.g. behind vmauth). Used for the summary:
+/// the difference before/after the run is the storage the migrated data needs - before
+/// VictoriaMetrics' background merges, and including anything else written meanwhile.
+pub fn vm_storage_bytes(vm: &VmArgs) -> Option<u64> {
+    use std::io::Read;
+    let agent = http::agent(60);
+    let url = vm.url("/metrics");
+    let auth = vm.auth();
+    let resp = http::send(
+        &agent,
+        &Req {
+            method: "GET",
+            url: &url,
+            query: &[],
+            headers: &[],
+            body: None,
+            auth: Some(&auth),
+            attempts: 1,
+        },
+    )
+    .ok()?;
+    let mut text = String::new();
+    resp.into_reader().read_to_string(&mut text).ok()?;
+    let mut sum = 0f64;
+    let mut found = false;
+    for line in text.lines().filter(|l| l.starts_with("vm_data_size_bytes")) {
+        if let Some(v) = line.rsplit(' ').next().and_then(|v| v.parse::<f64>().ok()) {
+            sum += v;
+            found = true;
+        }
+    }
+    found.then_some(sum as u64)
 }
