@@ -32,7 +32,7 @@ docker run -d --name i2vm-influx --network "$NET" --network-alias influxdb \
   -e DOCKER_INFLUXDB_INIT_ORG=test \
   -e DOCKER_INFLUXDB_INIT_BUCKET=home_assistant \
   -e DOCKER_INFLUXDB_INIT_ADMIN_TOKEN="$TOKEN" \
-  -e INFLUXD_STORAGE_CACHE_SNAPSHOT_WRITE_COLD_DURATION=2s \
+  -e INFLUXD_STORAGE_CACHE_SNAPSHOT_WRITE_COLD_DURATION=45s \
   "$INFLUX_IMAGE" >/dev/null
 docker run -d --name i2vm-vm --network "$NET" --network-alias victoriametrics -p 127.0.0.1:18428:8428 \
   "$VM_IMAGE" -retentionPeriod=100y >/dev/null
@@ -52,8 +52,8 @@ docker exec -i i2vm-influx influx write --bucket home_assistant --org test --tok
 BUCKET_ID=$(docker exec i2vm-influx influx bucket list --name home_assistant --org test --token "$TOKEN" \
   --hide-headers | awk '{print $1}')
 echo "bucket id: $BUCKET_ID"
-echo "== wait until InfluxDB has snapshotted the data to TSM files"
-for _ in $(seq 60); do
+echo "== wait until InfluxDB has snapshotted the data to TSM files (cold duration 45 s)"
+for _ in $(seq 90); do
   n=$(docker exec i2vm-influx sh -c "find /var/lib/influxdb2/engine/data/$BUCKET_ID -name '*.tsm' | wc -l")
   [ "$n" -gt 0 ] && break
   sleep 2
@@ -70,6 +70,40 @@ run_i2vm() {
     -e VM_URL=http://victoriametrics:8428 -e VM_DB=home_assistant \
     "$IMAGE" "$@"
 }
+
+echo "== delete one day of one measurement -> tombstones on the TSM files"
+docker exec i2vm-influx influx delete --bucket home_assistant --org test --token "$TOKEN" \
+  --start 2024-02-10T00:00:00Z --stop 2024-02-11T00:00:00Z --predicate '_measurement="W"'
+docker exec i2vm-influx sh -c "find /var/lib/influxdb2/engine/data/$BUCKET_ID -name '*.tombstone' | wc -l"
+
+echo "== write a batch that stays in the WAL (tricky values, escapes, all types)"
+cat > "$WORK/wal.lp" <<'LP'
+wal_test,entity_id=x,eq=a\=b float_big=12345678.9,float_small=1.5e-07,float_int=100,neg=-2.5,huge=1e+21,tiny=0.00001,quarter=0.0001 1710460800000000000
+wal_test,entity_id=x,eq=a\=b esc\ field=1,comma\,field=2,str="say \"hi\" \\ back",b=true,i=-42i,u=7u 1710460800000000000
+wal_test,entity_id=y\ z f=0.1 1710460860000000000
+wal_test,entity_id=y\ z f=0.2 1710460920000000000
+LP
+docker exec -i i2vm-influx influx write --bucket home_assistant --org test --token "$TOKEN" --precision ns < "$WORK/wal.lp"
+docker exec i2vm-influx sh -c "find /var/lib/influxdb2/engine/wal/$BUCKET_ID -name '*.wal' -size +0 | wc -l"
+
+echo "== decoder check: native export must equal influxd export-lp line by line"
+for dec in native influxd; do
+  mkdir -p "$WORK/exp-$dec"
+  docker run --rm --network "$NET" \
+    -v i2vm-influx-data:/var/lib/influxdb2:ro -v "$WORK/exp-$dec:/export" \
+    -e BUCKET_ID="$BUCKET_ID" -e START=2024-01-01T00:00:00Z -e END=2024-04-01T00:00:00Z \
+    -e DECODER=$dec "$IMAGE" export
+done
+zcat "$WORK"/exp-native/*.lp.gz | sort > "$WORK/native.txt"
+zcat "$WORK"/exp-influxd/*.lp.gz | sort > "$WORK/influxd.txt"
+grep -c '^wal_test' "$WORK/influxd.txt" | sed 's/^/WAL lines in influxd export: /'
+if ! cmp -s "$WORK/native.txt" "$WORK/influxd.txt"; then
+  echo "FAIL: native decoder differs from influxd export-lp"
+  diff "$WORK/influxd.txt" "$WORK/native.txt" | head -40
+  exit 1
+fi
+echo "decoder output identical: $(wc -l < "$WORK/native.txt") lines"
+grep -q '^wal_test' "$WORK/native.txt" || { echo "FAIL: WAL batch missing"; exit 1; }
 
 echo "== migrate (InfluxDB still running, engine mounted read-only, START auto-detected)"
 if ! run_i2vm migrate; then
@@ -104,7 +138,7 @@ run_offline() {
     -v i2vm-influx-data:/var/lib/influxdb2:ro \
     -v "$WORK/export-offline:/export" \
     -e BUCKET_ID="$BUCKET_ID" -e END=2024-04-01T00:00:00Z \
-    -e VM_URL=http://victoriametrics:8428 -e VM_DB=offline \
+    -e VM_URL=http://victoriametrics:8428 -e VM_DB=offline -e UPLOAD_COMPRESSION=none \
     "$IMAGE" "$@"
 }
 run_offline inspect | tee "$WORK/inspect-offline.log"
