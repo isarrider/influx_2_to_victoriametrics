@@ -67,7 +67,7 @@ run_i2vm() {
     -v "$WORK/export:/export" \
     -e BUCKET=home_assistant -e INFLUX_URL=http://influxdb:8086 -e INFLUX_TOKEN="$TOKEN" -e INFLUX_ORG=test \
     -e END=2024-04-01T00:00:00Z \
-    -e VM_URL=http://victoriametrics:8428 -e VM_DB=home_assistant \
+    -e VM_URL=http://victoriametrics:8428 -e VM_DB=home_assistant -e UPLOAD_COMPRESSION=zstd \
     "$IMAGE" "$@"
 }
 
@@ -106,13 +106,22 @@ echo "decoder output identical: $(wc -l < "$WORK/native.txt") lines"
 grep -q '^wal_test' "$WORK/native.txt" || { echo "FAIL: WAL batch missing"; exit 1; }
 
 echo "== migrate (InfluxDB still running, engine mounted read-only, START auto-detected)"
-if ! run_i2vm migrate; then
+if ! run_i2vm migrate 2>&1 | tee "$WORK/migrate.log"; then
   echo "== FAIL - non-OK rows:"; grep -v ',OK,' "$WORK/export/compare_report.csv" | head -20
   echo "== sample of what VictoriaMetrics stored for these series:"
   curl -fsS http://127.0.0.1:18428/api/v1/export --data-urlencode 'match[]={__name__=~".*_str"}' \
     --data-urlencode 'end=2024-01-01T01:00:00Z' | cut -c1-400
   exit 1
 fi
+
+echo "== summary, timings and running-InfluxDB note"
+grep -q 'summary of this run' "$WORK/migrate.log" || { echo "FAIL: no summary in log"; exit 1; }
+grep -q 'may still be running' "$WORK/migrate.log" || { echo "FAIL: no note about the running InfluxDB"; exit 1; }
+grep -E ': done in .* → ' "$WORK/migrate.log" | head -3
+grep -q '"import_s"' "$WORK/export/state.json" || { echo "FAIL: no import time in state.json"; exit 1; }
+grep -q '"started"' "$WORK/export/state.json" || { echo "FAIL: no start time in state.json"; exit 1; }
+grep -q '<h2>Summary</h2>' "$WORK/export/compare_report.html" || { echo "FAIL: no summary in HTML report"; exit 1; }
+grep -q 'zstd' "$WORK/export/compare_report.html" || { echo "FAIL: summary does not mention zstd upload"; exit 1; }
 
 echo "== state + report"
 cat "$WORK/export/state.json"
