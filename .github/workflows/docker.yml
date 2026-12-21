@@ -39,7 +39,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: i2vm-export-${{ matrix.influxdb }}
-          path: ${{ runner.temp }}/i2vm/export/*.csv
+          path: |
+            ${{ runner.temp }}/i2vm/export*/compare_report.*
+            ${{ runner.temp }}/i2vm/*.log
           if-no-files-found: ignore
 
   publish:

@@ -10,7 +10,7 @@ NET=i2vm-test
 TOKEN=i2vm-test-token
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=${WORK:-$(mktemp -d)}
-mkdir -p "$WORK/export"
+mkdir -p "$WORK/export" "$WORK/export-offline"
 
 cleanup() {
   docker rm -f i2vm-influx i2vm-vm >/dev/null 2>&1 || true
@@ -32,6 +32,7 @@ docker run -d --name i2vm-influx --network "$NET" --network-alias influxdb \
   -e DOCKER_INFLUXDB_INIT_ORG=test \
   -e DOCKER_INFLUXDB_INIT_BUCKET=home_assistant \
   -e DOCKER_INFLUXDB_INIT_ADMIN_TOKEN="$TOKEN" \
+  -e INFLUXD_STORAGE_CACHE_SNAPSHOT_WRITE_COLD_DURATION=2s \
   "$INFLUX_IMAGE" >/dev/null
 docker run -d --name i2vm-vm --network "$NET" --network-alias victoriametrics -p 127.0.0.1:18428:8428 \
   "$VM_IMAGE" -retentionPeriod=100y >/dev/null
@@ -47,6 +48,18 @@ python3 "$HERE/gen_data.py" > "$WORK/data.lp"
 wc -l < "$WORK/data.lp"
 docker exec -i i2vm-influx influx write --bucket home_assistant --org test --token "$TOKEN" \
   --precision ns < "$WORK/data.lp"
+
+BUCKET_ID=$(docker exec i2vm-influx influx bucket list --name home_assistant --org test --token "$TOKEN" \
+  --hide-headers | awk '{print $1}')
+echo "bucket id: $BUCKET_ID"
+echo "== wait until InfluxDB has snapshotted the data to TSM files"
+for _ in $(seq 60); do
+  n=$(docker exec i2vm-influx sh -c "find /var/lib/influxdb2/engine/data/$BUCKET_ID -name '*.tsm' | wc -l")
+  [ "$n" -gt 0 ] && break
+  sleep 2
+done
+sleep 10   # let the remaining shards snapshot too
+docker exec i2vm-influx sh -c "find /var/lib/influxdb2/engine/data/$BUCKET_ID -name '*.tsm' | wc -l"
 
 run_i2vm() {
   docker run --rm --network "$NET" \
@@ -77,6 +90,30 @@ fi
 echo "== second run must resume (skip everything) and still match"
 run_i2vm migrate 2>&1 | tee "$WORK/rerun.log"
 [ "$(grep -c 'already imported' "$WORK/rerun.log")" -eq 3 ] || { echo "FAIL: expected 3 skipped chunks"; exit 1; }
+
+echo "== inspect with API: names, time range from TSM, suggestion"
+run_i2vm inspect | tee "$WORK/inspect.log"
+grep -E "^$BUCKET_ID +home_assistant .*2024-01-01T00:00:00Z +2024-03-31T23:45:00Z" "$WORK/inspect.log" \
+  || { echo "FAIL: inspect line for home_assistant wrong"; exit 1; }
+grep -q "BUCKET_ID=$BUCKET_ID" "$WORK/inspect.log" || { echo "FAIL: no BUCKET_ID suggestion"; exit 1; }
+
+echo "== offline: InfluxDB stopped, only the data directory, no API, no START"
+docker stop i2vm-influx >/dev/null
+run_offline() {
+  docker run --rm --network "$NET" \
+    -v i2vm-influx-data:/var/lib/influxdb2:ro \
+    -v "$WORK/export-offline:/export" \
+    -e BUCKET_ID="$BUCKET_ID" -e END=2024-04-01T00:00:00Z \
+    -e VM_URL=http://victoriametrics:8428 -e VM_DB=offline \
+    "$IMAGE" "$@"
+}
+run_offline inspect | tee "$WORK/inspect-offline.log"
+grep -q "^$BUCKET_ID " "$WORK/inspect-offline.log" || { echo "FAIL: offline inspect misses bucket"; exit 1; }
+run_offline migrate 2>&1 | tee "$WORK/offline.log"
+grep -q "oldest point in TSM files: 2024-01-01T00:00:00Z" "$WORK/offline.log" \
+  || { echo "FAIL: START not detected from TSM files"; exit 1; }
+grep -q "all series match" "$WORK/offline.log" || { echo "FAIL: offline migration does not match"; exit 1; }
+test -s "$WORK/export-offline/compare_report.html" || { echo "FAIL: no HTML report"; exit 1; }
 
 echo "== negative test: delete one series in VM, compare must fail"
 curl -fsS -X POST http://127.0.0.1:18428/api/v1/admin/tsdb/delete_series \
