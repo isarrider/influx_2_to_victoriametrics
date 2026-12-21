@@ -245,6 +245,7 @@ i2vm reads InfluxDB's on-disk format itself:
 | TSM index | streamed; files and blocks outside the chunk are skipped without reading them |
 | Tombstones (deleted data) | all four file versions; deleted ranges are left out |
 | WAL (data not yet compacted) | all value types; a partial last entry of the active segment is tolerated |
+| InfluxDB still running | the file list is taken again before every chunk and all files of the chunk are opened at once, so a compaction that replaces files meanwhile does no harm (an open file stays readable on Linux) |
 
 Its output is **identical to `influxd inspect export-lp`**, byte for byte, which CI checks on every push (see [Tests](#tests)). That includes two behaviours you should know about, because export-lp has them too:
 
