@@ -39,6 +39,75 @@ const BLOCK_ENTRY: usize = 28;
 /// header (5) + footer (8)
 const MIN_FILE: u64 = 13;
 
+/// One block of a key, as listed in the index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockEntry {
+    pub min: i64,
+    pub max: i64,
+    /// Byte offset of the block in the file (the block starts with its CRC32).
+    pub offset: u64,
+    /// Block size in bytes, including the CRC32.
+    pub size: u32,
+}
+
+/// Stream the index of one `.tsm` file: `f(key, block_type, blocks)` per key, in file order
+/// (sorted by key). The index is read through a buffer, never loaded as a whole, so even a
+/// large index needs only a few KB of RAM. Returns `false` for an empty file/index.
+pub fn read_index(
+    path: &Path,
+    mut f: impl FnMut(&[u8], u8, &[BlockEntry]) -> Result<()>,
+) -> Result<bool> {
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    if size < MIN_FILE {
+        return Ok(false);
+    }
+    let mut b4 = [0u8; 4];
+    file.read_exact(&mut b4)?;
+    let magic = u32::from_be_bytes(b4);
+    if magic != TSM_MAGIC {
+        bail!("not a TSM file (magic {magic:#x})");
+    }
+    let mut b8 = [0u8; 8];
+    file.seek(SeekFrom::Start(size - 8))?;
+    file.read_exact(&mut b8)?;
+    let index_start = u64::from_be_bytes(b8);
+    if index_start < 5 || index_start >= size - 8 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(index_start))?;
+    let mut rd = std::io::BufReader::with_capacity(1 << 16, file.take(size - 8 - index_start));
+    let mut remaining = size - 8 - index_start;
+    let mut key = Vec::new();
+    let mut blocks: Vec<BlockEntry> = Vec::new();
+    let mut entry = [0u8; BLOCK_ENTRY];
+    while remaining > 0 {
+        let mut b2 = [0u8; 2];
+        rd.read_exact(&mut b2).context("index truncated")?;
+        let klen = u16::from_be_bytes(b2) as usize;
+        key.resize(klen, 0);
+        rd.read_exact(&mut key).context("index truncated")?;
+        let mut b3 = [0u8; 3];
+        rd.read_exact(&mut b3).context("index truncated")?;
+        let typ = b3[0];
+        let count = u16::from_be_bytes([b3[1], b3[2]]) as usize;
+        blocks.clear();
+        for _ in 0..count {
+            rd.read_exact(&mut entry).context("index truncated")?;
+            blocks.push(BlockEntry {
+                min: i64::from_be_bytes(entry[0..8].try_into().unwrap()),
+                max: i64::from_be_bytes(entry[8..16].try_into().unwrap()),
+                offset: u64::from_be_bytes(entry[16..24].try_into().unwrap()),
+                size: u32::from_be_bytes(entry[24..28].try_into().unwrap()),
+            });
+        }
+        let used = (2 + klen + 3 + count * BLOCK_ENTRY) as u64;
+        remaining = remaining.checked_sub(used).context("index truncated")?;
+        f(&key, typ, &blocks)?;
+    }
+    Ok(true)
+}
+
 /// Time range and keys of one TSM file.
 pub struct FileRange {
     pub min_ns: i64,
@@ -46,62 +115,21 @@ pub struct FileRange {
     pub keys: HashSet<Vec<u8>>,
 }
 
-/// Read the index of one `.tsm` file. `Ok(None)` for an empty file/index.
+/// Time range and keys of one `.tsm` file. `Ok(None)` for an empty file/index.
+///
+/// The blocks of one key are sorted by time, so the first block's min and the last block's
+/// max give the key's range without decoding any data.
 pub fn file_range(path: &Path) -> Result<Option<FileRange>> {
-    let mut f = File::open(path)?;
-    let size = f.metadata()?.len();
-    if size < MIN_FILE {
-        return Ok(None);
-    }
-    let mut b4 = [0u8; 4];
-    f.read_exact(&mut b4)?;
-    let magic = u32::from_be_bytes(b4);
-    if magic != TSM_MAGIC {
-        bail!("not a TSM file (magic {magic:#x})");
-    }
-    let mut b8 = [0u8; 8];
-    f.seek(SeekFrom::Start(size - 8))?;
-    f.read_exact(&mut b8)?;
-    let index_start = u64::from_be_bytes(b8);
-    if index_start < 5 || index_start >= size - 8 {
-        return Ok(None);
-    }
-    let mut idx = vec![0u8; (size - 8 - index_start) as usize];
-    f.seek(SeekFrom::Start(index_start))?;
-    f.read_exact(&mut idx)?;
-    parse_index(&idx)
-}
-
-/// Parse an index block (see module docs). Separate from file I/O so it can be unit tested.
-fn parse_index(idx: &[u8]) -> Result<Option<FileRange>> {
-    // Bounds-checked big-endian readers; a truncated index is an error, not a panic.
-    fn take(idx: &[u8], pos: usize, n: usize) -> Result<&[u8]> {
-        idx.get(pos..pos + n)
-            .with_context(|| format!("index truncated at byte {pos}"))
-    }
     let (mut lo, mut hi): (Option<i64>, Option<i64>) = (None, None);
     let mut keys = HashSet::new();
-    let mut pos = 0usize;
-    while pos < idx.len() {
-        let klen = u16::from_be_bytes(take(idx, pos, 2)?.try_into()?) as usize;
-        pos += 2;
-        keys.insert(take(idx, pos, klen)?.to_vec());
-        pos += klen;
-        let _block_type = take(idx, pos, 1)?[0];
-        let count = u16::from_be_bytes(take(idx, pos + 1, 2)?.try_into()?) as usize;
-        pos += 3;
-        // the whole block list must be inside the index (detects a truncated file)
-        take(idx, pos, count * BLOCK_ENTRY)?;
-        if count > 0 {
-            // first block: min time; last block: max time (blocks are sorted by time)
-            let first_min = i64::from_be_bytes(take(idx, pos, 8)?.try_into()?);
-            let last_max =
-                i64::from_be_bytes(take(idx, pos + (count - 1) * BLOCK_ENTRY + 8, 8)?.try_into()?);
-            lo = Some(lo.map_or(first_min, |v| v.min(first_min)));
-            hi = Some(hi.map_or(last_max, |v| v.max(last_max)));
+    read_index(path, |key, _typ, blocks| {
+        keys.insert(key.to_vec());
+        if let (Some(first), Some(last)) = (blocks.first(), blocks.last()) {
+            lo = Some(lo.map_or(first.min, |v| v.min(first.min)));
+            hi = Some(hi.map_or(last.max, |v| v.max(last.max)));
         }
-        pos += count * BLOCK_ENTRY;
-    }
+        Ok(())
+    })?;
     Ok(match (lo, hi) {
         (Some(min_ns), Some(max_ns)) => Some(FileRange {
             min_ns,
@@ -209,22 +237,46 @@ pub mod tests {
         out
     }
 
+    fn tmp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("i2vm-{}-{name}", std::process::id()));
+        fs::write(&p, bytes).unwrap();
+        p
+    }
+
     #[test]
     fn index_range_and_keys() {
-        let f = build_tsm(&[
-            (b"a#!~#value", &[(10, 20), (30, 40)]),
-            (b"b#!~#value", &[(5, 15)]),
-        ]);
-        let idx_start = u64::from_be_bytes(f[f.len() - 8..].try_into().unwrap()) as usize;
-        let r = parse_index(&f[idx_start..f.len() - 8]).unwrap().unwrap();
+        let p = tmp_file(
+            "range.tsm",
+            &build_tsm(&[
+                (b"a#!~#value", &[(10, 20), (30, 40)]),
+                (b"b#!~#value", &[(5, 15)]),
+            ]),
+        );
+        let r = file_range(&p).unwrap().unwrap();
         assert_eq!((r.min_ns, r.max_ns, r.keys.len()), (5, 40, 2));
+        let mut seen = Vec::new();
+        read_index(&p, |k, _, b| {
+            seen.push((k.to_vec(), b.len()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            vec![(b"a#!~#value".to_vec(), 2), (b"b#!~#value".to_vec(), 1)]
+        );
+        fs::remove_file(p).unwrap();
     }
 
     #[test]
     fn truncated_index_is_an_error_not_a_panic() {
-        let f = build_tsm(&[(b"a#!~#value", &[(10, 20)])]);
-        let idx_start = u64::from_be_bytes(f[f.len() - 8..].try_into().unwrap()) as usize;
-        assert!(parse_index(&f[idx_start..f.len() - 12]).is_err());
+        let mut f = build_tsm(&[(b"a#!~#value", &[(10, 20)])]);
+        // drop the last 4 index bytes but keep a valid footer
+        let footer = f.split_off(f.len() - 8);
+        f.truncate(f.len() - 4);
+        f.extend_from_slice(&footer);
+        let p = tmp_file("trunc.tsm", &f);
+        assert!(file_range(&p).is_err());
+        fs::remove_file(p).unwrap();
     }
 
     #[test]
