@@ -4,6 +4,7 @@
 //!
 //! | command   | what it does                                                                    |
 //! |-----------|---------------------------------------------------------------------------------|
+//! | `plan`    | compare with how the data is already stored in VictoriaMetrics; suggests VM_DB/END |
 //! | `inspect` | list the buckets in an engine dir with size, series and time range (offline)    |
 //! | `export`  | `influxd inspect export-lp`, one gzip file per time chunk                       |
 //! | `import`  | POST the exported line protocol to VictoriaMetrics `/write` (batched, retries)  |
@@ -25,6 +26,7 @@
 //! * [`tsmdec`]     - TSM block codecs and export-lp compatible line output
 //! * [`native`]     - native bucket reader (TSM + tombstones + WAL)
 //! * [`source`]     - line sources: influxd stream, export files
+//! * [`plan`]       - pre-check against data already in VictoriaMetrics
 //! * [`migrate`]    - the native `migrate` flow (per chunk: import, then check)
 //! * [`progress`]   - durations, rates and ETAs for the log
 //! * [`logfile`]    - copy of the log in `<export dir>/i2vm.log`
@@ -59,6 +61,7 @@ mod live;
 mod logfile;
 mod migrate;
 mod native;
+mod plan;
 mod progress;
 mod report;
 mod source;
@@ -104,6 +107,14 @@ fn run(command: Command) -> anyhow::Result<u8> {
     log!("i2vm {VERSION}: {name}");
     match command {
         Command::Inspect { src } => inspect::run(&src),
+        Command::Plan {
+            common,
+            mut src,
+            win,
+            vm,
+            cmp,
+            sample_hours,
+        } => plan::run(&common, &mut src, &win, &vm, &cmp, sample_hours),
         Command::Export {
             common,
             mut src,

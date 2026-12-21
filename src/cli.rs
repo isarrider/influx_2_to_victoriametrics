@@ -40,6 +40,22 @@ pub enum Command {
         #[command(flatten)]
         src: SourceArgs,
     },
+    /// Before migrating: compare with how the data is already stored in VictoriaMetrics (read-only)
+    Plan {
+        #[command(flatten)]
+        common: CommonArgs,
+        #[command(flatten)]
+        src: SourceArgs,
+        #[command(flatten)]
+        win: WindowArgs,
+        #[command(flatten)]
+        vm: VmArgs,
+        #[command(flatten)]
+        cmp: CompareArgs,
+        /// Hours of data (the newest in the window) to sample
+        #[arg(long, env = "SAMPLE_HOURS", default_value_t = 24)]
+        sample_hours: u64,
+    },
     /// Export chunks to .lp.gz files (native decoder or influxd, see DECODER)
     Export {
         #[command(flatten)]
@@ -94,7 +110,8 @@ impl Command {
     pub fn common(&self) -> Option<&CommonArgs> {
         match self {
             Command::Inspect { .. } => None,
-            Command::Export { common, .. }
+            Command::Plan { common, .. }
+            | Command::Export { common, .. }
             | Command::Import { common, .. }
             | Command::Compare { common, .. }
             | Command::Migrate { common, .. } => Some(common),
@@ -105,6 +122,7 @@ impl Command {
     pub fn name(&self) -> &'static str {
         match self {
             Command::Inspect { .. } => "inspect",
+            Command::Plan { .. } => "plan",
             Command::Export { .. } => "export",
             Command::Import { .. } => "import",
             Command::Compare { .. } => "compare",

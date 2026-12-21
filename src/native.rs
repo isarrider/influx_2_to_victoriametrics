@@ -191,6 +191,18 @@ impl Bucket {
         bail!("files keep changing while reading - stop InfluxDB for the migration")
     }
 
+    /// Overall time range of the TSM files (ns), from the cached index ranges.
+    pub fn time_range(&self) -> Option<(i64, i64)> {
+        let ranges = self.ranges.borrow();
+        ranges
+            .values()
+            .filter_map(|(_, _, r)| *r)
+            .fold(None, |acc, (a, b)| match acc {
+                None => Some((a, b)),
+                Some((x, y)) => Some((x.min(a), y.max(b))),
+            })
+    }
+
     /// TSM block bytes read so far.
     pub fn read_bytes(&self) -> u64 {
         self.read_bytes.get()

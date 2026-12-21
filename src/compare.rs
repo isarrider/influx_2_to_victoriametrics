@@ -54,7 +54,7 @@ impl Agg {
 }
 
 /// Canonical series key: `name{k1="v1",k2="v2"}` with labels sorted, so both sides match.
-fn series_key(name: &str, labels: &mut [(String, String)]) -> String {
+pub(crate) fn series_key(name: &str, labels: &mut [(String, String)]) -> String {
     labels.sort();
     let inner: Vec<String> = labels.iter().map(|(k, v)| format!("{k}=\"{v}\"")).collect();
     format!("{name}{{{}}}", inner.join(","))
@@ -62,7 +62,7 @@ fn series_key(name: &str, labels: &mut [(String, String)]) -> String {
 
 /// Mirror VictoriaMetrics' InfluxDB naming (-influxSkipMeasurement / -influxSkipSingleField /
 /// -influxMeasurementFieldSeparator).
-fn metric_name(cmp: &CompareArgs, meas: &str, field: &str, nfields: usize) -> String {
+pub(crate) fn metric_name(cmp: &CompareArgs, meas: &str, field: &str, nfields: usize) -> String {
     if cmp.skip_measurement {
         field.to_owned()
     } else if cmp.skip_single_field && nfields == 1 {
