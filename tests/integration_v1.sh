@@ -17,7 +17,7 @@ WORK=${WORK:-$(mktemp -d)}
 mkdir -p "$WORK/export" "$WORK/export-offline"
 
 cleanup() {
-  docker rm -f i2vm-influx1 i2vm-vm1 >/dev/null 2>&1 || true
+  docker rm -f i2vm-influx1 i2vm-vm1 i2vm-status i2vm-serve >/dev/null 2>&1 || true
   docker volume rm i2vm-influx1-data >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
 }
@@ -158,5 +158,61 @@ grep -q "oldest point in TSM files: 2024-01-01T00:00:00Z" "$WORK/offline.log" \
   || { echo "FAIL: START not detected from TSM files"; exit 1; }
 grep -q "all series match" "$WORK/offline.log" || { echo "FAIL: offline migration does not match"; exit 1; }
 grep -q "via native decoder)" "$WORK/offline.log" || { echo "FAIL: sequential native check not used"; exit 1; }
+
+echo "== status page: migrate with STATUS_KEEP, the page stays after the run, then docker stop"
+mkdir -p "$WORK/export-status"
+docker run -d --name i2vm-status --network "$NET" -p 127.0.0.1:18080:8080 \
+  -v i2vm-influx1-data:/var/lib/influxdb:ro -v "$WORK/export-status:/export" \
+  -e DATABASE=home -e RETENTION_POLICY=autogen -e END=2024-04-01T00:00:00Z \
+  -e VM_URL=http://victoriametrics:8428 -e VM_DB=status -e CHECK=native -e STATUS_KEEP=true \
+  "$IMAGE" migrate >/dev/null
+phase=""
+for _ in $(seq 90); do
+  phase=$(curl -fsS http://127.0.0.1:18080/api/status 2>/dev/null \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["phase"])' 2>/dev/null || true)
+  [ "$phase" = finished ] && break
+  sleep 2
+done
+[ "$phase" = finished ] || { echo "FAIL: status page never reported finished (last: $phase)"; docker logs i2vm-status | tail -20; exit 1; }
+curl -fsS http://127.0.0.1:18080/ | grep -q '<title>i2vm status</title>' || { echo "FAIL: no status page"; exit 1; }
+curl -fsS http://127.0.0.1:18080/api/status > "$WORK/status-live.json"
+python3 - "$WORK/status-live.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+def need(cond, msg):
+    if not cond:
+        print("FAIL:", msg); sys.exit(1)
+need(d["source"] == "live", "not served live")
+need(len(d["chunks"]) == 3 and all(c["state"] == "ok" for c in d["chunks"]), f"chunks: {[c['state'] for c in d['chunks']]}")
+need(d["check"]["total"].get("OK", 0) > 0 and len(d["check"]["total"]) == 1, f"check totals: {d['check']['total']}")
+need(d["totals"]["sent"] > 70000, f"sent: {d['totals']['sent']}")
+need(d["progress"]["fraction"] == 1.0, f"fraction: {d['progress']['fraction']}")
+need(d["config"]["source"]["influx_version"] == 1, "config.source")
+need(d["config"]["target"]["vm_db"] == "status", "config.target")
+need(len(d["summary"]) > 5, "no summary")
+need(len(d["history"]) >= 1, "no samples")
+need(d["resources"]["processes"][0]["role"] == "i2vm", "no process data")
+need("compare_report.csv" in d["files"], f"files: {d['files']}")
+print("live status OK:", d["totals"]["sent"], "lines,", len(d["history"]), "samples")
+PY
+curl -fsS http://127.0.0.1:18080/files/compare_report.csv | head -1 | grep -q '^chunk,' || { echo "FAIL: report download"; exit 1; }
+[ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/files/../state.json)" = 404 ] || { echo "FAIL: path escape"; exit 1; }
+[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18080/api/status)" = 405 ] || { echo "FAIL: POST allowed"; exit 1; }
+docker stop -t 20 i2vm-status >/dev/null
+rc=$(docker wait i2vm-status 2>/dev/null || docker inspect -f '{{.State.ExitCode}}' i2vm-status)
+[ "$rc" = 0 ] || { echo "FAIL: exit code after docker stop with STATUS_KEEP: $rc"; exit 1; }
+grep -q '"phase":"finished"' "$WORK/export-status/status.json" || { echo "FAIL: status.json not finished"; exit 1; }
+
+echo "== i2vm serve: the page of the finished run from the folder (mounted read-only)"
+docker run -d --name i2vm-serve -p 127.0.0.1:18081:8080 -v "$WORK/export-status:/export:ro" "$IMAGE" serve >/dev/null
+for _ in $(seq 20); do curl -fsS -o /dev/null http://127.0.0.1:18081/healthz 2>/dev/null && break; sleep 1; done
+curl -fsS http://127.0.0.1:18081/api/status | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["source"] == "status.json", d["source"]
+assert d["phase"] == "finished", d["phase"]
+assert any("all series match" in l for l in d["log"]), "log tail"
+print("serve OK")'
+docker rm -f i2vm-serve >/dev/null
 
 echo "== all InfluxDB 1.x integration tests passed"
