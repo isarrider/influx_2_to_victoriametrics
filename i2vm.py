@@ -540,10 +540,17 @@ def cmd_import(args, state=None):
 
 
 def vm_flush(args):
-    """Make freshly written data searchable and drop cached query results (backfill!)."""
+    """Make freshly written data searchable and drop cached query results (backfill!).
+
+    POST, not GET: recent VictoriaMetrics releases answer GET on these state-changing
+    endpoints with HTTP 405; older releases accept any method, so POST works everywhere.
+    Without the flush, data written seconds ago may not be searchable yet and the compare
+    right after the import would report everything as MISSING_IN_VM.
+    """
     for path in ("/internal/force_flush", "/internal/resetRollupResultCache"):
         try:
-            with http("GET", vm_url(args, path), user=args.vm_user, password=args.vm_password, retries=2):
+            with http("POST", vm_url(args, path), data=b"", user=args.vm_user, password=args.vm_password,
+                      retries=2):
                 pass
         except RuntimeError as e:
             log(f"note: {path} not available ({e}); with vmcluster/vmauth call it on vmselect/vminsert yourself")
@@ -858,6 +865,7 @@ def cmd_compare(args, state=None):
     if not labels:
         raise RuntimeError(f"nothing exported in {args.export_dir} yet")
     report = args.report or os.path.join(args.export_dir, "compare_report.csv")
+    vm_flush(args)   # make sure everything imported so far is searchable
     total, tot_lp, tot_vm, failed, summary = {}, 0, 0, [], []
     with open(report, "w", newline="") as fh:
         w = csv.writer(fh)
