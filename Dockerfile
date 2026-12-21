@@ -1,14 +1,19 @@
-# i2vm - InfluxDB 2.x -> VictoriaMetrics migration with verification.
+# i2vm - InfluxDB 1.x / 2.x -> VictoriaMetrics migration with verification.
 #
 # Two stages:
 #   1. build : cross-compile a static musl binary on the build machine (cargo-zigbuild),
 #              for amd64 and arm64 without slow QEMU emulation
 #   2. final : the official InfluxDB 2 image (so `influxd inspect export-lp` is the real thing)
-#              plus the single i2vm binary - no Python, no other runtime
+#              plus `influx_inspect` from the official InfluxDB 1.x image (the independent
+#              check for 1.x data) and the single i2vm binary - no Python, no other runtime
 #
-# Pick the InfluxDB tag matching (or newer than) the version that wrote your data:
-#   docker build --build-arg INFLUXDB_TAG=2.7-alpine -t i2vm .
+# Pick the InfluxDB tags matching (or newer than) the versions that wrote your data:
+#   docker build --build-arg INFLUXDB_TAG=2.7-alpine --build-arg INFLUXDB1_TAG=1.11-alpine -t i2vm .
 ARG INFLUXDB_TAG=2-alpine
+ARG INFLUXDB1_TAG=1.11-alpine
+
+# InfluxDB 1.x image, only to copy influx_inspect from (both images are Alpine based)
+FROM influxdb:${INFLUXDB1_TAG} AS influxdb1
 
 # ---------------------------------------------------------------------------------------------
 FROM --platform=$BUILDPLATFORM rust:1-bookworm AS build
@@ -44,13 +49,16 @@ RUN touch src/main.rs \
 FROM influxdb:${INFLUXDB_TAG}
 
 COPY --from=build /i2vm /usr/local/bin/i2vm
-RUN mkdir -p /export && i2vm --version
+COPY --from=influxdb1 /usr/bin/influx_inspect /usr/local/bin/influx_inspect
+# fail the build if a copied binary cannot run here (missing library, wrong architecture)
+RUN mkdir -p /export && i2vm --version && influx_inspect help >/dev/null
 
+# 2.x data mounted at /var/lib/influxdb2, 1.x data at /var/lib/influxdb (DATA_PATH / WAL_PATH)
 ENV EXPORT_DIR=/export \
     ENGINE_PATH=/var/lib/influxdb2/engine
 
 LABEL org.opencontainers.image.title="influx_2_to_victoriametrics" \
-      org.opencontainers.image.description="Migrate InfluxDB 2.x data to VictoriaMetrics (export-lp, import, per-series compare)" \
+      org.opencontainers.image.description="Migrate InfluxDB 1.x / 2.x data to VictoriaMetrics with a per-series check" \
       org.opencontainers.image.source="https://github.com/isarrider/influx_2_to_victoriametrics" \
       org.opencontainers.image.licenses="MIT"
 
