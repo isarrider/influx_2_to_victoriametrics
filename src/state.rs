@@ -146,6 +146,7 @@ impl State {
         fs::write(&tmp, body).with_context(|| format!("cannot write {}", tmp.display()))?;
         fs::rename(&tmp, &self.path)
             .with_context(|| format!("cannot replace {}", self.path.display()))?;
+        crate::status::sync_state(self); // the status page's chunk table follows state.json
         Ok(())
     }
 }

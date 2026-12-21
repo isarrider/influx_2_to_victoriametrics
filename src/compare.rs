@@ -410,6 +410,22 @@ impl Report {
             let (a, b) = (lp.get(k), vmagg.get(k));
             let st = status(a, b, cmp.rel_tol);
             *stats.entry(st.clone()).or_default() += 1;
+            if st != "OK" {
+                // the first ones for the status page (the CSV report has all)
+                crate::status::problem(crate::status::Problem {
+                    chunk: label.to_owned(),
+                    status: st.clone(),
+                    series: k.clone(),
+                    count_expected: opt(a.map(|a| a.count.to_string())),
+                    count_vm: opt(b.map(|b| b.count.to_string())),
+                    sum_expected: opt(a.map(|a| format!("{:?}", a.sum))),
+                    sum_vm: opt(b.map(|b| format!("{:?}", b.sum))),
+                    first_expected: opt(a.and_then(|a| a.first).map(fmt_ms)),
+                    first_vm: opt(b.and_then(|b| b.first).map(fmt_ms)),
+                    last_expected: opt(a.and_then(|a| a.last).map(fmt_ms)),
+                    last_vm: opt(b.and_then(|b| b.last).map(fmt_ms)),
+                });
+            }
             self.w.write_record([
                 label.to_owned(),
                 st,
@@ -429,6 +445,19 @@ impl Report {
         }
         let pts_lp: u64 = lp.values().map(|a| a.count).sum();
         let pts_vm: u64 = vmagg.values().map(|b| b.count).sum();
+        let ok_n = stats.get("OK").copied().unwrap_or(0);
+        crate::status::chunk_result(
+            label,
+            crate::status::ChunkResult {
+                source: exp.source.to_owned(),
+                ok: ok_n,
+                n: stats.values().sum(),
+                points_expected: pts_lp,
+                points_vm: pts_vm,
+                unparsable: bad,
+                statuses: stats.clone(),
+            },
+        );
         let ok = stats.get("OK").copied().unwrap_or(0);
         let n: u64 = stats.values().sum();
         let flag = if ok == n { "OK  " } else { "DIFF" };

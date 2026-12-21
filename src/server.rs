@@ -1,0 +1,385 @@
+//! Read-only status web server.
+//!
+//! Started by `migrate` (port `STATUS_PORT`, default 8080, `0` = off) and by `i2vm serve`.
+//! Plain HTTP/1.1 on std's `TcpListener`, one short-lived thread per request, no dependencies.
+//! Only GET and HEAD; nothing on the page can change the migration.
+//!
+//! | path | content |
+//! |------|---------|
+//! | `/` | the status page (one self-contained HTML file, see `status.html`) |
+//! | `/api/status` | everything the page shows, as JSON ([`crate::status::snapshot`]) |
+//! | `/api/log?n=500` | the last n lines of `i2vm.log` (text) |
+//! | `/files/<name>` | the reports and files of the export folder ([`FILES`]) |
+//! | `/healthz` | `ok` |
+//!
+//! Live mode (inside `migrate`) answers `/api/status` from memory; folder mode (`serve`) reads
+//! `status.json` (written every 10 s by a running or finished `migrate`), or builds a minimal
+//! status from `state.json`.
+
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+
+/// The page, compiled into the binary.
+const PAGE: &str = include_str!("status.html");
+
+/// Files of the export folder that may be downloaded (nothing else is reachable).
+pub const FILES: &[&str] = &[
+    "compare_report.html",
+    "compare_report.csv",
+    "plan.csv",
+    "state.json",
+    "status.json",
+    "progress.html",
+    "i2vm.log",
+];
+
+/// Concurrent requests served at most (a browser needs 1-2; this keeps a scanner harmless).
+const MAX_CONN: usize = 16;
+
+/// Where `/api/status` comes from.
+#[derive(Clone)]
+pub enum Mode {
+    /// from memory, inside a running `migrate`
+    Live,
+    /// from `status.json` / `state.json` in the folder (`i2vm serve`)
+    Folder,
+}
+
+struct Ctx {
+    mode: Mode,
+    dir: PathBuf,
+    /// path of the log file (may be outside the export folder: LOG_FILE)
+    log: Option<PathBuf>,
+    busy: AtomicUsize,
+}
+
+/// Bind and serve in a background thread. Returns the address on success; an error (port in
+/// use, no permission) is returned for the caller to log - it never stops a migration.
+pub fn start(
+    bind: &str,
+    port: u16,
+    mode: Mode,
+    dir: &Path,
+    log: Option<PathBuf>,
+) -> std::io::Result<String> {
+    let listener = TcpListener::bind((bind, port))?;
+    let addr = listener.local_addr()?.to_string();
+    let ctx = Arc::new(Ctx {
+        mode,
+        dir: dir.to_path_buf(),
+        log,
+        busy: AtomicUsize::new(0),
+    });
+    std::thread::Builder::new()
+        .name("status-http".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if ctx.busy.load(Ordering::Relaxed) >= MAX_CONN {
+                    let _ = respond(
+                        &stream,
+                        "503 Service Unavailable",
+                        "text/plain",
+                        b"busy\n",
+                        false,
+                    );
+                    continue;
+                }
+                ctx.busy.fetch_add(1, Ordering::Relaxed);
+                let c = ctx.clone();
+                let spawned =
+                    std::thread::Builder::new()
+                        .name("status-req".into())
+                        .spawn(move || {
+                            let _ = handle(&stream, &c);
+                            c.busy.fetch_sub(1, Ordering::Relaxed);
+                        });
+                if spawned.is_err() {
+                    ctx.busy.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        })?;
+    Ok(addr)
+}
+
+/// A parsed request line.
+#[derive(Debug, PartialEq)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub query: Vec<(String, String)>,
+}
+
+/// Parse `GET /path?a=1 HTTP/1.1`. Percent-decoding is not needed: every valid path is plain.
+pub fn parse_request_line(line: &str) -> Option<Request> {
+    let mut it = line.split_whitespace();
+    let method = it.next()?.to_owned();
+    let target = it.next()?;
+    it.next().filter(|v| v.starts_with("HTTP/"))?;
+    let (path, q) = target.split_once('?').unwrap_or((target, ""));
+    let query = q
+        .split('&')
+        .filter(|kv| !kv.is_empty())
+        .map(|kv| {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            (k.to_owned(), v.to_owned())
+        })
+        .collect();
+    Some(Request {
+        method,
+        path: path.to_owned(),
+        query,
+    })
+}
+
+fn handle(stream: &TcpStream, ctx: &Ctx) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let mut rd = BufReader::new(stream.take(16 * 1024)); // request line + headers, bounded
+    let mut line = String::new();
+    rd.read_line(&mut line)?;
+    // skip the headers (nothing in them matters for a read-only page)
+    let mut h = String::new();
+    while rd.read_line(&mut h)? > 2 {
+        h.clear();
+    }
+    let Some(req) = parse_request_line(&line) else {
+        return respond(
+            stream,
+            "400 Bad Request",
+            "text/plain",
+            b"bad request\n",
+            false,
+        );
+    };
+    let head = req.method == "HEAD";
+    if req.method != "GET" && !head {
+        return respond(
+            stream,
+            "405 Method Not Allowed",
+            "text/plain",
+            b"read-only: GET and HEAD only\n",
+            false,
+        );
+    }
+    match req.path.as_str() {
+        "/" | "/index.html" => respond(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            PAGE.as_bytes(),
+            head,
+        ),
+        "/api/status" => {
+            let v = status_json(ctx);
+            respond(
+                stream,
+                "200 OK",
+                "application/json",
+                &serde_json::to_vec(&v).unwrap_or_default(),
+                head,
+            )
+        }
+        "/api/log" => {
+            let n = req
+                .query
+                .iter()
+                .find(|(k, _)| k == "n")
+                .and_then(|(_, v)| v.parse::<usize>().ok())
+                .unwrap_or(500)
+                .clamp(1, 100_000);
+            let text = ctx
+                .log
+                .as_deref()
+                .map(|p| tail_lines(p, n))
+                .unwrap_or_default();
+            respond(
+                stream,
+                "200 OK",
+                "text/plain; charset=utf-8",
+                text.as_bytes(),
+                head,
+            )
+        }
+        "/healthz" => respond(stream, "200 OK", "text/plain", b"ok\n", head),
+        p => match p.strip_prefix("/files/").filter(|f| FILES.contains(f)) {
+            Some(name) => {
+                let path = if name == "i2vm.log" {
+                    ctx.log.clone().unwrap_or_else(|| ctx.dir.join(name))
+                } else {
+                    ctx.dir.join(name)
+                };
+                match std::fs::read(&path) {
+                    Ok(body) => respond(stream, "200 OK", content_type(name), &body, head),
+                    Err(_) => respond(
+                        stream,
+                        "404 Not Found",
+                        "text/plain",
+                        b"not there (yet)\n",
+                        head,
+                    ),
+                }
+            }
+            None => respond(stream, "404 Not Found", "text/plain", b"not found\n", head),
+        },
+    }
+}
+
+fn content_type(name: &str) -> &'static str {
+    match name.rsplit('.').next() {
+        Some("html") => "text/html; charset=utf-8",
+        Some("json") => "application/json",
+        Some("csv") => "text/csv; charset=utf-8",
+        _ => "text/plain; charset=utf-8",
+    }
+}
+
+/// `/api/status` in either mode.
+fn status_json(ctx: &Ctx) -> Value {
+    match ctx.mode {
+        Mode::Live => {
+            let mut v = crate::status::snapshot();
+            v["source"] = "live".into();
+            v
+        }
+        Mode::Folder => {
+            let path = ctx.dir.join("status.json");
+            match std::fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            {
+                Some(mut v) => {
+                    let age = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|m| m.elapsed().ok())
+                        .map(|d| d.as_secs_f64());
+                    v["source"] = "status.json".into();
+                    v["file_age_s"] = age.into();
+                    // the log tail in the file is up to 10 s old: take the current one
+                    if let Some(p) = ctx.log.as_deref() {
+                        let t: Vec<Value> = tail_lines(p, 300).lines().map(Value::from).collect();
+                        if !t.is_empty() {
+                            v["log"] = Value::Array(t);
+                        }
+                    }
+                    v
+                }
+                None => {
+                    let mut v = crate::status::from_state(&ctx.dir);
+                    v["source"] = "state.json".into();
+                    v
+                }
+            }
+        }
+    }
+}
+
+/// The last `n` lines of a (possibly large) text file: reads at most the last 8 MiB.
+pub fn tail_lines(path: &Path, n: usize) -> String {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(8 * 1024 * 1024);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let _ = f.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    let lines: Vec<&str> = text.lines().collect();
+    // a partial first line when not reading from the start
+    let skip_first = usize::from(start > 0);
+    let from = lines
+        .len()
+        .saturating_sub(n)
+        .max(skip_first.min(lines.len()));
+    let mut out = lines[from..].join("\n");
+    out.push('\n');
+    out
+}
+
+fn respond(
+    mut stream: &TcpStream,
+    status: &str,
+    ctype: &str,
+    body: &[u8],
+    head: bool,
+) -> std::io::Result<()> {
+    let hdr = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
+         Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(hdr.as_bytes())?;
+    if !head {
+        stream.write_all(body)?;
+    }
+    stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_line() {
+        assert_eq!(
+            parse_request_line("GET /api/log?n=20&x HTTP/1.1\r\n"),
+            Some(Request {
+                method: "GET".into(),
+                path: "/api/log".into(),
+                query: vec![("n".into(), "20".into()), ("x".into(), "".into())]
+            })
+        );
+        assert_eq!(parse_request_line("GET /\r\n"), None);
+        assert_eq!(parse_request_line(""), None);
+    }
+
+    #[test]
+    fn tail_of_file() {
+        let p = std::env::temp_dir().join(format!("i2vm-tail-{}", std::process::id()));
+        std::fs::write(&p, "a\nb\nc\nd\n").unwrap();
+        assert_eq!(tail_lines(&p, 2), "c\nd\n");
+        assert_eq!(tail_lines(&p, 10), "a\nb\nc\nd\n");
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(tail_lines(&p, 2), "");
+    }
+
+    #[test]
+    fn serves_page_api_and_refuses_other_files() {
+        let dir = std::env::temp_dir().join(format!("i2vm-srv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("compare_report.csv"), "x\n").unwrap();
+        std::fs::write(dir.join("secret.txt"), "no\n").unwrap();
+        let addr = start("127.0.0.1", 0, Mode::Folder, &dir, None).unwrap();
+        let get = |req: &str| {
+            let mut s = TcpStream::connect(&addr).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+        assert!(get("GET / HTTP/1.1\r\nHost: x\r\n\r\n").contains("<!DOCTYPE html>"));
+        let api = get("GET /api/status HTTP/1.1\r\n\r\n");
+        assert!(
+            api.starts_with("HTTP/1.1 200") && api.contains("\"source\":\"state.json\""),
+            "{api}"
+        );
+        assert!(get("GET /files/compare_report.csv HTTP/1.1\r\n\r\n").ends_with("\r\n\r\nx\n"));
+        assert!(get("GET /files/secret.txt HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
+        assert!(get("GET /files/../secret.txt HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
+        assert!(get("POST /api/status HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 405"));
+        let head = get("HEAD / HTTP/1.1\r\n\r\n");
+        assert!(head.starts_with("HTTP/1.1 200") && head.ends_with("\r\n\r\n"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

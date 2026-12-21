@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::ValueEnum;
+use serde_json::json;
 
 use crate::cli::{Check, CommonArgs, CompareArgs, SourceArgs, VmArgs, WindowArgs};
 use crate::compare::{self, Report, Truth};
@@ -38,6 +39,7 @@ use crate::location;
 use crate::native::Bucket;
 use crate::progress::{count, dur, eta, now_wall, opt_dur, Throttle};
 use crate::state::State;
+use crate::status;
 use crate::stop;
 use crate::timeutil::{chunks, ns, rfc3339, Time};
 
@@ -52,6 +54,21 @@ fn all_ok(stats: &Option<std::collections::BTreeMap<String, u64>>) -> bool {
     stats
         .as_ref()
         .is_some_and(|s| !s.is_empty() && s.keys().all(|k| k == "OK"))
+}
+
+/// `http://user:pw@host:8428` -> `http://host:8428` (for the status page).
+fn without_userinfo(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => match rest
+            .split('/')
+            .next()
+            .and_then(|auth| auth.rfind('@').map(|i| (auth, i)))
+        {
+            Some((_, i)) => format!("{scheme}://{}", &rest[i + 1..]),
+            None => url.to_owned(),
+        },
+        None => url.to_owned(),
+    }
 }
 
 fn enum_name<T: ValueEnum>(v: &T) -> String {
@@ -126,8 +143,49 @@ pub fn run(
              files, so stopping InfluxDB is recommended: no compactions while reading, nothing changes \
              between import and check, and more RAM/IO for the migration."
         );
+        status::warn(&format!(
+            "The InfluxDB WAL changed {age} s before the start - InfluxDB may still be running. Stopping it is \
+             recommended: nothing changes between import and check, and the board has more RAM and IO."
+        ));
     }
     log!("import -> {}", Batcher::new(vm).target());
+    // the status page's "Configuration" section (no passwords, no tokens)
+    status::set_config(json!({
+        "source": {
+            "influx_version": loc.version,
+            "describe": bucket_id,
+            "data": loc.data_dir(),
+            "wal": loc.wal_dir(),
+            "tsm_files": ntsm,
+            "wal_segments": nwal,
+        },
+        "target": {
+            "vm_url": without_userinfo(&vm.vm_url),
+            "vm_db": vm.vm_db(),
+            "basic_auth": vm.vm_user.is_some(),
+            "compression": enum_name(&vm.upload_compression),
+            "batch_bytes": vm.batch_bytes,
+        },
+        "window": {
+            "start": rfc3339(start),
+            "end": rfc3339(end),
+            "chunk": enum_name(&win.chunk),
+            "force": win.force,
+        },
+        "check": {
+            "mode": enum_name(&cmp.check),
+            "parallel": cmp.parallel_check,
+            "string_fields": enum_name(&cmp.string_fields),
+            "db_label": cmp.db_label,
+            "separator": cmp.separator,
+            "skip_measurement": cmp.skip_measurement,
+            "skip_single_field": cmp.skip_single_field,
+            "rel_tol": cmp.rel_tol,
+            "match": cmp.match_selector(),
+        },
+        "export_dir": common.export_dir,
+    }));
+    status::set_phase("running", "planning the chunks");
 
     // Plan: the chunks still to do in this run, with their estimated TSM bytes (for the ETA).
     let all = chunks(start, end, win.chunk);
@@ -145,6 +203,7 @@ pub fn run(
             })
             .collect();
     let total_est: u64 = todo_est.iter().sum();
+    status::set_plan(&all, &todo_est, total_est);
     let vm_size0 = import::vm_storage_bytes(vm);
 
     let title = format!("{bucket_id} · {} .. {}", rfc3339(start), rfc3339(end));
@@ -180,6 +239,7 @@ pub fn run(
                 }
             );
             tot.chunks_skipped += 1;
+            status::chunk_skipped();
             continue;
         }
         let chunk_est = todo_est[i];
@@ -213,6 +273,13 @@ pub fn run(
         // read the same TSM blocks at about the same time, so the second read usually comes
         // from the page cache instead of the (slow) disk.
         let parallel = need_import && cmp.parallel_check && truth.is_some();
+        let resume_skip = if need_import && !win.force {
+            cs.partial_lines.unwrap_or(0)
+        } else {
+            0
+        };
+        status::chunk_started(&c.label, chunk_est, resume_skip, parallel, import_share);
+        status::step(if need_import { "import" } else { "check" });
 
         let mut import_s = None;
         let mut imported_lines = cs.imported_lines.unwrap_or(0);
@@ -231,7 +298,8 @@ pub fn run(
                 Some(scope.spawn(move || {
                     let t = Instant::now();
                     let r = compare::expected(truth, cmp, vm_db, lo, hi, &mut |n| {
-                        seen.store(n, Ordering::Relaxed)
+                        seen.store(n, Ordering::Relaxed);
+                        status::C.check_lines.store(n, Ordering::Relaxed);
                     });
                     (r, t.elapsed())
                 }))
@@ -271,6 +339,15 @@ pub fn run(
                     b.push(l)?;
                     stop::test_tick(tot.lines + b.sent_or_pending());
                     stop::check()?;
+                    if n % 4096 == 0 {
+                        // live counters for the status page (relaxed stores, every 4096 lines)
+                        let sc = &status::C;
+                        sc.chunk_lines.store(n, Ordering::Relaxed);
+                        sc.run_sent.store(tot.lines + b.sent_or_pending(), Ordering::Relaxed);
+                        sc.run_read.store(tot.read_bytes + bucket.read_bytes() - read0, Ordering::Relaxed);
+                        sc.run_wire.store(tot.wire_bytes + b.wire_bytes, Ordering::Relaxed);
+                        sc.run_raw.store(tot.raw_bytes + b.raw_bytes, Ordering::Relaxed);
+                    }
                     if n % 4096 == 0 && thr.ready() {
                         let part = ((bucket.read_bytes() - read0) as f64 / chunk_est as f64).min(0.99);
                         let el = t.elapsed();
@@ -303,6 +380,11 @@ pub fn run(
                 tot.raw_bytes += b.raw_bytes;
                 tot.wire_bytes += b.wire_bytes;
                 tot.import += t.elapsed();
+                status::C.chunk_lines.store(n, Ordering::Relaxed);
+                status::C.run_sent.store(tot.lines, Ordering::Relaxed);
+                status::C.run_read.store(tot.read_bytes, Ordering::Relaxed);
+                status::C.run_wire.store(tot.wire_bytes, Ordering::Relaxed);
+                status::C.run_raw.store(tot.raw_bytes, Ordering::Relaxed);
                 let e = st.chunk(&c.label);
                 e.start = Some(rfc3339(c.start));
                 e.end = Some(rfc3339(c.end));
@@ -356,6 +438,8 @@ pub fn run(
                 // reader (after a stop it ends within 4096 lines; after an error it reads to
                 // the end)
                 import_result?;
+                status::expected_lines(imported_lines);
+                status::step("waiting for check");
                 let t_wait = Instant::now();
                 let mut thr = Throttle::new(PROGRESS_EVERY);
                 while !h.is_finished() {
@@ -397,8 +481,11 @@ pub fn run(
                 Some(e) => e,
                 // sequential: read the check data now
                 None => {
+                    status::expected_lines(imported_lines);
+                    status::step("check");
                     let mut thr = Throttle::new(PROGRESS_EVERY);
                     compare::expected(truth, cmp, vm.vm_db(), c.start, c.end, &mut |seen| {
+                        status::C.check_lines.store(seen, Ordering::Relaxed);
                         if thr.ready() {
                             let part = (seen as f64 / imported_lines.max(1) as f64).min(0.99);
                             let el = t.elapsed();
@@ -418,6 +505,7 @@ pub fn run(
                 }
             };
             let took = t.elapsed().as_secs_f64() + check_s.unwrap_or(0.0);
+            status::step("compare");
             let stats = rep.compare(vm, cmp, &c.label, c.start, c.end, exp, import_s, took)?;
             check_s = Some(took);
             check_via = if parallel {
@@ -443,6 +531,7 @@ pub fn run(
         st.save()?;
         est_done += chunk_est;
         work_time += chunk_took;
+        status::chunk_finished(chunk_est, chunk_took.as_secs_f64(), import_s, check_s);
         tot.chunks_done += 1;
         tot.est_tsm_bytes += chunk_est;
         let left = if est_done >= total_est {
@@ -492,6 +581,7 @@ pub fn run(
         run_t0.elapsed(),
         &run_wall0,
     );
+    status::set_summary(&rows);
     log!("");
     log!("summary of this run:");
     let w = rows

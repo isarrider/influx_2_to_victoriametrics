@@ -15,9 +15,9 @@ use std::sync::Mutex;
 
 static FILE: Mutex<Option<File>> = Mutex::new(None);
 
-/// The last log lines, for the live progress page (kept even with LOG_FILE=off).
+/// The last log lines, for progress.html and the status page (kept even with LOG_FILE=off).
 static TAIL: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
-const TAIL_LINES: usize = 40;
+const TAIL_LINES: usize = 300;
 
 /// The last log lines (oldest first), with timestamps.
 pub fn tail() -> Vec<String> {

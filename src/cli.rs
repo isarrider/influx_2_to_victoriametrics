@@ -16,13 +16,16 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 #[command(
     name = "i2vm",
     version,
-    about = "Migrate InfluxDB 2.x data to VictoriaMetrics and verify it, series by series",
-    long_about = "Migrate InfluxDB 2.x data to VictoriaMetrics and verify it, series by series.\n\n\
-        inspect  list the buckets in the engine dir with size, series and time range (offline)\n\
-        export   influxd inspect export-lp, one gzip file per time chunk\n\
-        import   POST the exported line protocol to VictoriaMetrics /write (batched, gzip, retries)\n\
+    about = "Migrate InfluxDB 1.x / 2.x data to VictoriaMetrics and verify it, series by series",
+    long_about = "Migrate InfluxDB 1.x / 2.x data to VictoriaMetrics and verify it, series by series.\n\n\
+        inspect  list the buckets / databases with size, series and time range (offline)\n\
+        plan     compare with how the data is already stored in VictoriaMetrics (read-only)\n\
+        export   one gzip line-protocol file per time chunk\n\
+        import   POST the exported line protocol to VictoriaMetrics /write (batched, retries)\n\
         compare  per chunk and series: point count, value sum, first/last timestamp\n\
-        migrate  export + import + compare in one go (default command of the Docker image)\n\n\
+        migrate  import + check chunk by chunk (default command of the Docker image),\n\
+                 with a live status page on STATUS_PORT (default 8080)\n\
+        serve    the status page for an export folder (another or a finished run)\n\n\
         Every option can also be given as an environment variable (shown as [env: ...]).\n\
         Progress is kept in <export-dir>/state.json, so an interrupted run resumes where it\n\
         stopped and chunks are never imported twice (unless --force)."
@@ -102,6 +105,15 @@ pub enum Command {
         /// Skip the compare step
         #[arg(long, env = "NO_COMPARE")]
         no_compare: bool,
+        #[command(flatten)]
+        status: StatusArgs,
+    },
+    /// Serve the status page for an export folder (a run in another container, or a finished one)
+    Serve {
+        #[command(flatten)]
+        common: CommonArgs,
+        #[command(flatten)]
+        status: StatusArgs,
     },
 }
 
@@ -114,7 +126,8 @@ impl Command {
             | Command::Export { common, .. }
             | Command::Import { common, .. }
             | Command::Compare { common, .. }
-            | Command::Migrate { common, .. } => Some(common),
+            | Command::Migrate { common, .. }
+            | Command::Serve { common, .. } => Some(common),
         }
     }
 
@@ -127,6 +140,7 @@ impl Command {
             Command::Import { .. } => "import",
             Command::Compare { .. } => "compare",
             Command::Migrate { .. } => "migrate",
+            Command::Serve { .. } => "serve",
         }
     }
 }
@@ -134,6 +148,24 @@ impl Command {
 /// Turn an empty string (from `-e VAR=`) into `None`.
 fn nonempty(v: &Option<String>) -> Option<&str> {
     v.as_deref().filter(|s| !s.is_empty())
+}
+
+// ---------------------------------------------------------------------------------------------
+// status page
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Args, Debug, Clone)]
+#[command(next_help_heading = "Status page")]
+pub struct StatusArgs {
+    /// Port of the read-only status page (migrate, serve); 0 = no page
+    #[arg(long, env = "STATUS_PORT", default_value_t = 8080)]
+    pub status_port: u16,
+    /// Address the status page listens on (127.0.0.1 = this machine only)
+    #[arg(long, env = "STATUS_BIND", default_value = "0.0.0.0")]
+    pub status_bind: String,
+    /// migrate: keep serving the page after the run ended, until Ctrl+C / docker stop
+    #[arg(long, env = "STATUS_KEEP")]
+    pub status_keep: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -313,7 +345,7 @@ pub enum UploadCompression {
     None,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 #[command(next_help_heading = "VictoriaMetrics")]
 pub struct VmArgs {
     /// Single-node URL (or vminsert/vmselect behind vmauth)

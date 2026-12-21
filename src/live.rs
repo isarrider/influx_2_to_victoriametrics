@@ -41,6 +41,7 @@ fn secs(v: Option<f64>) -> String {
 /// Write the page atomically (temp file + rename), so a browser never sees half a file.
 /// Errors are only logged to stderr: the page must never stop a migration.
 pub fn write(dir: &Path, st: &State, chunks: &[ChunkSpan], current: Option<&str>, p: &Page) {
+    crate::status::set_activity(&p.activity);
     let mut rows = String::new();
     for c in chunks {
         let cs = st.chunks.get(&c.label);
