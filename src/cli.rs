@@ -385,6 +385,11 @@ pub struct CompareArgs {
     /// What VictoriaMetrics is checked against (chunks with an export file use that file)
     #[arg(long, env = "CHECK", value_enum, default_value = "influxd")]
     pub check: Check,
+    /// migrate: read the check data while the chunk is being imported (both read the same
+    /// blocks at about the same time, so the page cache lets the disk serve them once).
+    /// Uses one more CPU core; set to false on a single-core system
+    #[arg(long, env = "PARALLEL_CHECK", default_value_t = true, action = clap::ArgAction::Set)]
+    pub parallel_check: bool,
     /// VM -influxDBLabel
     #[arg(long, env = "DB_LABEL", default_value = "db")]
     pub db_label: String,

@@ -187,7 +187,8 @@ impl Truth<'_> {
         match self {
             Truth::File(p) => source::gz_file(p, &mut f)?,
             Truth::Influxd(loc) => source::influxd_stream(loc, start, end, &mut f)?,
-            Truth::Native(b) => b.stream(ns(start), ns(end) - 1, &mut f)?,
+            // uncounted: may run in parallel to the import, whose progress uses the counter
+            Truth::Native(b) => b.stream_uncounted(ns(start), ns(end) - 1, &mut f)?,
         };
         Ok(())
     }

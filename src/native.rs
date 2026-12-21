@@ -264,6 +264,17 @@ impl Bucket {
         self.stream_impl(lo, hi, emit, true)
     }
 
+    /// Like [`Bucket::stream`], but not counted in [`Bucket::read_bytes`] (used by a check that
+    /// runs in parallel to the import, so the import progress stays accurate).
+    pub fn stream_uncounted(
+        &self,
+        lo: i64,
+        hi: i64,
+        emit: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<u64> {
+        self.stream_impl(lo, hi, emit, false)
+    }
+
     fn stream_impl(
         &self,
         lo: i64,

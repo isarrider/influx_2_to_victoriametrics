@@ -22,6 +22,7 @@
 //!
 //! The 1.0 flow (export files, import, compare) is still available with `DECODER=influxd`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -57,6 +58,16 @@ fn enum_name<T: ValueEnum>(v: &T) -> String {
     v.to_possible_value()
         .map(|p| p.get_name().to_owned())
         .unwrap_or_default()
+}
+
+/// Name of the check source in parallel mode, for the log.
+fn parallel_name(t: &Truth) -> &'static str {
+    match t {
+        Truth::Influxd(l) if l.version == 1 => "influx_inspect (parallel)",
+        Truth::Influxd(_) => "influxd (parallel)",
+        Truth::Native(_) => "native decoder (parallel)",
+        Truth::File(_) => "export file",
+    }
 }
 
 fn secs(v: Option<f64>) -> String {
@@ -198,13 +209,37 @@ pub fn run(
             Check::Off => None,
         };
         let need_import = !cs.imported || win.force;
+        // Parallel check: aggregate the expected data in a second thread while importing. Both
+        // read the same TSM blocks at about the same time, so the second read usually comes
+        // from the page cache instead of the (slow) disk.
+        let parallel = need_import && cmp.parallel_check && truth.is_some();
+
         let mut import_s = None;
         let mut imported_lines = cs.imported_lines.unwrap_or(0);
         let mut check_s = None;
         let mut check_via = "";
+        let mut expected: Option<compare::Expected> = None;
+        let check_seen = AtomicU64::new(0); // lines seen by the check (progress)
 
-        {
-            // 1. import (unless it already happened and only the check is missing)
+        std::thread::scope(|scope| -> Result<()> {
+            // 1a. start the check reader (parallel mode)
+            let checker = if parallel {
+                let truth = truth.as_ref().unwrap();
+                let seen = &check_seen;
+                let (lo, hi) = (c.start, c.end);
+                let vm_db = vm.vm_db();
+                Some(scope.spawn(move || {
+                    let t = Instant::now();
+                    let r = compare::expected(truth, cmp, vm_db, lo, hi, &mut |n| {
+                        seen.store(n, Ordering::Relaxed)
+                    });
+                    (r, t.elapsed())
+                }))
+            } else {
+                None
+            };
+
+            // 1b. import (unless it already happened and only the check is missing)
             let import_result: Result<()> = (|| {
                 if !need_import {
                     return Ok(());
@@ -237,14 +272,17 @@ pub fn run(
                     stop::test_tick(tot.lines + b.sent_or_pending());
                     stop::check()?;
                     if n % 4096 == 0 && thr.ready() {
-                        let part =
-                            ((bucket.read_bytes() - read0) as f64 / chunk_est as f64).min(0.99);
+                        let part = ((bucket.read_bytes() - read0) as f64 / chunk_est as f64).min(0.99);
                         let el = t.elapsed();
                         // rest of the import, plus the check (estimated from the ratio so far)
-                        let chunk_left = eta(el, part, 1.0)
-                            .map(|d| d + el.mul_f64(check_ratio / part.max(0.01)));
+                        let chunk_left = eta(el, part, 1.0).map(|d| d + el.mul_f64(check_ratio / part.max(0.01)));
+                        let chk = if parallel {
+                            format!(" · check {} lines", count(check_seen.load(Ordering::Relaxed) as f64))
+                        } else {
+                            String::new()
+                        };
                         let line = format!(
-                            "  {} import {:>3.0}% · {} lines · {}/s · chunk ETA {} · total ETA {}",
+                            "  {} import {:>3.0}% · {} lines · {}/s{chk} · chunk ETA {} · total ETA {}",
                             c.label,
                             part * 100.0,
                             count(n as f64),
@@ -312,8 +350,39 @@ pub fn run(
                 Ok(())
             })();
 
-            import_result?;
-        }
+            // 1c. collect the parallel check (also when the import failed: the thread must end)
+            if let Some(h) = checker {
+                // nothing to compare after a failed import: the scope still waits for the
+                // reader (after a stop it ends within 4096 lines; after an error it reads to
+                // the end)
+                import_result?;
+                let t_wait = Instant::now();
+                let mut thr = Throttle::new(PROGRESS_EVERY);
+                while !h.is_finished() {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if thr.ready() {
+                        let seen = check_seen.load(Ordering::Relaxed);
+                        let part = (seen as f64 / imported_lines.max(1) as f64).min(0.99);
+                        let line = format!(
+                            "  {} check  {:>3.0}% · {} lines (still reading after the import)",
+                            c.label,
+                            part * 100.0,
+                            count(seen as f64)
+                        );
+                        log!("{line}");
+                        live::write(&dir, st, &all, Some(&c.label), &page(line.trim()));
+                    }
+                }
+                let (r, _read_time) = h
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("check thread panicked"))?;
+                expected = Some(r?);
+                // time the check added on top of the import
+                check_s = Some(t_wait.elapsed().as_secs_f64());
+                return Ok(());
+            }
+            import_result
+        })?;
 
         // 2. check
         let mut ok = true;
@@ -324,33 +393,38 @@ pub fn run(
                 None => report.insert(Report::create(common, cmp)?),
             };
             let t = Instant::now();
-            let exp = {
-                let mut thr = Throttle::new(PROGRESS_EVERY);
-                compare::expected(truth, cmp, vm.vm_db(), c.start, c.end, &mut |seen| {
-                    if thr.ready() {
-                        let part = (seen as f64 / imported_lines.max(1) as f64).min(0.99);
-                        let el = t.elapsed();
-                        let line = format!(
-                            "  {} check  {:>3.0}% · {} lines · {}/s · chunk ETA {} · total ETA {}",
-                            c.label,
-                            part * 100.0,
-                            count(seen as f64),
-                            count(seen as f64 / el.as_secs_f64().max(0.001)),
-                            opt_dur(eta(el, part, 1.0)),
-                            opt_dur(total_eta(
-                                import_share + (1.0 - import_share) * part,
-                                chunk_t0.elapsed()
-                            )),
-                        );
-                        log!("{line}");
-                        live::write(&dir, st, &all, Some(&c.label), &page(line.trim()));
-                    }
-                })?
+            let exp = match expected.take() {
+                Some(e) => e,
+                // sequential: read the check data now
+                None => {
+                    let mut thr = Throttle::new(PROGRESS_EVERY);
+                    compare::expected(truth, cmp, vm.vm_db(), c.start, c.end, &mut |seen| {
+                        if thr.ready() {
+                            let part = (seen as f64 / imported_lines.max(1) as f64).min(0.99);
+                            let el = t.elapsed();
+                            let line = format!(
+                                "  {} check  {:>3.0}% · {} lines · {}/s · chunk ETA {} · total ETA {}",
+                                c.label,
+                                part * 100.0,
+                                count(seen as f64),
+                                count(seen as f64 / el.as_secs_f64().max(0.001)),
+                                opt_dur(eta(el, part, 1.0)),
+                                opt_dur(total_eta(import_share + (1.0 - import_share) * part, chunk_t0.elapsed())),
+                            );
+                            log!("{line}");
+                            live::write(&dir, st, &all, Some(&c.label), &page(line.trim()));
+                        }
+                    })?
+                }
             };
-            let took = t.elapsed().as_secs_f64();
+            let took = t.elapsed().as_secs_f64() + check_s.unwrap_or(0.0);
             let stats = rep.compare(vm, cmp, &c.label, c.start, c.end, exp, import_s, took)?;
             check_s = Some(took);
-            check_via = truth.name();
+            check_via = if parallel {
+                parallel_name(truth)
+            } else {
+                truth.name()
+            };
             tot.check += Duration::from_secs_f64(took);
             ok = all_ok(&Some(stats.clone()));
             let e = st.chunk(&c.label);
