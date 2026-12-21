@@ -442,6 +442,12 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 * Points that exist in several TSM files (before InfluxDB compacted them) are emitted once per file. With `-dedup.minScrapeInterval=1ms`, VictoriaMetrics keeps one of them.
 * Delete entries that are still in the WAL are not applied. A delete is normally applied to the TSM files within minutes, so this only matters if you delete data and migrate right after.
 
+## Upgrading from 1.5
+
+* The status page moved from port 8080 to **4444**: publish `-p 4444:4444` (or set `STATUS_PORT=8080`).
+* **`migrate` no longer exits by itself**: the page stays after the run until Ctrl+C / `docker stop` (`STATUS_KEEP=true` is the default now). Scripts and cron jobs: `STATUS_KEEP=false`.
+* New: ⬇ download all (`/download/i2vm-export.tar.gz`), and updates every second.
+
 ## Upgrading from 1.4
 
 * New: the live [status page](#status-page) on port 4444 (`STATUS_PORT`, `STATUS_BIND`, `STATUS_KEEP`), `i2vm serve`, and `status.json` in the export folder. Add `-p 4444:4444` to see it.
