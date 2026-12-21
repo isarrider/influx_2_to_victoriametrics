@@ -164,6 +164,7 @@ pub fn run(
             "vm_db": vm.vm_db(),
             "basic_auth": vm.vm_user.is_some(),
             "compression": enum_name(&vm.upload_compression),
+            "pipeline": vm.pipeline,
             "batch_bytes": vm.batch_bytes,
         },
         "window": {
@@ -345,8 +346,8 @@ pub fn run(
                         sc.chunk_lines.store(n, Ordering::Relaxed);
                         sc.run_sent.store(tot.lines + b.sent_or_pending(), Ordering::Relaxed);
                         sc.run_read.store(tot.read_bytes + bucket.read_bytes() - read0, Ordering::Relaxed);
-                        sc.run_wire.store(tot.wire_bytes + b.wire_bytes, Ordering::Relaxed);
-                        sc.run_raw.store(tot.raw_bytes + b.raw_bytes, Ordering::Relaxed);
+                        sc.run_wire.store(tot.wire_bytes + b.wire_bytes(), Ordering::Relaxed);
+                        sc.run_raw.store(tot.raw_bytes + b.raw_bytes(), Ordering::Relaxed);
                     }
                     if n % 4096 == 0 && thr.ready() {
                         let part = ((bucket.read_bytes() - read0) as f64 / chunk_est as f64).min(0.99);
@@ -375,10 +376,10 @@ pub fn run(
                 // Whatever happened: send what is batched, so VM holds exactly the first
                 // `skip + pushed` lines of the chunk - that is the resume point.
                 let flushed = b.flush();
-                tot.lines += b.sent;
+                tot.lines += b.sent();
                 tot.read_bytes += bucket.read_bytes() - read0;
-                tot.raw_bytes += b.raw_bytes;
-                tot.wire_bytes += b.wire_bytes;
+                tot.raw_bytes += b.raw_bytes();
+                tot.wire_bytes += b.wire_bytes();
                 tot.import += t.elapsed();
                 status::C.chunk_lines.store(n, Ordering::Relaxed);
                 status::C.run_sent.store(tot.lines, Ordering::Relaxed);
@@ -396,13 +397,13 @@ pub fn run(
                         // may or may not have stored it - then at most that one batch can end
                         // up twice (the check would show it; VictoriaMetrics only drops
                         // duplicates with -dedup.minScrapeInterval)
-                        e.partial_lines = Some(skip + b.sent);
+                        e.partial_lines = Some(skip + b.sent());
                         st.save()?;
                         log!(
                             "{}: stopped after {} lines of the chunk - the next run continues with line {}{}",
                             c.label,
-                            skip + b.sent,
-                            skip + b.sent + 1,
+                            skip + b.sent(),
+                            skip + b.sent() + 1,
                             if flushed.is_err() { " (the last batch could not be sent)" } else { "" }
                         );
                         return Err(err);
@@ -412,7 +413,7 @@ pub fn run(
                         flushed?;
                         let took = t.elapsed();
                         import_s = Some(took.as_secs_f64());
-                        imported_lines = skip + b.sent;
+                        imported_lines = skip + b.sent();
                         e.imported = true;
                         e.lines = Some(lines);
                         e.imported_lines = Some(imported_lines);
@@ -422,10 +423,10 @@ pub fn run(
                         log!(
                             "{}: {} lines imported in {} ({}/s, {} sent)",
                             c.label,
-                            b.sent,
+                            b.sent(),
                             dur(took),
-                            count(b.sent as f64 / took.as_secs_f64().max(0.001)),
-                            human_bytes(b.wire_bytes)
+                            count(b.sent() as f64 / took.as_secs_f64().max(0.001)),
+                            human_bytes(b.wire_bytes())
                         );
                     }
                 }

@@ -367,6 +367,10 @@ pub struct VmArgs {
     /// Compression of the /write requests: gzip (any VM), zstd (recent VM; less CPU, fewer bytes), none (least CPU, LAN)
     #[arg(long, env = "UPLOAD_COMPRESSION", value_enum, default_value = "gzip")]
     pub upload_compression: UploadCompression,
+    /// Send while decoding: a sender thread uploads the previous batch while the next one is
+    /// decoded (still one request at a time). false = wait for every request
+    #[arg(long, env = "PIPELINE", default_value_t = true, action = clap::ArgAction::Set)]
+    pub pipeline: bool,
     /// HTTP read timeout in seconds (the compare export of a big chunk can take a while)
     #[arg(long, env = "TIMEOUT", default_value_t = 3600)]
     pub timeout: u64,
