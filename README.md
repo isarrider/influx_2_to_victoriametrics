@@ -161,6 +161,7 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 |---|---|---|
 | **Source** | | |
 | `DECODER` | `native` | `native`: i2vm's decoder streams to VM (no temp files). `influxd`: the 1.0 flow with `.lp.gz` files |
+| `READ_AHEAD` | `8` | MiB the decoder asks the kernel to read ahead: exactly the TSM blocks it needs next, read in the background while it decodes. Mainly for SD cards and HDDs. `0` = off |
 | `INFLUX_VERSION` | `auto` | `auto`: 2.x if `ENGINE_PATH/data` exists, else 1.x if `DATA_PATH` exists. Or `1` / `2` |
 | *2.x* | | |
 | `ENGINE_PATH` | `/var/lib/influxdb2/engine` | InfluxDB 2 engine directory |
@@ -182,6 +183,7 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 | `VM_DB` | – | Sent as `/write?db=…` and becomes the `db` label. Empty = no label |
 | `VM_USER` / `VM_PASSWORD` | – | Basic auth |
 | `BATCH_BYTES` | `8388608` | Uncompressed bytes per `/write` request |
+| `PIPELINE` | `true` | Send while decoding: a sender thread uploads the previous batch while the next one is decoded (still one request at a time, same order). `false`: wait for each request |
 | `UPLOAD_COMPRESSION` | `gzip` | `gzip`: works with every VM. `zstd`: less CPU and fewer bytes than gzip, needs a recent VM with zstd ingestion. `none`: least CPU, most bytes (fine on a LAN) |
 | **Check / compare** | | |
 | `CHECK` | `influxd` | Reference for the check: `influxd` (independent: InfluxDB's own exporter, `influxd inspect export-lp` for 2.x or `influx_inspect export` for 1.x, both in the image), `native` (our decoder again: catches import losses only), `off` |
@@ -369,7 +371,17 @@ Ctrl+C (in `docker run -it` or a terminal) and `docker stop` end a run **cleanly
 
 ## Speed
 
-The import is **single-threaded on purpose**: one chunk after the other, one request at a time. That keeps the extra load on a VictoriaMetrics that is already serving live data low and predictable, the chunks are imported strictly in time order, and resuming after an interruption stays simple.
+The import sends **one request at a time on purpose**, one chunk after the other. That keeps the extra load on a VictoriaMetrics that is already serving live data low and predictable, the chunks are imported strictly in time order, and resuming after an interruption stays exact.
+
+Within that, three things overlap (1.7):
+
+| Overlap | How | Switch |
+|---|---|---|
+| **Send while decoding** | a sender thread compresses and uploads batch N while the decoder fills batch N+1. Per batch the time is the slower of the two instead of their sum: up to 2× when decoding and sending take about as long (e.g. a Pi with 100 Mbit). At most two batches exist (2 × `BATCH_BYTES` RAM), one request is in flight, and `state.json` only counts lines VM confirmed, so a stop still resumes exactly | `PIPELINE` |
+| **Read-ahead** | the decoder knows from the TSM index which byte ranges the chunk needs, and tells the kernel (`posix_fadvise`) to read the next `READ_AHEAD` MiB of them in the background. The disk works while the CPU decodes, and nearby blocks (gaps up to 64 KiB) become one larger read. Helps on SD cards and HDDs, does nothing measurable on SSDs or data already in RAM | `READ_AHEAD` |
+| **Parallel check** | the check's reference is read while the chunk is imported; the page cache serves the blocks to the second reader | `PARALLEL_CHECK` |
+
+How much each gives depends on what limits your run - the [status page](#status-page) shows it: i2vm at ~100 % CPU means the decoder is the limit; a flat upload line near your link speed means the network; high "from disk" reads with low CPU mean the disk. Measured in a 2-core sandbox with VictoriaMetrics on the same machine (7.8 M points, one month, upload throttled to 100 Mbit, gzip): `PIPELINE` 16.0 s → 14.6 s. That setup shares the CPU between i2vm and VM, so a separate VM host shows more; read-ahead cannot be measured there (the data is in RAM).
 
 | Stage | Limited by | Note |
 |---|---|---|
@@ -401,7 +413,7 @@ Memory stays flat because everything is streamed: the export files line by line,
 
 For comparison, the former Python version (0.x) needed 1.8 s / 57 MB for the import and 80 s / 35 MB for the compare of the same month.
 
-With the parallel check (1.4), `influxd` / `influx_inspect` runs at the same time as the import instead of after it, so its memory is needed during the import too, and it uses a second CPU core. On a board with 1 GB RAM and a running InfluxDB that can be tight: stop InfluxDB, or set `PARALLEL_CHECK=false`. The chunk size hardly changes i2vm's own memory (the check keeps one small summary per series, not the points); a smaller `CHUNK` mainly means shorter steps to resume from and earlier results.
+With the parallel check (1.4), `influxd` / `influx_inspect` runs at the same time as the import instead of after it, so its memory is needed during the import too, and it uses a second CPU core. On a board with 1 GB RAM and a running InfluxDB that can be tight: stop InfluxDB, or set `PARALLEL_CHECK=false`. Send while decoding (1.7) adds one batch buffer (`BATCH_BYTES`, 8 MiB by default) and one thread; read-ahead uses page cache, not i2vm memory (`READ_AHEAD` MiB per reader, released by the kernel whenever RAM is needed). The chunk size hardly changes i2vm's own memory (the check keeps one small summary per series, not the points); a smaller `CHUNK` mainly means shorter steps to resume from and earlier results.
 
 A running InfluxDB on the same board needs its own memory on top; it can be stopped for the migration (see [Only a data directory](#only-a-data-directory-no-running-influxdb)).
 
@@ -441,6 +453,10 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 
 * Points that exist in several TSM files (before InfluxDB compacted them) are emitted once per file. With `-dedup.minScrapeInterval=1ms`, VictoriaMetrics keeps one of them.
 * Delete entries that are still in the WAL are not applied. A delete is normally applied to the TSM files within minutes, so this only matters if you delete data and migrate right after.
+
+## Upgrading from 1.6
+
+* New: send while decoding (`PIPELINE=true`) and read-ahead hints (`READ_AHEAD=8` MiB), both on by default. `PIPELINE=false` / `READ_AHEAD=0` restore the 1.6 behaviour. Export folders and resume points from 1.6 work as they are (the line order of a chunk is unchanged).
 
 ## Upgrading from 1.5
 
@@ -491,7 +507,7 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 
 On every push:
 
-* **Rust job**: `cargo fmt --check`, `cargo clippy -D warnings` and the unit tests (status web server incl. refused paths and methods, /proc parsing, history downsampling, all TSM codecs incl. CRC check, tombstone versions, WAL incl. a partial last entry, Go float formatting, line-protocol parser and escaping, chunk boundaries, TSM index reader incl. truncated files, compare naming and statuses, state.json compatibility with 0.x, report formatting).
+* **Rust job**: `cargo fmt --check`, `cargo clippy -D warnings` and the unit tests (upload with and without the sender thread against a mock VM incl. an upload error mid-run with an exact confirmed count, read-ahead range merging and window, status web server incl. refused paths and methods, /proc parsing, history downsampling, all TSM codecs incl. CRC check, tombstone versions, WAL incl. a partial last entry, Go float formatting, line-protocol parser and escaping, chunk boundaries, TSM index reader incl. truncated files, compare naming and statuses, state.json compatibility with 0.x, report formatting).
 * **End-to-end**: [`tests/integration.sh`](tests/integration.sh) builds the Docker image and runs it against InfluxDB `2.7-alpine` and `2-alpine`:
 
   * it starts InfluxDB 2 and VictoriaMetrics, and writes three months of Home-Assistant-like data (floats, ints, bools, string fields, escaped tags, a measurement with a space, a series with a different tag set, sub-millisecond timestamps)
@@ -511,7 +527,7 @@ On every push:
   * **decoder check**: our decoder and `influx_inspect export` must be **byte-identical**, and the second retention policy must stay out
   * `inspect` must list database / retention policy with the right time range; `DATABASE` alone must be refused because of the two retention policies
   * `migrate` **stopped after 5000 lines** (test knob `I2VM_TEST_STOP_AFTER_LINES`) must exit with 130 and store `partial_lines`; the next run must continue with line 5001, check via `influx_inspect` **in parallel**, and every series must be `OK`
-  * `compare` must work from `state.json` alone; **offline** with InfluxDB stopped and the sequential native check → every series `OK`
+  * `compare` must work from `state.json` alone; **offline** with InfluxDB stopped, the sequential native check, `PIPELINE=false` and `READ_AHEAD=0` → every series `OK`
   * **status page**: `migrate` with the defaults (port 4444, `STATUS_KEEP=true`) and the port published; `api/status` must report `finished`, every chunk `OK`, totals, configuration, summary, samples and process data; the page, the report download and the `.tar.gz` bundle (state, status, reports, log) must work, `../` and POST must be refused; `docker stop` must end it with exit code 0, and `status.json` must say `finished`
   * **`i2vm serve`** on the finished folder mounted read-only must serve the same run from `status.json`
 * The 2.x test also runs the parallel check (it's the default).
