@@ -14,13 +14,15 @@ services:
       - influxdb2-data:/var/lib/influxdb2:ro   # InfluxDB's data volume, read-only
       - ./export:/export                        # state.json, status.json, reports, i2vm.log
     ports:
-      - "4444:4444"                             # read-only status page: http://<host>:4444/
+      - "4444:4444"                             # status page: http://<host>:4444/
     environment:
-      # source: either BUCKET_ID, or BUCKET + INFLUX_URL + INFLUX_TOKEN
+      # source: BUCKET_ID, or BUCKET + INFLUX_URL + INFLUX_TOKEN. Leave all of them out to
+      # choose one or several buckets in the status page
       BUCKET: home_assistant
       INFLUX_URL: http://influxdb:8086
       INFLUX_TOKEN: ${INFLUX_TOKEN}
-      # time window: END = when your writers switched to VictoriaMetrics
+      # time window: END = when your writers switched to VictoriaMetrics; leave it out (= now)
+      # if nothing else writes this data to VictoriaMetrics
       # START: leave empty to auto-detect the oldest point (needs the API settings above)
       END: "2026-11-01T00:00:00Z"
       # CHUNK: shard (default: one chunk per InfluxDB shard file) or year / month / week / day
