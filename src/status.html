@@ -259,6 +259,11 @@ function fmtDur(s) {
 const pad = (v) => String(v).padStart(2, "0");
 function fmtClock(t) { if (!t) return "–"; const d = new Date(t * 1000); return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; }
 function fmtDateTime(t) { if (!t) return "–"; const d = new Date(t * 1000); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${fmtClock(t)}`; }
+// i2vm's own timestamps ("2026-12-22 01:42:00+01:00", container time zone) -> browser time.
+// Data windows (RFC3339 with T and Z) stay UTC, like InfluxDB's shards; times without an
+// offset (logs of i2vm before 1.9) stay as they are.
+const localTimes = (s) => String(s ?? "").replace(/(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)([+-]\d\d:\d\d)/g,
+  (m, d, t, o) => { const x = Date.parse(`${d}T${t}${o}`); return isNaN(x) ? m : fmtDateTime(x / 1000); });
 const pct = (f) => f == null ? "–" : (f * 100).toFixed(f < 0.1 ? 1 : 0) + " %";
 const rateStr = (v, unit) => v == null ? "–" : fmtCount(v) + (unit || "") + "/s";
 
@@ -339,12 +344,12 @@ function render(d) {
   if (d.error) b += `<div class="banner err"><b>error</b>${esc(d.error)}</div>`;
   if (d.finished_unix && d.source === "live")
     b += `<div class="banner info"><b>done</b>The run has ended. Save the results before you stop i2vm: <a href="download/i2vm-export.tar.gz" download>⬇ everything as .tar.gz</a> (reports, state.json, status.json, i2vm.log) – or the single files in the log section.</div>`;
-  for (const [t, w] of d.warnings || []) b += `<div class="banner"><b>note</b><span class="muted">${esc(t)}</span> ${esc(w)}</div>`;
+  for (const [t, w] of d.warnings || []) b += `<div class="banner"><b>note</b><span class="muted">${esc(localTimes(t))}</span> ${esc(w)}</div>`;
   $("banners").innerHTML = b;
 
   renderOverview(d); renderCurrent(d); renderCharts(d); renderChunks(d); renderCheck(d);
   renderSummary(d); renderResources(d); renderConfig(cfg); renderLog(d);
-  $("foot").textContent = `schema ${d.schema ?? "?"} · history step ${d.history_step_s ? fmtDur(d.history_step_s) : "–"}`;
+  $("foot").textContent = `times: ${Intl.DateTimeFormat().resolvedOptions().timeZone || "browser time"}, data windows: UTC · schema ${d.schema ?? "?"} · history step ${d.history_step_s ? fmtDur(d.history_step_s) : "–"}`;
 }
 
 function tile(k, v, dsc, bar) {
@@ -511,7 +516,7 @@ function renderChunks(d) {
       <td class="n">${x.partial_lines != null ? fmtInt(x.partial_lines) : ""}</td>
       <td class="n">${x.import_s != null ? fmtDur(x.import_s) : ""}</td><td class="n">${rate}</td><td class="n">${x.check_s != null ? fmtDur(x.check_s) : ""}</td>
       <td class="n">${series}</td><td class="n">${pts}</td><td class="muted">${esc(r.source || "")}</td>
-      <td class="muted mono">${esc(x.started || "")}</td><td class="muted mono">${esc(x.finished || "")}</td></tr>`;
+      <td class="muted mono">${esc(localTimes(x.started))}</td><td class="muted mono">${esc(localTimes(x.finished))}</td></tr>`;
   }).join("");
   $("chunkTable").innerHTML = `<tr><th>chunk</th><th>state</th><th class="n">TSM (est.)</th><th class="n">lines</th><th class="n">resume at</th><th class="n">import</th><th class="n">rate</th><th class="n">check</th><th class="n">series OK</th><th class="n">points expected / VM</th><th>checked against</th><th>started</th><th>finished</th></tr>` + rows;
 }
@@ -536,7 +541,7 @@ $("problemFilter").oninput = () => renderCheck(last || {});
 function renderSummary(d) {
   const s = d.summary || [];
   $("sumSec").classList.toggle("hidden", !s.length);
-  $("sumTable").innerHTML = s.map(([k, v]) => `<tr><td class="muted">${esc(k)}</td><td>${esc(v)}</td></tr>`).join("");
+  $("sumTable").innerHTML = s.map(([k, v]) => `<tr><td class="muted">${esc(k)}</td><td>${esc(localTimes(v))}</td></tr>`).join("");
 }
 
 function renderResources(d) {
@@ -570,7 +575,7 @@ function renderConfig(cfg) {
 
 const PROGRESS_RE = /^\S+ \S+ +\S+ (import|check) +\d/;
 function renderLog(d) {
-  const src = extraLog || d.log || [];
+  const src = (extraLog || d.log || []).map(localTimes);
   const q = $("logFilter").value.toLowerCase(), showProg = $("logProgress").checked;
   const lines = src.filter((l) => (showProg || !PROGRESS_RE.test(l)) && (!q || l.toLowerCase().includes(q)));
   const pre = $("log");

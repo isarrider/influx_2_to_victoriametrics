@@ -41,10 +41,13 @@ pub fn count(v: f64) -> String {
     }
 }
 
-/// Wall-clock time for the log, in the container's time zone (set `TZ` and mount
-/// `/etc/localtime`, otherwise UTC).
+/// Wall-clock time for the log, with its UTC offset: `2026-12-22 01:42:00+01:00`. The time
+/// zone is the container's (UTC unless /etc/localtime is mounted or TZ is set); the offset makes
+/// it unambiguous, so the status page can show it in the browser's time zone.
 pub fn now_wall() -> String {
-    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+    chrono::Local::now()
+        .format("%Y-%m-%d %H:%M:%S%:z")
+        .to_string()
 }
 
 /// Remaining time if `done` of `total` took `elapsed`; `None` before there is anything to go on.
