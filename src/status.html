@@ -66,9 +66,15 @@ button { cursor: pointer; }
 section { background: var(--surface); border: 1px solid var(--ring); border-radius: 10px; padding: 14px 16px; margin: 12px 0; }
 section > h2 { font-size: 15px; margin: 0 0 10px; display: flex; align-items: center; gap: 10px; }
 section > h2 .hint { font-weight: 400; color: var(--ink2); font-size: 12px; }
-.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
+.tgroups { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px 22px; }
+.tgroup { display: flex; flex-direction: column; min-width: 0; }
+.tgroup h3 { font-size: 12px; font-weight: 600; color: var(--ink2); margin: 4px 0 6px; }
+.tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: 1fr; gap: 10px; flex: 1; }
+@media (max-width: 1150px) { .tgroups { grid-template-columns: 1fr; } .tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@media (max-width: 760px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .tile { border: 1px solid var(--ring); border-radius: 8px; padding: 10px 12px; }
 .tile .k { color: var(--ink2); font-size: 12px; }
+.tile { overflow-wrap: anywhere; }
 .tile .v { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; margin: 2px 0; }
 .tile .d { color: var(--ink2); font-size: 12px; font-variant-numeric: tabular-nums; }
 .bar { height: 8px; border-radius: 4px; background: var(--chip); overflow: hidden; margin: 6px 0 2px; }
@@ -193,7 +199,7 @@ footer { color: var(--ink2); font-size: 12px; margin-top: 16px; }
     <h2>Overview <span class="hint" id="overviewHint"></span></h2>
     <div class="bar big"><i id="overallBar" style="width:0"></i></div>
     <div class="row muted" style="font-size:12px;margin-bottom:10px"><span id="overallText"></span></div>
-    <div class="tiles" id="tiles"></div>
+    <div class="tgroups" id="tiles"></div>
   </section>
 
   <section id="curSec">
@@ -564,13 +570,13 @@ function sizeWord(x) {
 // size in InfluxDB is the estimate (too high, usually), then the ratio measured so far.
 function spaceTile(d, sz) {
   const now = (d.totals || {}).vm_now, p = d.progress || {};
-  if (!now || now.free == null) return tile("Free space on the target", "–", "from VM /metrics, if reachable");
+  if (!now || now.free == null) return tile("Free space", "–", "from VM /metrics, if reachable");
   const left = d.finished_unix ? 0 : Math.max(0, (p.est_bytes_total || 0) - (p.est_bytes_done || 0));
   const need = left * (sz ? sz.size_vm / sz.size_influx : 1);
   const share = need / Math.max(1, now.free);
   const cls = share > 0.9 ? "bad" : share > 0.6 ? "warn" : "";
   const word = cls === "bad" ? '<b style="color:var(--bad-ink)">✗ may not fit:</b> ' : cls === "warn" ? "<b>▲ getting tight:</b> " : "";
-  return tile("Free space on the target", fmtBytes(now.free), left
+  return tile("Free space", fmtBytes(now.free), left
     ? `${word}still needed: ${sz ? "about" : "at most about"} ${fmtBytes(need)} (${pct(share)} of the free space)` : "on the disk of VictoriaMetrics' data folder", left ? share : null, cls);
 }
 function renderOverview(d) {
@@ -587,25 +593,33 @@ function renderOverview(d) {
     .map((c) => ({ label: c.label, ...c.detail })).sort((a, b) => a.finished < b.finished ? -1 : 1).pop();
   const pts = t.sent || 0;
   const cacheShare = t.logical_read ? Math.max(0, 1 - (t.disk_read || 0) / t.logical_read) : null;
+  // three groups of four: next to each other on a wide screen, below each other otherwise
+  const group = (name, tiles) => `<div class="tgroup"><h3>${name}</h3><div class="tiles">${tiles.join("")}</div></div>`;
   $("tiles").innerHTML = [
-    tile("Chunks", `${fmtInt((p.chunks_done || 0) + (p.chunks_skipped || 0))} / ${fmtInt(p.chunks_total)}`,
-      `${fmtInt(p.chunks_done)} done in this run · ${fmtInt(p.chunks_skipped)} skipped (done before)`, p.chunks_total ? ((p.chunks_done || 0) + (p.chunks_skipped || 0)) / p.chunks_total : null),
-    tile("Time left", p.eta_s != null ? fmtDur(p.eta_s) : (d.finished_unix ? "done" : "–"),
-      p.eta_s != null ? `finish ≈ ${fmtDateTime(d.now_unix + p.eta_s)}` : (d.finished_unix ? "ended " + fmtDateTime(d.finished_unix) : "measured after the first chunk")),
-    tile("Points imported", fmtCount(pts), `${fmtInt(pts)} lines · ${rateStr(r.sent_run)} average`),
-    tile("Import now", rateStr(r.sent), `check ${rateStr(r.check)} · lines per second, last 10 s`),
-    tile("TSM data read", fmtBytes(t.read), `${rateStr(r.read, "B").replace(/ ?B\/s/, "B/s")} · i2vm's decoder${pts ? ` · ${(t.read / pts).toFixed(2)} B/point` : ""}`),
-    tile("From disk", fmtBytes(t.disk_read), cacheShare != null ? `${pct(cacheShare)} of all reads came from the page cache` : "i2vm + exporter, /proc io (Linux)"),
-    tile("Upload", fmtBytes(t.wire), t.raw ? `${fmtBytes(t.raw)} line protocol → ${(t.raw / Math.max(1, t.wire)).toFixed(1)}× smaller (${esc((d.config.target || {}).compression || "")})` : ""),
-    tile("VictoriaMetrics holds", t.vm_now ? fmtBytes(t.vm_now.size) : "–", t.vm_now
-      ? [t.vm_now.points != null ? `${fmtCount(t.vm_now.points)} points` : "",
-        t.vm_start ? `at the start: ${fmtBytes(t.vm_start.size)}${t.vm_start.points != null ? `, ${fmtCount(t.vm_start.points)} points` : ""}` : ""].filter(Boolean).join(" · ")
-      : "from VM /metrics, if reachable"),
-    spaceTile(d, sz),
-    tile("VictoriaMetrics growth", vmGrowth != null ? fmtBytes(vmGrowth) : "–",
-      vmGrowth != null && pts ? `${(vmGrowth / pts).toFixed(2)} B/point · before merges · polled ${fmtClock(t.vm_size_at)}` : "from VM /metrics every 30 s"),
-    tile("Size compared", sz ? sizeWord(sz) : "–", sz ? `InfluxDB ~${fmtBytes(sz.size_influx)} → VictoriaMetrics ${fmtBytes(sz.size_vm)} · after ${esc(sz.label)}` : "after the first imported chunk"),
-    tile("Time spent", fmtDur(p.work_s), `import ${fmtDur(p.import_s)} · check ${fmtDur(p.check_s)} (finished chunks)`),
+    group("Progress", [
+      tile("Chunks", `${fmtInt((p.chunks_done || 0) + (p.chunks_skipped || 0))} / ${fmtInt(p.chunks_total)}`,
+        `${fmtInt(p.chunks_done)} done in this run · ${fmtInt(p.chunks_skipped)} skipped (done before)`, p.chunks_total ? ((p.chunks_done || 0) + (p.chunks_skipped || 0)) / p.chunks_total : null),
+      tile("Time left", p.eta_s != null ? fmtDur(p.eta_s) : (d.finished_unix ? "done" : "–"),
+        p.eta_s != null ? `finish ≈ ${fmtDateTime(d.now_unix + p.eta_s)}` : (d.finished_unix ? "ended " + fmtDateTime(d.finished_unix) : "measured after the first chunk")),
+      tile("Points imported", fmtCount(pts), `${fmtInt(pts)} lines · ${rateStr(r.sent_run)} average`),
+      tile("Time spent", fmtDur(p.work_s), `import ${fmtDur(p.import_s)} · check ${fmtDur(p.check_s)} (finished chunks)`),
+    ]),
+    group("Data flow", [
+      tile("Import now", rateStr(r.sent), `check ${rateStr(r.check)} · lines per second, last 10 s`),
+      tile("Upload", fmtBytes(t.wire), t.raw ? `${fmtBytes(t.raw)} line protocol → ${(t.raw / Math.max(1, t.wire)).toFixed(1)}× smaller (${esc((d.config.target || {}).compression || "")})` : ""),
+      tile("TSM data read", fmtBytes(t.read), `${rateStr(r.read, "B").replace(/ ?B\/s/, "B/s")} · i2vm's decoder${pts ? ` · ${(t.read / pts).toFixed(2)} B/point` : ""}`),
+      tile("From disk", fmtBytes(t.disk_read), cacheShare != null ? `${pct(cacheShare)} of all reads came from the page cache` : "i2vm + exporter, /proc io (Linux)"),
+    ]),
+    group("Target: VictoriaMetrics", [
+      tile("Holds in total", t.vm_now ? fmtBytes(t.vm_now.size) : "–", t.vm_now
+        ? [t.vm_now.points != null ? `${fmtCount(t.vm_now.points)} points` : "",
+          t.vm_start ? `at the start: ${fmtBytes(t.vm_start.size)}${t.vm_start.points != null ? `, ${fmtCount(t.vm_start.points)} points` : ""}` : ""].filter(Boolean).join(" · ")
+        : "from VM /metrics, if reachable"),
+      spaceTile(d, sz),
+      tile("Growth in this run", vmGrowth != null ? fmtBytes(vmGrowth) : "–",
+        vmGrowth != null && pts ? `${(vmGrowth / pts).toFixed(2)} B/point · before merges · polled ${fmtClock(t.vm_size_at)}` : "from VM /metrics every 30 s"),
+      tile("Compared to InfluxDB", sz ? sizeWord(sz) : "–", sz ? `InfluxDB ~${fmtBytes(sz.size_influx)} → VictoriaMetrics ${fmtBytes(sz.size_vm)} · after ${esc(sz.label)}` : "after the first imported chunk"),
+    ]),
   ].join("");
 }
 
