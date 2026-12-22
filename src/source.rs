@@ -62,6 +62,20 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// The WAL folder for `influx_inspect`, which gives up if it does not exist ("lstat …/wal: no
+/// such file or directory"). A copy of only the data folder, or an old volume with the WAL
+/// elsewhere, has none: then an empty folder stands in for it. (`influxd inspect export-lp` of
+/// 2.x does not mind.)
+fn wal_or_empty(wal: &Path) -> Result<PathBuf> {
+    if wal.is_dir() {
+        return Ok(wal.to_path_buf());
+    }
+    let empty = std::env::temp_dir().join("i2vm-empty-wal");
+    std::fs::create_dir_all(&empty)
+        .with_context(|| format!("cannot create {}", empty.display()))?;
+    Ok(empty)
+}
+
 /// InfluxDB's own exporter for `[start, end)` of `loc`, without the output options:
 ///
 /// | version | command                                                                         |
@@ -92,7 +106,7 @@ pub fn exporter(loc: &Location, start: Time, end: Time) -> Result<Command> {
         c.args(["export", "-datadir"])
             .arg(&loc.data_root)
             .arg("-waldir")
-            .arg(&loc.wal_root)
+            .arg(wal_or_empty(&loc.wal_root)?)
             .args(["-database", &loc.db]);
         if let Some(rp) = &loc.rp {
             c.args(["-retention", rp]);
@@ -158,4 +172,17 @@ pub fn influxd_stream(
         );
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_wal_folder_is_replaced_by_an_empty_one() {
+        let there = std::env::temp_dir();
+        assert_eq!(wal_or_empty(&there).unwrap(), there);
+        let w = wal_or_empty(&there.join("i2vm-does-not-exist/wal")).unwrap();
+        assert!(w.is_dir() && w.read_dir().unwrap().next().is_none());
+    }
 }
