@@ -133,6 +133,9 @@ grep -E 'VictoriaMetrics holds .* points · .* disk space free' "$WORK/migrate.l
 grep -E 'VictoriaMetrics now +.* points' "$WORK/migrate.log"
 grep -E 'size so far: InfluxDB ~.* → VictoriaMetrics' "$WORK/migrate.log"
 grep -E 'Size compared' "$WORK/migrate.log"
+grep -E 'Gaps in InfluxDB' "$WORK/migrate.log"
+cat "$WORK/export/gaps.csv"
+grep -q '^kind,from,to,duration,' "$WORK/export/gaps.csv" || { echo "FAIL: no gaps.csv"; exit 1; }
 test -s "$WORK/export/i2vm.log" || { echo "FAIL: no i2vm.log in the export dir"; exit 1; }
 grep -q '===== .* i2vm ' "$WORK/export/i2vm.log" || { echo "FAIL: no run separator in i2vm.log"; exit 1; }
 grep -q '"import_s"' "$WORK/export/state.json" || { echo "FAIL: no import time in state.json"; exit 1; }

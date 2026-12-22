@@ -290,11 +290,12 @@ It updates itself every second (adjustable on the page; i2vm samples once a seco
 | Section | Content |
 |---|---|
 | Header | source → target, phase (running / finished / differences / stopped / failed), host, version, start, elapsed |
-| Overview | overall progress (by estimated TSM bytes) with ETA and finish time, then the cards in three groups (progress, data flow, target): chunks done / skipped / total; points imported; import and check rate now; TSM data read; **how much came from disk vs. the page cache**; upload size and compression ratio; **what VictoriaMetrics holds in total** (size, points, free disk space; now and at the start) and how much it grew; **free space on the target** with a bar for what the run still needs (orange above 60 %, red above 90 % of the free space); **how much smaller than InfluxDB** (updated after every chunk); time spent on import and check |
+| Overview | overall progress (by estimated TSM bytes) with ETA and finish time, then the cards in three groups (progress, data flow, target): chunks done / skipped / total; points imported; import and check rate now; TSM data read; **how much came from disk vs. the page cache**; upload size and compression ratio; **what VictoriaMetrics holds in total** (size, points, free disk space; now and at the start) and how much it grew; **free space on the target** with a bar for what the run still needs (orange above 60 %, red above 90 % of the free space; estimated from the size of the chunks imported so far); **how much smaller than InfluxDB** (updated after every chunk); time spent on import and check |
 | Current chunk | step (importing with the check in parallel, waiting for the check, comparing), import and check progress bars, lines read / sent / checked, bytes read vs. estimate, rates, resume point after a stop |
 | Over time | charts with hover values and a data table each: lines/s (import, check), reads/s (all reads vs. from disk: the page-cache effect), CPU of i2vm and the exporter, their memory, system memory and page cache, upload bytes/s |
 | Chunks | a strip with one cell per chunk, and a table: state (OK / DIFF / running / imported, unchecked / partial / pending), estimated TSM size, lines, resume point, import and check time, rate, series OK, points expected vs. in VM, what it was checked against, start and end |
 | Check results | totals per status, and the series that did not match (first 500, filterable; the CSV report has all). *show … points* lists **exactly the points that differ**, with the value in InfluxDB and in VictoriaMetrics |
+| Gaps | when nothing at all was written, and unusual pauses of single series ([details](#gaps-in-the-data)) |
 | Summary | the end-of-run summary (see below) |
 | Resources | i2vm and the exporter it started (CPU, RSS, threads, bytes read from disk / in total), load, memory, page cache, swap |
 | Configuration | every setting of the run - never passwords or tokens |
@@ -340,6 +341,18 @@ Without `BUCKET_ID`, `BUCKET` or `DATABASE`, `migrate` does not know what to do,
 * **Who may start?** There is no login. Whoever can open the page can start what is in the list, but nothing else: the target (`VM_URL`) and all paths come only from the `docker run` command, so the data cannot be sent anywhere else. `STATUS_BIND=127.0.0.1` limits the page to the machine itself.
 * It needs a page that stays open: with `STATUS_KEEP=false` or `STATUS_PORT=0`, a missing bucket is an error as before. Loose files and backups with a single bucket start right away, because there is nothing to choose.
 
+### Gaps in the data
+
+The check reads every point of InfluxDB anyway, so it also notes the pauses between them:
+
+* **No data at all**: times when nothing of the whole bucket was written (power, network, InfluxDB down), to the minute.
+* **Single series**: pauses that are unusual *for this series*. Nothing needs to be configured, each series is compared with itself. A pause is listed if it is at least 5 minutes long, more than 10 times the usual interval of the series, and rare, i.e. pauses of that length happen less than once in 10 days (at most 3 times in shorter periods). So a meter that reports every 10 s stands out after 5 minutes, a thermometer that reports on change only after an unusually long silence, and the nights of a solar inverter not at all, but a day without it does.
+* Series that pause at the same time (all values of one device) are one entry. Pauses explained by a time without any data are left out.
+
+The page shows them with a time bar; clicking a series opens that time in VictoriaMetrics' own page (vmui), if your browser reaches `VM_URL`. `gaps.csv` has all of them (`kind, from, to, duration, seconds, series, examples, typical_interval_s`), and the summary has the totals. The list grows chunk by chunk and is continued after a stop (`gaps.json`). What counts as usual is only clear after some weeks of data, so entries can disappear again during a run.
+
+It is information only: a gap in InfluxDB is a gap in VictoriaMetrics, too, and no reason for the check to fail. With `CHECK=off` there is no list, and chunks checked by a version before 2.4 are missing in it. `compare` creates it for all chunks without importing anything.
+
 ### Importing twice
 
 VictoriaMetrics stores a point that is sent twice twice. `state.json` prevents that for a repeated run, but a run with a new volume, or without one, knows nothing about the earlier one. So before importing anything, i2vm asks VictoriaMetrics:
@@ -366,7 +379,7 @@ At the end, a **summary** goes to the log and to the top of the HTML report:
 | InfluxDB TSM size (window) | estimated on-disk size of the migrated window in InfluxDB, and bytes per point |
 | TSM blocks read | what the decoder actually read |
 | Line protocol sent | raw size → size on the wire, with the compression ratio |
-| VictoriaMetrics before / now | everything VictoriaMetrics holds, not only this migration: size, number of points (`vm_rows`; deleted points and duplicates count until a merge removes them) and free disk space. Also logged at the start, with a warning if less is free than the data to import takes in InfluxDB |
+| VictoriaMetrics before / now | everything VictoriaMetrics holds, not only this migration: size, number of points (`vm_rows`; deleted points and duplicates count until a merge removes them) and free disk space. Also logged at the start. VictoriaMetrics usually needs a fraction of InfluxDB's size, so the warning that the rest may not fit comes after the first chunks, when the ratio is measured |
 | VictoriaMetrics growth | `vm_data_size_bytes` from VM's `/metrics` after minus before the run, and bytes per point. It is measured **before** VM's background merges (merged data is usually smaller), and it includes anything else written to VM meanwhile, so it is exact only on a VM that receives nothing else. `n/a` if `/metrics` is not reachable (e.g. behind vmauth) |
 | Size compared | the two sizes above side by side. Also logged and shown in the page after **every chunk**, as a running total of the run: VM merges in the background, so the growth during one single chunk says little. The InfluxDB side is the size of the imported blocks in the TSM files (estimate; a chunk that was resumed counts only for the lines this run sent) |
 | Time / Throughput | total, import and check times; lines per second |
