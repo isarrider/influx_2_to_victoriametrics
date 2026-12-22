@@ -332,7 +332,7 @@ function render(d) {
   document.title = `i2vm ${d.phase || ""} ${d.progress ? pct(d.progress.fraction) : ""} – ${src.describe || ""}`;
   const phase = d.phase || "unknown";
   $("phase").className = "badge ph-" + phase;
-  $("phaseText").textContent = { running: "running", starting: "starting", finished: "finished – all series match",
+  $("phaseText").textContent = { running: "running", starting: "starting", finished: Object.keys((d.check || {}).total || {}).length ? "finished – all series match" : "finished",
     differences: "stopped – differences found", stopped: "stopped on request", failed: "failed", unknown: "unknown" }[phase] || phase;
   const m = d.meta || {};
   $("meta").textContent = [m.host && "host " + m.host, m.version && "i2vm " + m.version, m.pid && "pid " + m.pid,

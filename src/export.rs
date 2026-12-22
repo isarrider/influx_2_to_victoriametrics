@@ -108,6 +108,8 @@ pub fn check_same_chunking(
         .filter(|(l, c)| {
             (c.imported || c.exported || c.partial_lines.is_some()) && !labels.contains(l.as_str())
         })
+        // imported, but empty (the empty first chunk of 1.8 / 1.9): nothing to import twice
+        .filter(|(_, c)| c.imported_lines != Some(0) || c.exported)
         .filter(|(_, c)| {
             // only chunks that overlap this window matter
             let s = c

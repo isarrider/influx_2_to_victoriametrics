@@ -50,11 +50,11 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(15);
 /// If the newest WAL segment changed less than this ago, InfluxDB is probably running.
 const RUNNING_IF_WAL_YOUNGER_S: u64 = 300;
 
-/// True if every series of a stored compare result was OK.
+/// True if every series of a stored compare result was OK. An empty result is OK too: the chunk
+/// has no points in InfluxDB and none in VictoriaMetrics (a gap in the data). A point on only
+/// one side would be listed as MISSING_IN_VM / EXTRA_IN_VM.
 fn all_ok(stats: &Option<std::collections::BTreeMap<String, u64>>) -> bool {
-    stats
-        .as_ref()
-        .is_some_and(|s| !s.is_empty() && s.keys().all(|k| k == "OK"))
+    stats.as_ref().is_some_and(|s| s.keys().all(|k| k == "OK"))
 }
 
 /// `http://user:pw@host:8428` -> `http://host:8428` (for the status page).
@@ -597,7 +597,11 @@ pub fn run(
 
     // summary
     import::flush(vm);
-    let vm_size1 = settled_vm_size(vm, vm_size0);
+    let vm_size1 = if tot.lines > 0 {
+        settled_vm_size(vm, vm_size0)
+    } else {
+        vm_size0 // nothing sent: no growth to wait for
+    };
     let rows = summary_rows(
         &bucket_id,
         start,
@@ -641,7 +645,15 @@ pub fn run(
     );
 
     match report {
-        Some(r) => r.finish(Some(&rows)),
+        Some(r) => {
+            let code = r.finish(Some(&rows))?;
+            // a run that stopped early is never a success, whatever the report says
+            if let Some(l) = &stopped_at {
+                log!("NOT finished: stopped at {l}, the chunks after it were not imported");
+                return Ok(1);
+            }
+            Ok(code)
+        }
         None => {
             log!("nothing to check in this run (all chunks already done or CHECK=off)");
             Ok(0)

@@ -660,6 +660,10 @@ impl Report {
             log!("chunks with differences: {}", self.failed.join(", "));
             return Ok(1);
         }
+        if self.total.is_empty() {
+            log!("NOTE: no points in this window - nothing to compare. Check START, END and the bucket / database");
+            return Ok(0);
+        }
         log!("all series match");
         Ok(0)
     }

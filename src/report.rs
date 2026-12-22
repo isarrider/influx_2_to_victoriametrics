@@ -143,7 +143,9 @@ pub fn write_html(
         format!(r#"<div class="wide"><table><tr>{head}</tr>{body}</table></div>{more}"#)
     };
 
-    let verdict = if all_ok {
+    let verdict = if total.is_empty() {
+        "No points in this window - nothing was compared.".to_owned()
+    } else if all_ok {
         "All series match.".to_owned()
     } else {
         format!(

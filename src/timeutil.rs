@@ -167,14 +167,21 @@ pub fn shard_chunks(start: Time, end: Time, shards: &[(Time, String)]) -> Vec<Ch
         .rev()
         .find(|(t, _)| *t <= start)
         .map(|(_, id)| id.as_str());
-    let mut bounds: Vec<(Time, Option<&str>)> = vec![(start, first)];
+    // (chunk start, date for the label, shard id)
+    let mut bounds: Vec<(Time, Time, Option<&str>)> = vec![(start, start, first)];
     for (t, id) in sh.iter().filter(|(t, _)| *t > start && *t < end) {
-        bounds.push((*t, Some(id.as_str())));
+        // START is before the first shard (it is rounded down to midnight, the oldest point is
+        // later that day): the first shard's chunk simply begins at START - no empty chunk
+        if bounds.len() == 1 && bounds[0].2.is_none() {
+            bounds[0] = (start, *t, Some(id.as_str()));
+        } else {
+            bounds.push((*t, *t, Some(id.as_str())));
+        }
     }
     let mut out = Vec::new();
-    for (i, (t, id)) in bounds.iter().enumerate() {
+    for (i, (t, day, id)) in bounds.iter().enumerate() {
         let next = bounds.get(i + 1).map(|b| b.0).unwrap_or(end);
-        let date = t.format("%Y-%m-%d");
+        let date = day.format("%Y-%m-%d");
         out.push(ChunkSpan {
             label: match id {
                 Some(id) => format!("{date}_s{id}"),
@@ -239,6 +246,25 @@ mod tests {
                     "2026-02-01T00:00:00Z".into()
                 ),
             ]
+        );
+        // the oldest point is later than START: no empty chunk before the first shard
+        let late = vec![
+            (t("2022-07-31T12:00:43Z"), "260".to_string()),
+            (t("2022-08-01T00:00:01Z"), "264".to_string()),
+        ];
+        let c = shard_chunks(t("2022-07-31T00:00:00Z"), t("2022-08-08T00:00:00Z"), &late);
+        assert_eq!(c.len(), 2);
+        assert_eq!(
+            (
+                c[0].label.as_str(),
+                rfc3339(c[0].start).as_str(),
+                rfc3339(c[0].end).as_str()
+            ),
+            (
+                "2022-07-31_s260",
+                "2022-07-31T00:00:00Z",
+                "2022-08-01T00:00:01Z"
+            )
         );
         // no shards at all (data only in the WAL): one chunk for the whole window
         let c = shard_chunks(t("2026-01-01T00:00:00Z"), t("2026-02-01T00:00:00Z"), &[]);
