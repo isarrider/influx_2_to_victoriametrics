@@ -13,7 +13,7 @@ WORK=${WORK:-$(mktemp -d)}
 mkdir -p "$WORK/export" "$WORK/export-offline"
 
 cleanup() {
-  docker rm -f i2vm-influx i2vm-vm >/dev/null 2>&1 || true
+  docker rm -f i2vm-influx i2vm-vm i2vm-choose >/dev/null 2>&1 || true
   docker volume rm i2vm-influx-data >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
 }
@@ -218,5 +218,61 @@ echo "== SOURCE: the whole 2.x data folder"
 # (to a file first: grep -q closes a pipe early, which pipefail counts as an error)
 docker run --rm -v i2vm-influx-data:/source:ro "$IMAGE" inspect > "$WORK/src-folder.log"
 grep -q "^$BUCKET_ID " "$WORK/src-folder.log" || { echo "FAIL: 2.x folder as SOURCE"; exit 1; }
+
+echo "== no BUCKET_ID: choose in the page, stop halfway, resume from the page in a new container"
+mkdir -p "$WORK/export-choose"
+choose_up() {  # choose_up [docker options]: start without a bucket, wait until the list is ready
+  docker run -d --name i2vm-choose --network "$NET" -p 127.0.0.1:18083:4444 \
+    -v i2vm-influx-data:/var/lib/influxdb2:ro -v "$WORK/export-choose:/export" \
+    -e VM_URL=http://victoriametrics:8428 "$@" "$IMAGE" >/dev/null
+  for _ in $(seq 60); do
+    curl -fsS http://127.0.0.1:18083/api/choose > "$WORK/choose.json" 2>/dev/null && grep -q '"state":"ready"' "$WORK/choose.json" && return 0
+    sleep 1
+  done
+  echo "FAIL: the list never got ready"; docker logs i2vm-choose; exit 1
+}
+api_start() { curl -s -X POST -H 'X-I2VM: 1' -d "$1" http://127.0.0.1:18083/api/start; }
+choose_up -e I2VM_TEST_STOP_AFTER_LINES=20000
+python3 - "$WORK/choose.json" "$BUCKET_ID" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1])); it = {i["key"]: i for i in c["items"]}[sys.argv[2]]
+assert it["name"] == "home_assistant", ("name from influxd.bolt", it["name"])
+assert it["first"] == "2024-01-01T00:00:00Z" and it["before"] is None and not it["system"], it
+assert "W" in [m for m, _ in it["measurements"]], it["measurements"]
+assert c["vm"]["reachable"] and "home_assistant" in c["vm"]["dbs"], c["vm"]
+print("list OK:", [i["name"] for i in c["items"]])
+PY
+[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18083/api/start)" = 403 ] || { echo "FAIL: start without the header"; exit 1; }
+api_start '{"items":[{"key":"../../etc"}]}' > "$WORK/bad.json"; grep -q unknown "$WORK/bad.json" || { echo "FAIL: unknown key accepted"; exit 1; }
+api_start "{\"items\":[{\"key\":\"$BUCKET_ID\",\"vm_db\":\"chosen\",\"end\":\"2024-04-01T00:00:00Z\"}]}" > "$WORK/start.json"
+grep -q '"queued":1' "$WORK/start.json" || { echo "FAIL: start"; cat "$WORK/start.json"; exit 1; }
+rc=$(docker wait i2vm-choose); [ "$rc" = 130 ] || { echo "FAIL: exit code $rc after the stop"; docker logs i2vm-choose | tail; exit 1; }
+docker rm i2vm-choose >/dev/null
+choose_up
+python3 - "$WORK/choose.json" "$BUCKET_ID" > "$WORK/resume.json" <<'PY'
+import json, sys
+b = {i["key"]: i for i in json.load(open(sys.argv[1]))["items"]}[sys.argv[2]]["before"]
+assert b["phase"] == "stopped" and 0 < b["done"] < b["total"] and b["vm_db"] == "chosen", b
+print(json.dumps({"items": [{"key": sys.argv[2], "vm_db": b["vm_db"], "start": b["start"], "end": b["end"]}]}))
+PY
+api_start "$(cat "$WORK/resume.json")" >/dev/null
+for _ in $(seq 120); do
+  curl -fsS "http://127.0.0.1:18083/api/status?run=$BUCKET_ID" > "$WORK/chosen.json" 2>/dev/null; grep -Eq '"phase":"(finished|differences|failed)"' "$WORK/chosen.json" && break
+  sleep 1
+done
+docker logs i2vm-choose > "$WORK/choose.log" 2>&1
+grep -q "resuming - the first" "$WORK/choose.log" || { echo "FAIL: no resume from the page"; exit 1; }
+grep -q "all series match" "$WORK/choose.log" || { echo "FAIL: chosen bucket does not match"; tail -20 "$WORK/choose.log"; exit 1; }
+docker stop -t 20 i2vm-choose >/dev/null; docker rm i2vm-choose >/dev/null
+echo "== the same bucket with BUCKET_ID later: continues in its folder, nothing is imported twice"
+docker run --rm --network "$NET" -v i2vm-influx-data:/var/lib/influxdb2:ro -v "$WORK/export-choose:/export" -e "BUCKET_ID=$BUCKET_ID" \
+  -e END=2024-04-01T00:00:00Z -e VM_URL=http://victoriametrics:8428 -e VM_DB=chosen -e STATUS_KEEP=false "$IMAGE" > "$WORK/later.log" 2>&1
+grep -q "migrated from the page before" "$WORK/later.log" || { echo "FAIL: folder of the page not used"; exit 1; }
+grep -q "lines imported in" "$WORK/later.log" && { echo "FAIL: imported twice"; exit 1; }
+
+echo "== other data in VictoriaMetrics is not a difference (no db label, check of the own metrics only)"
+docker run --rm --network "$NET" -v i2vm-influx-data:/var/lib/influxdb2:ro -e "BUCKET_ID=$BUCKET_ID" \
+  -e END=2024-04-01T00:00:00Z -e VM_URL=http://victoriametrics:8428 -e STATUS_KEEP=false "$IMAGE" > "$WORK/nolabel.log" 2>&1 \
+  || { echo "FAIL: unlabelled import next to labelled data"; grep -E "DIFF|IN_VM" "$WORK/nolabel.log" | head; exit 1; }
 
 echo "== all integration tests passed"
