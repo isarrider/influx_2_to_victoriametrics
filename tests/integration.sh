@@ -204,7 +204,7 @@ grep -q 'MISSING_IN_VM,"state_starts' "$WORK/export/compare_report.csv" || { ech
 
 echo "== negative test: manipulated points with the same count, sum, first and last"
 VMU=http://127.0.0.1:18428
-# one series each: written back unchanged, two values swapped, one timestamp moved by 1 ms
+# one series each (of the db that compare looks at, not of the offline test's copy): written back unchanged, two values swapped, one timestamp moved by 1 ms
 cat > "$WORK/tamper.py" <<'PY'
 import json, sys, time, urllib.parse, urllib.request
 vm, work = sys.argv[1:]
@@ -226,7 +226,7 @@ def points(m):
             out += zip(o["timestamps"], o["values"])
     return sorted(out)
 
-metrics = json.loads(call("/api/v1/series", start="1600000000", **{"match[]": '{__name__!=""}'}))["data"]
+metrics = json.loads(call("/api/v1/series", start="1600000000", **{"match[]": '{db="home_assistant"}'}))["data"]
 metrics.sort(key=selector)
 jobs = {}
 for m in metrics:
