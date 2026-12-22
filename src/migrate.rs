@@ -22,7 +22,7 @@
 //!
 //! The 1.0 flow (export files, import, compare) is still available with `DECODER=influxd`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -139,7 +139,10 @@ pub fn run(
         rfc3339(start),
         rfc3339(end),
         enum_name(&win.chunk),
-        enum_name(&cmp.check),
+        match cmp.check {
+            Check::Influxd if loc.version == 1 => "influx_inspect".to_owned(),
+            _ => enum_name(&cmp.check),
+        },
         enum_name(&vm.upload_compression),
         if vm.pipeline { ", while decoding" } else { ", after each batch" },
         if loc.read_ahead > 0 { format!("{} MiB", loc.read_ahead / (1024 * 1024)) } else { "off".into() },
@@ -340,12 +343,14 @@ pub fn run(
         let mut check_via = "";
         let mut expected: Option<compare::Expected> = None;
         let check_seen = AtomicU64::new(0); // lines seen by the check (progress)
+                                            // the check cannot run (e.g. the exporter ended with an error): do not go on importing
+        let check_failed = AtomicBool::new(false);
 
         std::thread::scope(|scope| -> Result<()> {
             // 1a. start the check reader (parallel mode)
             let checker = if parallel {
                 let truth = truth.as_ref().unwrap();
-                let seen = &check_seen;
+                let (seen, failed) = (&check_seen, &check_failed);
                 let (lo, hi) = (c.start, c.end);
                 let vm_db = vm.vm_db();
                 Some(scope.spawn(move || {
@@ -354,6 +359,7 @@ pub fn run(
                         seen.store(n, Ordering::Relaxed);
                         status::C.check_lines.store(n, Ordering::Relaxed);
                     });
+                    failed.store(r.is_err(), Ordering::Relaxed);
                     (r, t.elapsed())
                 }))
             } else {
@@ -393,6 +399,10 @@ pub fn run(
                     stop::test_tick(tot.lines + b.sent_or_pending());
                     stop::check()?;
                     if n % 4096 == 0 {
+                        // ends like a stop: with an exact resume point
+                        if check_failed.load(Ordering::Relaxed) {
+                            return Err(stop::Stopped.into());
+                        }
                         // live counters for the status page (relaxed stores, every 4096 lines)
                         let sc = &status::C;
                         sc.chunk_lines.store(n, Ordering::Relaxed);
@@ -494,7 +504,17 @@ pub fn run(
                 // nothing to compare after a failed import: the scope still waits for the
                 // reader (after a stop it ends within 4096 lines; after an error it reads to
                 // the end)
-                import_result?;
+                if let Err(e) = import_result {
+                    // the import only stopped because of the check: that error is the one to show
+                    if check_failed.load(Ordering::Relaxed) && !stop::requested() {
+                        if let Ok((Err(why), _)) = h.join() {
+                            return Err(
+                                why.context("the check cannot run, so the import was stopped")
+                            );
+                        }
+                    }
+                    return Err(e);
+                }
                 status::expected_lines(imported_lines);
                 status::step("waiting for check");
                 let t_wait = Instant::now();
