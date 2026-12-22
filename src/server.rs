@@ -2,9 +2,10 @@
 //!
 //! Started by `migrate` (port `STATUS_PORT`, default 4444, `0` = off) and by `i2vm serve`.
 //! Plain HTTP/1.1 on std's `TcpListener`, one short-lived thread per request, no dependencies.
-//! Only GET and HEAD, with two exceptions: `POST /api/start` starts entries of the list that
+//! Only GET and HEAD, with three exceptions: `POST /api/start` starts entries of the list that
 //! `migrate` offers when no bucket was set (see `chooser.rs`), and `POST /api/stop` stops the
-//! current run cleanly (see `stop.rs`).
+//! current run cleanly (see `stop.rs`), and `POST /api/speed` slows it down or pauses it
+//! (see `speed.rs`).
 //!
 //! | path | content |
 //! |------|---------|
@@ -48,6 +49,9 @@ pub const FILES: &[&str] = &[
     "progress.html",
     "i2vm.log",
 ];
+
+/// The only requests that change something ([`post_request`]).
+const POSTS: &[&str] = &["/api/start", "/api/stop", "/api/speed"];
 
 /// Concurrent requests served at most (a browser needs 1-2; this keeps a scanner harmless).
 const MAX_CONN: usize = 16;
@@ -178,7 +182,7 @@ fn handle(stream: &TcpStream, ctx: &Ctx) -> std::io::Result<()> {
         );
     };
     let head = req.method == "HEAD";
-    if req.method == "POST" && matches!(req.path.as_str(), "/api/start" | "/api/stop") {
+    if req.method == "POST" && POSTS.contains(&req.path.as_str()) {
         return post_request(stream, &req.path, &mut rd, body_len, ours);
     }
     if req.method != "GET" && !head {
@@ -311,6 +315,24 @@ fn post_request(
     }
     let mut body = vec![0u8; len];
     rd.read_exact(&mut body)?;
+    if path == "/api/speed" {
+        // `{"percent": 0..100}`, 0 = pause
+        let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+        return match v["percent"].as_u64().filter(|p| *p <= 100) {
+            Some(p) => {
+                crate::speed::set(p as u32);
+                let answer = format!("{{\"percent\":{p}}}");
+                respond(stream, "200 OK", json, answer.as_bytes(), false)
+            }
+            None => respond(
+                stream,
+                "400 Bad Request",
+                json,
+                br#"{"error":"percent must be 0 to 100"}"#,
+                false,
+            ),
+        };
+    }
     if path == "/api/stop" {
         return if crate::stop::stop_run() {
             respond(stream, "200 OK", json, br#"{"stopping":true}"#, false)
@@ -538,6 +560,7 @@ fn status_json(ctx: &Ctx, choosing: bool) -> Value {
     // the Stop button: only for the run going on in this process
     let live = matches!(ctx.mode, Mode::Live) && crate::stop::running();
     v["can_stop"] = live.into();
+    v["speed"] = crate::speed::percent().into();
     v["stopping"] = (live && crate::stop::requested()).into();
     v["runs"] = if choosing {
         crate::chooser::runs()

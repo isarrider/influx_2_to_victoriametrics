@@ -167,6 +167,10 @@ pub struct StatusArgs {
     /// (so the results can still be read and downloaded); false = exit right after the run
     #[arg(long, env = "STATUS_KEEP", default_value_t = true, action = clap::ArgAction::Set)]
     pub status_keep: bool,
+    /// Speed in percent of the time (1-100): 50 = work half of the time, so the machine stays
+    /// usable. Can be changed in the page, also to pause
+    #[arg(long, env = "SPEED", default_value_t = 100)]
+    pub speed: u32,
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -80,6 +80,7 @@ mod ramdir;
 mod report;
 mod server;
 mod source;
+mod speed;
 mod state;
 mod status;
 mod stop;
@@ -215,6 +216,8 @@ fn run(mut command: Command) -> anyhow::Result<u8> {
         } => {
             common.ensure_export_dir()?;
             let keep = status.status_keep && status.status_port != 0;
+            // (0 only in the page: without it nobody could go on)
+            speed::set(status.speed.clamp(1, 100));
             // nothing chosen: let the user choose in the page (needs a page that stays open)
             let choose = keep && src.decoder == cli::Decoder::Native && chooser::wanted(&src)?;
             if cmp.check != cli::Check::Off && no_compare {
@@ -254,6 +257,7 @@ fn run(mut command: Command) -> anyhow::Result<u8> {
                            vm: cli::VmArgs,
                            mut cmp: cli::CompareArgs| {
                 let _run = stop::RunGuard::begin();
+                speed::new_run();
                 common.ensure_export_dir()?;
                 status::init("migrate", Some(&common.export_dir));
                 ramdir::announce();

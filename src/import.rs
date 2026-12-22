@@ -64,6 +64,13 @@ impl Poster {
     /// zstd that VictoriaMetrics rejects (an older release: HTTP 400 / 415) is retried once
     /// with gzip; if that works, the rest of the run uses gzip.
     fn post(&self, buf: &[u8]) -> Result<u64> {
+        let t = std::time::Instant::now();
+        let r = self.post_any(buf);
+        crate::speed::sent(t.elapsed());
+        r
+    }
+
+    fn post_any(&self, buf: &[u8]) -> Result<u64> {
         let comp = effective_compression(self.compression);
         match self.post_with(buf, comp) {
             Err(e)

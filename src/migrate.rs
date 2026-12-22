@@ -40,6 +40,7 @@ use crate::location;
 use crate::native::Bucket;
 use crate::progress::{count, dur, eta, now_wall, opt_dur, Throttle};
 use crate::ramdir;
+use crate::speed::Pace;
 use crate::state::State;
 use crate::status;
 use crate::stop;
@@ -280,6 +281,7 @@ pub fn run(
     let mut work_time = Duration::ZERO; // time spent on those chunks (import + check)
     let mut report: Option<Report> = None;
     let mut stopped_at: Option<String> = None;
+    let mut pace = Pace::new(true); // one for all chunks: what one owes, the next one rests
 
     for (i, c) in all.iter().enumerate() {
         let cs = st.chunk(&c.label).clone();
@@ -390,6 +392,7 @@ pub fn run(
                 let read0 = bucket.read_bytes();
                 let mut b = Batcher::new(vm);
                 let mut thr = Throttle::new(PROGRESS_EVERY);
+                pace.begin();
                 let mut n = 0u64; // lines of the chunk seen (incl. skipped ones)
                 let res = bucket.stream(ns(c.start), ns(c.end) - 1, &mut |l| {
                     n += 1;
@@ -400,6 +403,7 @@ pub fn run(
                     stop::test_tick(tot.lines + b.sent_or_pending());
                     stop::check()?;
                     if n % 4096 == 0 {
+                        pace.keep();
                         // ends like a stop: with an exact resume point
                         if check_failed.load(Ordering::Relaxed) {
                             return Err(stop::Stopped.into());

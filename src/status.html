@@ -54,7 +54,7 @@ button { cursor: pointer; }
 .ph-running .dot, .ph-starting .dot { background: var(--run); animation: pulse 1.6s infinite; }
 .ph-finished .dot { background: var(--good); }
 .ph-differences .dot, .ph-failed .dot { background: var(--critical); }
-.ph-stopped .dot { background: var(--serious); }
+.ph-stopped .dot { background: var(--serious); } .ph-paused .dot { background: var(--warn); }
 @keyframes pulse { 50% { opacity: .35; } }
 @media (prefers-reduced-motion: reduce) { .ph-running .dot { animation: none; } }
 .live { font-size: 12px; color: var(--ink2); }
@@ -141,6 +141,10 @@ pre.log .e { color: var(--bad-ink); font-weight: 600; } pre.log .w { color: var(
 .meas { color: var(--ink2); font-size: 12px; max-width: 300px; }
 .primary { background: var(--s1); color: #fff; border-color: transparent; font-weight: 650; padding: 8px 18px; font-size: 14px; }
 .primary:disabled { opacity: .45; cursor: default; }
+  .speed { display: inline-flex; align-items: center; gap: 8px; padding: 2px 10px; border: 1px solid var(--ring); border-radius: 8px; background: var(--surface); }
+.speed input { width: 150px; vertical-align: middle; accent-color: var(--s1); }
+.speed output { min-width: 3.6em; font-variant-numeric: tabular-nums; font-weight: 600; }
+.speed.held { border-color: var(--warn); }
 #stop { color: var(--bad-ink); border-color: currentColor; font-weight: 600; }
 #stop.sure { background: var(--critical); color: #fff; border-color: transparent; }
 .err { color: var(--bad-ink); font-weight: 600; }
@@ -158,7 +162,11 @@ footer { color: var(--ink2); font-size: 12px; margin-top: 16px; }
     <span class="live" id="live">connecting…</span>
     <span class="controls">
       <label>refresh <select id="interval"><option value="1">1 s</option><option value="2">2 s</option><option value="5">5 s</option><option value="10">10 s</option><option value="30">30 s</option></select></label>
-      <button id="pause" type="button" title="pause the refresh of this page, not the migration">pause</button>
+      <button id="pause" type="button" title="stops the refresh of this page, not the migration">freeze page</button>
+      <span id="speedBox" class="speed hidden" title="How much of the time i2vm works. The check is slowed down, too.">
+        <button id="hold" type="button">⏸ pause</button>
+        <label>speed <input id="speed" type="range" min="5" max="100" step="5" value="100" aria-label="speed in percent"></label>
+        <output id="speedOut" for="speed">100 %</output></span>
       <button id="stop" type="button" class="hidden">■ stop</button>
       <a id="dlAll" href="download/i2vm-export.tar.gz" download title="reports, state.json, status.json, i2vm.log in one archive">⬇ download all</a>
       <select id="theme" aria-label="theme"><option value="auto">auto</option><option value="light">light</option><option value="dark">dark</option></select>
@@ -346,7 +354,7 @@ $("theme").onchange = (e) => { store.set("theme", e.target.value); applyTheme(e.
 $("interval").value = store.get("interval", "1");
 $("interval").onchange = (e) => { store.set("interval", e.target.value); schedule(0); };
 let paused = false;
-$("pause").onclick = () => { paused = !paused; $("pause").textContent = paused ? "resume" : "pause"; if (!paused) schedule(0); };
+$("pause").onclick = () => { paused = !paused; $("pause").textContent = paused ? "refresh again" : "freeze page"; if (!paused) schedule(0); };
 const STATE = {
   ok: ["OK", "✓"], diff: ["DIFF", "✗"], running: ["running", "▶"], imported: ["imported, unchecked", "◐"],
   partial: ["partial (stopped)", "■"], pending: ["pending", "·"],
@@ -524,6 +532,34 @@ $("stop").onclick = async () => {
   schedule(200);
 };
 
+// ------------------------------------------------------------------ speed
+// The slider sends while it is dragged, at most every 150 ms; what the server says only moves it
+// when it is not being used. Pause remembers the speed to go on with.
+let speedBusy = 0, speedBefore = 100, speedTimer = null;
+const speedText = (p) => p ? p + " %" : "paused";
+async function sendSpeed(p) {
+  try { await fetch("api/speed", { method: "POST", headers: { "Content-Type": "application/json", "X-I2VM": "1" }, body: JSON.stringify({ percent: p }) }); } catch (e) { /* the next refresh shows the real one */ }
+  if (last) last.speed = p;
+}
+function showSpeed(p) {
+  if (p) { speedBefore = p; $("speed").value = p; }
+  $("speedOut").textContent = speedText(p);
+  $("hold").textContent = p ? "⏸ pause" : "▶ continue";
+  $("speedBox").classList.toggle("held", !p);
+}
+function renderSpeed(d) {
+  $("speedBox").classList.toggle("hidden", !d.can_stop || !!d.stopping);
+  if (d.can_stop && Date.now() > speedBusy) showSpeed(d.speed ?? 100);
+}
+$("speed").oninput = () => {
+  const p = Number($("speed").value); speedBusy = Date.now() + 1500; showSpeed(p);
+  clearTimeout(speedTimer); speedTimer = setTimeout(() => sendSpeed(p), 150);
+};
+$("hold").onclick = async () => {
+  const p = (last || {}).speed === 0 ? speedBefore : 0;
+  speedBusy = Date.now() + 1500; showSpeed(p); await sendSpeed(p); schedule(200);
+};
+
 // ------------------------------------------------------------------ rendering
 function kv(el, rows) {
   el.innerHTML = rows.filter((r) => r).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("");
@@ -534,7 +570,7 @@ function render(d) {
   if (!d) return;
   liveText();
   renderTabs(d);
-  renderStop(d);
+  renderStop(d); renderSpeed(d);
   const ch = showChoose();
   $("chooseView").classList.toggle("hidden", !ch);
   $("runView").classList.toggle("hidden", ch);
@@ -551,9 +587,9 @@ function render(d) {
   const title = `${me ? me.name + " (" + (src.describe || "") + ")" : src.describe || "InfluxDB"} → ${tgt.vm_url || "VictoriaMetrics"}${tgt.vm_db ? " (db=" + tgt.vm_db + ")" : ""}`;
   $("title").textContent = "i2vm · " + title;
   document.title = `i2vm ${d.phase || ""} ${d.progress ? pct(d.progress.fraction) : ""} – ${src.describe || ""}`;
-  const phase = d.phase || "unknown";
+  const held = d.can_stop && d.speed === 0, phase = held ? "paused" : d.phase || "unknown";
   $("phase").className = "badge ph-" + phase;
-  $("phaseText").textContent = { running: "running", starting: "starting", finished: Object.keys((d.check || {}).total || {}).length ? "finished – all series match" : "finished",
+  $("phaseText").textContent = { running: "running", paused: "paused", starting: "starting", finished: Object.keys((d.check || {}).total || {}).length ? "finished – all series match" : "finished",
     differences: "stopped – differences found", stopped: "stopped on request", failed: "failed", unknown: "unknown" }[phase] || phase;
   const m = d.meta || {};
   $("meta").textContent = [m.host && "host " + m.host, m.version && "i2vm " + m.version, m.pid && "pid " + m.pid,
@@ -614,8 +650,8 @@ function renderOverview(d) {
     group("Progress", [
       tile("Chunks", `${fmtInt((p.chunks_done || 0) + (p.chunks_skipped || 0))} / ${fmtInt(p.chunks_total)}`,
         `${fmtInt(p.chunks_done)} done in this run · ${fmtInt(p.chunks_skipped)} skipped (done before)`, p.chunks_total ? ((p.chunks_done || 0) + (p.chunks_skipped || 0)) / p.chunks_total : null),
-      tile("Time left", p.eta_s != null ? fmtDur(p.eta_s) : (d.finished_unix ? "done" : "–"),
-        p.eta_s != null ? `finish ≈ ${fmtDateTime(d.now_unix + p.eta_s)}` : (d.finished_unix ? "ended " + fmtDateTime(d.finished_unix) : "measured after the first chunk")),
+      tile("Time left", p.eta_s != null ? fmtDur(p.eta_s) : (d.finished_unix ? "done" : d.can_stop && d.speed === 0 ? "paused" : "–"),
+        p.eta_s != null ? `finish ≈ ${fmtDateTime(d.now_unix + p.eta_s)}${d.can_stop && d.speed < 100 ? ` at ${d.speed} % speed` : ""}` : (d.finished_unix ? "ended " + fmtDateTime(d.finished_unix) : "measured after the first chunk")),
       tile("Points imported", fmtCount(pts), `${fmtInt(pts)} lines · ${rateStr(r.sent_run)} average`),
       tile("Time spent", fmtDur(p.work_s), `import ${fmtDur(p.import_s)} · check ${fmtDur(p.check_s)} (finished chunks)`),
     ]),

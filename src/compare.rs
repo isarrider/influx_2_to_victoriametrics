@@ -32,6 +32,7 @@ use crate::location::{self, Location};
 use crate::native;
 use crate::report::{self, ChunkSummary};
 use crate::source;
+use crate::speed::Pace;
 use crate::state::{chunk_file, State};
 use crate::stop;
 use crate::timeutil::{self, fmt_ms, ms, ns, Time};
@@ -329,10 +330,12 @@ impl Truth<'_> {
         on_lines: &mut dyn FnMut(u64),
     ) -> Result<()> {
         let mut n = 0u64;
+        let mut pace = Pace::new(false);
         let mut f = |l: &[u8]| -> Result<()> {
             agg.add(l);
             n += 1;
             if n % 4096 == 0 {
+                pace.keep();
                 stop::check()?;
                 on_lines(n);
             }
