@@ -23,7 +23,7 @@ services:
       # time window: END = when your writers switched to VictoriaMetrics
       # START: leave empty to auto-detect the oldest point (needs the API settings above)
       END: "2026-11-01T00:00:00Z"
-      CHUNK: month
+      # CHUNK: shard (default: one chunk per InfluxDB shard file) or year / month / week / day
       # destination: VM_DB must give the same db label your live data has
       VM_URL: http://victoriametrics:8428
       VM_DB: home_assistant

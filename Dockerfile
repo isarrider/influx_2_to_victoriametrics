@@ -62,7 +62,9 @@ LABEL org.opencontainers.image.title="influx_2_to_victoriametrics" \
       org.opencontainers.image.source="https://github.com/isarrider/influx_2_to_victoriametrics" \
       org.opencontainers.image.licenses="MIT"
 
-VOLUME ["/export"]
+# No VOLUME for /export: mount one yourself (-v name:/export) when the folder should outlive the
+# container (resume after a stop, i2vm.log history, `i2vm serve` later). Without it the folder
+# lives in the container and goes with `--rm`; the status page can download it before that.
 # read-only status page of migrate / serve (STATUS_PORT); publish with -p 4444:4444
 EXPOSE 4444
 WORKDIR /export
