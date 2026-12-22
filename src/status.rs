@@ -336,6 +336,15 @@ pub fn chunk_finished(est_bytes: u64, took_s: f64, import_s: Option<f64>, check_
     });
 }
 
+/// VictoriaMetrics' storage size, measured by the run itself (after a chunk, at the end), so the
+/// page does not show an older polled value next to it.
+pub fn vm_size(bytes: u64) {
+    with(|s| {
+        s.vm_size_now = Some(bytes);
+        s.vm_size_at = Some(now());
+    });
+}
+
 /// Called by `State::save`: the chunk table follows `state.json`.
 pub fn sync_state(st: &State) {
     with(|s| s.chunks = st.chunks.clone());

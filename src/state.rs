@@ -49,6 +49,12 @@ pub struct ChunkState {
     pub import_s: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_s: Option<f64>,
+    /// Size comparison when the chunk was finished, as running totals of that run: what the
+    /// chunks imported so far take in InfluxDB, and how much VictoriaMetrics grew.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_influx: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_vm: Option<u64>,
     /// Result of the last compare: status -> number of series.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compare: Option<BTreeMap<String, u64>>,

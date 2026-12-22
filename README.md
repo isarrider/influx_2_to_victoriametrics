@@ -224,7 +224,7 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 | `RETENTION_POLICY` | the only one | Required when the database has several |
 | **Time window** | | |
 | `START` | oldest point | RFC3339. Empty = oldest point from the TSM files (offline); if those have no data yet, ask the InfluxDB API |
-| `END` | `now` | RFC3339, exclusive. Set it to your cut-over time |
+| `END` | `now` | RFC3339, exclusive. Without it everything InfluxDB has is migrated, WAL included. Only needed if something already writes the same data to VictoriaMetrics: then set it to the moment that started (your cut-over time) |
 | `CHUNK` | `shard` | Unit of import, check and resume. `shard`: one chunk per InfluxDB shard (folder of TSM files; 7 days for buckets / retention policies with infinite retention), so every file is read by exactly one chunk and import and check read it together (see [Speed](#speed)). Or `year`, `month`, `week`, `day` (calendar). Keep the same value for an export folder: i2vm refuses a folder filled with another `CHUNK` |
 | `FORCE` | `false` | Redo chunks that `state.json` marks as done (re-importing creates duplicates, see below) |
 | **Destination** | | |
@@ -261,6 +261,7 @@ While `migrate` runs, a progress line appears every 15 seconds, and every chunk 
 [i2vm]   2026-03 import  42% · 5.83 M lines · 412 k/s · chunk ETA 1m35s · total ETA 1h12m
 [i2vm]   2026-03 check   71% · 9.87 M lines · 380 k/s · chunk ETA 14.2s · total ETA 1h03m
 [i2vm] 2026-03: done in 1m48s (import 52.3s, check 55.7s via influxd) · 2026-12-21 20:31:02 → 2026-12-21 20:32:50 · total ETA 1h02m
+[i2vm] 2026-03: size so far: InfluxDB ~480.0 MB → VictoriaMetrics 95.0 MB · 5.1x smaller
 ```
 
 | Value | How it is computed |
@@ -286,7 +287,7 @@ It updates itself every second (adjustable on the page; i2vm samples once a seco
 | Section | Content |
 |---|---|
 | Header | source → target, phase (running / finished / differences / stopped / failed), host, version, start, elapsed |
-| Overview | overall progress (by estimated TSM bytes) with ETA and finish time; chunks done / skipped / total; points imported; import and check rate now; TSM data read; **how much came from disk vs. the page cache**; upload size and compression ratio; VictoriaMetrics growth; time spent on import and check |
+| Overview | overall progress (by estimated TSM bytes) with ETA and finish time; chunks done / skipped / total; points imported; import and check rate now; TSM data read; **how much came from disk vs. the page cache**; upload size and compression ratio; VictoriaMetrics growth; **how much smaller than InfluxDB** (updated after every chunk); time spent on import and check |
 | Current chunk | step (importing with the check in parallel, waiting for the check, comparing), import and check progress bars, lines read / sent / checked, bytes read vs. estimate, rates, resume point after a stop |
 | Over time | charts with hover values and a data table each: lines/s (import, check), reads/s (all reads vs. from disk: the page-cache effect), CPU of i2vm and the exporter, their memory, system memory and page cache, upload bytes/s |
 | Chunks | a strip with one cell per chunk, and a table: state (OK / DIFF / running / imported, unchecked / partial / pending), estimated TSM size, lines, resume point, import and check time, rate, series OK, points expected vs. in VM, what it was checked against, start and end |
@@ -350,6 +351,7 @@ At the end, a **summary** goes to the log and to the top of the HTML report:
 | TSM blocks read | what the decoder actually read |
 | Line protocol sent | raw size → size on the wire, with the compression ratio |
 | VictoriaMetrics growth | `vm_data_size_bytes` from VM's `/metrics` after minus before the run, and bytes per point. It is measured **before** VM's background merges (merged data is usually smaller), and it includes anything else written to VM meanwhile, so it is exact only on a VM that receives nothing else. `n/a` if `/metrics` is not reachable (e.g. behind vmauth) |
+| Size compared | the two sizes above side by side. Also logged and shown in the page after **every chunk**, as a running total of the run: VM merges in the background, so the growth during one single chunk says little. The InfluxDB side is the size of the imported blocks in the TSM files (estimate; a chunk that was resumed counts only for the lines this run sent) |
 | Time / Throughput | total, import and check times; lines per second |
 
 ## Reading the compare report

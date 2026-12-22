@@ -100,6 +100,10 @@ struct Totals {
     chunks_skipped: u64,
     lines: u64,
     est_tsm_bytes: u64,
+    /// Like `est_tsm_bytes`, but only for the lines this run really sent (a resumed chunk counts
+    /// in part, a chunk that was only checked not at all): the InfluxDB side of the size
+    /// comparison with VictoriaMetrics' growth.
+    size_influx: u64,
     read_bytes: u64,
     raw_bytes: u64,
     wire_bytes: u64,
@@ -287,6 +291,7 @@ pub fn run(
         status::chunk_started(&c.label, chunk_est, resume_skip, parallel, import_share);
         status::step(if need_import { "import" } else { "check" });
 
+        let lines0 = tot.lines; // sent before this chunk
         let mut import_s = None;
         let mut imported_lines = cs.imported_lines.unwrap_or(0);
         let mut check_s = None;
@@ -532,11 +537,33 @@ pub fn run(
 
         // chunk done: exact times
         let chunk_took = chunk_t0.elapsed();
+
+        // size so far, InfluxDB vs. VictoriaMetrics. Running totals on purpose: VictoriaMetrics
+        // merges in the background, so the growth during a single chunk says little.
+        let sent = tot.lines - lines0;
+        if imported_lines > 0 {
+            tot.size_influx += share_of(chunk_est, sent, imported_lines);
+        }
+        let growth = match vm_size0 {
+            Some(before) if sent > 0 => {
+                import::flush(vm); // so the last lines are counted, too
+                import::vm_storage_bytes(vm).map(|now| {
+                    status::vm_size(now);
+                    now.saturating_sub(before)
+                })
+            }
+            _ => None,
+        };
+        let sizes = growth.and_then(|g| size_line(tot.size_influx, g));
         let wall1 = now_wall();
         {
             let e = st.chunk(&c.label);
             e.started = Some(chunk_wall0.clone());
             e.finished = Some(wall1.clone());
+            if let Some(g) = growth {
+                e.size_influx = Some(tot.size_influx);
+                e.size_vm = Some(g);
+            }
         }
         st.save()?;
         est_done += chunk_est;
@@ -561,6 +588,9 @@ pub fn run(
                 format!(" via {check_via}")
             },
         );
+        if let Some(s) = &sizes {
+            log!("{}: size so far: {s}", c.label);
+        }
         live::write(
             &dir,
             st,
@@ -602,6 +632,9 @@ pub fn run(
     } else {
         vm_size0 // nothing sent: no growth to wait for
     };
+    if let Some(v) = vm_size1 {
+        status::vm_size(v);
+    }
     let rows = summary_rows(
         &bucket_id,
         start,
@@ -675,6 +708,29 @@ fn settled_vm_size(vm: &VmArgs, before: Option<u64>) -> Option<u64> {
         last = now;
     }
     Some(last)
+}
+
+/// The part of `bytes` that `lines` of `all` lines stand for.
+fn share_of(bytes: u64, lines: u64, all: u64) -> u64 {
+    (bytes as f64 * (lines as f64 / all.max(1) as f64).min(1.0)) as u64
+}
+
+/// `InfluxDB ~480.0 MB → VictoriaMetrics 95.0 MB · 5.1x smaller`; `None` without data.
+fn size_line(influx: u64, vm: u64) -> Option<String> {
+    if influx == 0 || vm == 0 {
+        return None;
+    }
+    let (i, v) = (influx as f64, vm as f64);
+    let word = if v <= i {
+        format!("{:.1}x smaller", i / v)
+    } else {
+        format!("{:.1}x larger", v / i)
+    };
+    Some(format!(
+        "InfluxDB ~{} → VictoriaMetrics {} · {word}",
+        human_bytes(influx),
+        human_bytes(vm)
+    ))
 }
 
 /// Bytes per point, e.g. `2.31 B/point`.
@@ -752,6 +808,11 @@ fn summary_rows(
         ),
         _ => add("VictoriaMetrics growth", "n/a (/metrics not reachable, e.g. behind vmauth)".into()),
     }
+    if let (Some(a), Some(b)) = vm_size {
+        if let Some(s) = size_line(t.size_influx, b.saturating_sub(a)) {
+            add("Size compared", s);
+        }
+    }
     add(
         "Time",
         format!(
@@ -772,4 +833,19 @@ fn summary_rows(
         ),
     );
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_comparison() {
+        assert_eq!(share_of(1000, 250, 1000), 250);
+        assert_eq!(share_of(1000, 0, 0), 0);
+        let s = size_line(480 << 20, 96 << 20).unwrap();
+        assert!(s.contains("5.0x smaller"), "{s}");
+        assert!(size_line(100, 200).unwrap().contains("2.0x larger"));
+        assert!(size_line(0, 5).is_none() && size_line(5, 0).is_none());
+    }
 }

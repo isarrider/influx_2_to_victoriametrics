@@ -512,6 +512,10 @@ function render(d) {
 function tile(k, v, dsc, bar) {
   return `<div class="tile"><div class="k">${esc(k)}</div><div class="v">${v}</div>${bar != null ? `<div class="bar"><i style="width:${(bar * 100).toFixed(1)}%"></i></div>` : ""}<div class="d">${dsc || ""}</div></div>`;
 }
+function sizeWord(x) {
+  const q = x.size_influx / x.size_vm;
+  return q >= 1 ? q.toFixed(1) + "× smaller" : (1 / q).toFixed(1) + "× larger";
+}
 function renderOverview(d) {
   const p = d.progress || {}, t = d.totals || {}, r = d.rates || {};
   const f = p.fraction ?? 0;
@@ -521,6 +525,9 @@ function renderOverview(d) {
     + (p.est_bytes_total ? ` · ${fmtBytes(p.est_bytes_done)} of ~${fmtBytes(p.est_bytes_total)}` : "");
   $("overviewHint").textContent = "progress is weighted by the estimated TSM bytes of each chunk; import and check by their measured time ratio";
   const vmGrowth = t.vm_size_now != null && t.vm_size_start != null ? t.vm_size_now - t.vm_size_start : null;
+  // the latest finished chunk that has a size comparison (running totals)
+  const sz = (d.chunks || []).filter((c) => (c.detail || {}).size_vm && c.detail.size_influx && c.detail.finished)
+    .map((c) => ({ label: c.label, ...c.detail })).sort((a, b) => a.finished < b.finished ? -1 : 1).pop();
   const pts = t.sent || 0;
   const cacheShare = t.logical_read ? Math.max(0, 1 - (t.disk_read || 0) / t.logical_read) : null;
   $("tiles").innerHTML = [
@@ -535,6 +542,7 @@ function renderOverview(d) {
     tile("Upload", fmtBytes(t.wire), t.raw ? `${fmtBytes(t.raw)} line protocol → ${(t.raw / Math.max(1, t.wire)).toFixed(1)}× smaller (${esc((d.config.target || {}).compression || "")})` : ""),
     tile("VictoriaMetrics growth", vmGrowth != null ? fmtBytes(vmGrowth) : "–",
       vmGrowth != null && pts ? `${(vmGrowth / pts).toFixed(2)} B/point · before merges · polled ${fmtClock(t.vm_size_at)}` : "from VM /metrics every 30 s"),
+    tile("Size compared", sz ? sizeWord(sz) : "–", sz ? `InfluxDB ~${fmtBytes(sz.size_influx)} → VictoriaMetrics ${fmtBytes(sz.size_vm)} · after ${esc(sz.label)}` : "after the first imported chunk"),
     tile("Time spent", fmtDur(p.work_s), `import ${fmtDur(p.import_s)} · check ${fmtDur(p.check_s)} (finished chunks)`),
   ].join("");
 }
@@ -672,10 +680,10 @@ function renderChunks(d) {
       <td class="n">${c.est_bytes ? fmtBytes(c.est_bytes) : ""}</td><td class="n">${x.imported_lines != null ? fmtInt(x.imported_lines) : (x.lines != null ? fmtInt(x.lines) : "")}</td>
       <td class="n">${x.partial_lines != null ? fmtInt(x.partial_lines) : ""}</td>
       <td class="n">${x.import_s != null ? fmtDur(x.import_s) : ""}</td><td class="n">${rate}</td><td class="n">${x.check_s != null ? fmtDur(x.check_s) : ""}</td>
-      <td class="n">${series}</td><td class="n">${pts}</td><td class="muted">${esc(r.source || "")}</td>
+      <td class="n">${series}</td><td class="n">${pts}</td><td class="n" title="${x.size_vm && x.size_influx ? `InfluxDB ~${fmtBytes(x.size_influx)} → VictoriaMetrics ${fmtBytes(x.size_vm)}, all chunks of the run up to here` : ""}">${x.size_vm && x.size_influx ? sizeWord(x) : ""}</td><td class="muted">${esc(r.source || "")}</td>
       <td class="muted mono">${esc(localTimes(x.started))}</td><td class="muted mono">${esc(localTimes(x.finished))}</td></tr>`;
   }).join("");
-  $("chunkTable").innerHTML = `<tr><th>chunk</th><th>state</th><th class="n">TSM (est.)</th><th class="n">lines</th><th class="n">resume at</th><th class="n">import</th><th class="n">rate</th><th class="n">check</th><th class="n">series OK</th><th class="n">points expected / VM</th><th>checked against</th><th>started</th><th>finished</th></tr>` + rows;
+  $("chunkTable").innerHTML = `<tr><th>chunk</th><th>state</th><th class="n">TSM (est.)</th><th class="n">lines</th><th class="n">resume at</th><th class="n">import</th><th class="n">rate</th><th class="n">check</th><th class="n">series OK</th><th class="n">points expected / VM</th><th class="n">size so far</th><th>checked against</th><th>started</th><th>finished</th></tr>` + rows;
 }
 $("chunkFilter").onchange = () => renderChunks(last || {});
 
