@@ -14,7 +14,7 @@ Progress is kept in `state.json`: an interrupted run resumes where it stopped, a
 
 The 1.0 flow (export to `.lp.gz` files with `influxd`, then import, then compare) is still there with `DECODER=influxd`.
 
-Everything runs in one Docker image based on the official `influxdb:2-alpine` image, plus `influx_inspect` from the official `influxdb:1.11-alpine` image. The tool itself is a single static Rust binary (`i2vm`, a few MB), so it needs little memory and CPU even on a small SBC (see [Resources](#resources)).
+Everything runs in one small Docker image (Alpine) with `influxd` from the official `influxdb:2-alpine` image and `influx_inspect` from the official `influxdb:1.11-alpine` image. It declares no volumes, so Docker does not create any with random names. The tool itself is a single static Rust binary (`i2vm`, a few MB), so it needs little memory and CPU even on a small SBC (see [Resources](#resources)).
 
 ## Quick start
 

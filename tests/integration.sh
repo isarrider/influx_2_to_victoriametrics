@@ -20,6 +20,10 @@ cleanup() {
 trap cleanup EXIT
 cleanup
 
+echo "== the image must not declare volumes (Docker would create one with a random name per start)"
+VOLS=$(docker image inspect -f '{{json .Config.Volumes}}' "$IMAGE")
+case $VOLS in null | '{}') ;; *) echo "FAIL: the image declares volumes: $VOLS"; exit 1 ;; esac
+
 docker network create "$NET" >/dev/null
 docker volume create i2vm-influx-data >/dev/null
 
