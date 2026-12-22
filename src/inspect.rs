@@ -1,8 +1,8 @@
 //! `i2vm inspect` - list the buckets (2.x) or databases / retention policies (1.x) and suggest
 //! BUCKET_ID or DATABASE, and START.
 //!
-//! Works fully offline (TSM index reader); bucket *names* need the API, because they live in
-//! InfluxDB's metadata store (influxd.bolt), not in the engine directory.
+//! Works fully offline (TSM index reader); bucket *names* come from InfluxDB's metadata
+//! file (influxd.bolt, next to the engine folder), or from the API if it is configured.
 //!
 //! Output (stdout), sorted by size, largest first:
 //!
@@ -79,7 +79,8 @@ pub fn run(src: &SourceArgs) -> Result<u8> {
             data.display()
         );
     }
-    let names = influx::bucket_names(src);
+    let mut names = influx::offline_names(&src.engine_path);
+    names.extend(influx::bucket_names(src)); // the API knows better, if it is configured
 
     // one scan per bucket directory
     let ids = location::dir_names(&data);
@@ -117,7 +118,8 @@ pub fn run(src: &SourceArgs) -> Result<u8> {
     print_table(&rows);
     println!();
     if names.is_empty() {
-        println!("Names need INFLUX_URL + INFLUX_TOKEN. Without them: the system buckets _monitoring and");
+        println!("No names: influxd.bolt was not found next to the engine folder, and INFLUX_URL + INFLUX_TOKEN");
+        println!("are not set. Without them: the system buckets _monitoring and");
         println!("_tasks are small - the largest bucket is almost always your data.");
     }
     println!(

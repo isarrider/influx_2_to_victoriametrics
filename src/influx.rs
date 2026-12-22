@@ -134,6 +134,68 @@ pub fn bucket_names(src: &SourceArgs) -> HashMap<String, String> {
     }
 }
 
+/// Bucket names without the API, from InfluxDB's metadata file `influxd.bolt` next to the engine
+/// folder. Only for display.
+///
+/// InfluxDB stores each bucket there as one JSON object, `{"id":"..","orgID":"..","type":..,
+/// "name":".."}`. Instead of reading the B-tree, the file is searched for these objects. Freed
+/// pages can hold older versions of a bucket, so the one with the newest `updatedAt` wins.
+pub fn offline_names(engine: &std::path::Path) -> HashMap<String, String> {
+    let Some(bolt) = engine.parent().map(|p| p.join("influxd.bolt")) else {
+        return HashMap::new();
+    };
+    // normally well below 1 MB; do not load something absurd
+    match std::fs::metadata(&bolt) {
+        Ok(m) if m.len() < 512 << 20 => {}
+        _ => return HashMap::new(),
+    }
+    std::fs::read(&bolt)
+        .map(|b| names_in_bolt(&b))
+        .unwrap_or_default()
+}
+
+#[derive(Deserialize)]
+struct BoltBucket {
+    id: String,
+    #[serde(rename = "orgID")]
+    org_id: String,
+    name: String,
+    #[serde(rename = "retentionPeriod")]
+    _retention: i64, // tells buckets from other objects with a name
+    #[serde(rename = "updatedAt", default)]
+    updated: String,
+}
+
+fn names_in_bolt(b: &[u8]) -> HashMap<String, String> {
+    const START: &[u8] = b"{\"id\":\"";
+    // id -> (updated, name)
+    let mut best: HashMap<String, (i64, String)> = HashMap::new();
+    let mut i = 0;
+    while i + START.len() < b.len() {
+        // memchr-like jump to the next '{'
+        let Some(p) = b[i..].iter().position(|c| *c == b'{') else {
+            break;
+        };
+        i += p;
+        if b[i..].starts_with(START) {
+            // the object ends where its JSON ends; what follows on the page does not matter
+            let next = serde_json::Deserializer::from_slice(&b[i..])
+                .into_iter::<BoltBucket>()
+                .next();
+            if let Some(Ok(v)) = next {
+                let updated = chrono::DateTime::parse_from_rfc3339(&v.updated)
+                    .map_or(0, |t| t.timestamp_micros());
+                let newer = best.get(&v.id).map_or(true, |(u, _)| *u <= updated);
+                if newer && v.id.len() == 16 && !v.org_id.is_empty() {
+                    best.insert(v.id, (updated, v.name));
+                }
+            }
+        }
+        i += 1;
+    }
+    best.into_iter().map(|(id, (_, name))| (id, name)).collect()
+}
+
 /// Oldest point of the bucket via Flux (fallback when the TSM files have no data yet).
 pub fn find_oldest(src: &SourceArgs) -> Result<Time> {
     let bucket = src.bucket().ok_or_else(|| {
@@ -180,4 +242,26 @@ pub fn find_oldest(src: &SourceArgs) -> Result<Time> {
         timeutil::rfc3339_nano(oldest, 0)
     );
     Ok(timeutil::floor_day(oldest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_names_from_bolt() {
+        let old = r#"{"id":"6613aae8b26feb5a","orgID":"00000000000000aa","type":"user","name":"old","description":"","retentionPeriod":0,"shardGroupDuration":1,"createdAt":"2022-01-01T00:00:00Z","updatedAt":"2022-01-01T00:00:00.5Z"}"#;
+        let new = old
+            .replace("\"old\"", "\"vbus {\\\"x\\\"}\"")
+            .replace("2022-01-01T00:00:00.5Z", "2023-01-01T00:00:00.25Z");
+        let user = r#"{"id":"6613aae8b26feb5b","name":"admin","status":"active"}"#; // no bucket
+        let mut b = vec![0u8, 1, 2, b'{', 9];
+        for part in [new.as_str(), old, user, "{\"id\":\"trunc"] {
+            b.extend_from_slice(b"6613aae8b26feb5a"); // the key right before the value
+            b.extend_from_slice(part.as_bytes());
+        }
+        let n = names_in_bolt(&b);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n["6613aae8b26feb5a"], "vbus {\"x\"}");
+    }
 }
