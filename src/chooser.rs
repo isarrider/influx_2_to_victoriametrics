@@ -554,15 +554,16 @@ pub fn init(b: &Base) {
 }
 
 /// Run what is chosen in the page until Ctrl+C / docker stop. `one`: a complete run with the
-/// given settings. Returns the worst exit code of all runs.
+/// given settings. Returns the worst exit code of all entries.
 pub fn run(
     b: &Base,
     one: &mut dyn FnMut(CommonArgs, SourceArgs, WindowArgs, VmArgs, CompareArgs) -> Result<u8>,
 ) -> Result<u8> {
-    let mut worst = 0u8;
+    // exit code of the last run of each entry: a stopped one that was finished later is fine
+    let mut codes: std::collections::HashMap<String, u8> = Default::default();
     loop {
         if stop::exit_requested() {
-            return Ok(worst);
+            return Ok(codes.values().copied().max().unwrap_or(0));
         }
         let next = with(|q| {
             let j = q.queue.pop_front()?;
@@ -622,11 +623,11 @@ pub fn run(
                 q.runs.retain(|r| r.phase != "queued");
             });
             log!("stopped in the page - start it again there to continue");
-            worst = worst.max(1);
+            codes.insert(job.key.clone(), 1);
             continue;
         }
         // the others do not depend on this one: go on with them
-        worst = worst.max(code);
+        codes.insert(job.key.clone(), code);
     }
 }
 

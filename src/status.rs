@@ -343,6 +343,12 @@ pub fn chunk_finished(est_bytes: u64, took_s: f64, import_s: Option<f64>, check_
     });
 }
 
+/// What VictoriaMetrics holds before the first import (the sampler asks only every 30 s).
+pub fn vm_held(t: Target) {
+    with(|s| s.vm_start = Some(t));
+    vm_holds(t);
+}
+
 /// What VictoriaMetrics holds, measured by the run itself (after a chunk, at the end), so the
 /// page does not show an older polled value next to it.
 pub fn vm_holds(t: Target) {

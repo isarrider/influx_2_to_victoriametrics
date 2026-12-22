@@ -244,6 +244,7 @@ pub fn run(
     let vm0 = import::target(vm);
     let vm_size0 = vm0.map(|t| t.size);
     if let Some(t) = vm0 {
+        status::vm_held(t);
         log!("VictoriaMetrics holds {}", holds(&t));
         // It usually needs less than InfluxDB, but its merges need room for a second copy of
         // the parts they join. Only a warning: retention or a cleanup may free space meanwhile.
