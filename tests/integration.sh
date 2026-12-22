@@ -314,6 +314,14 @@ migrate_source backup2 "$WORK/bk"                            # the only non-syst
 loose_copy i2vm-influx "/var/lib/influxdb2/engine/data/$BUCKET_ID/autogen"
 same_as_live loose2 "$WORK/loose"
 migrate_source loose2 "$WORK/loose"
+odd_files
+echo "== annotated CSV of a real 'influx query --raw'"
+rm -rf "$WORK/csv"; mkdir "$WORK/csv"
+docker exec i2vm-influx influx query --raw -o test -t "$TOKEN" \
+  'from(bucket: "home_assistant") |> range(start: 2024-01-01T00:00:00Z, stop: 2024-04-01T00:00:00Z)' > "$WORK/csv/query.txt"
+same_as_live csv "$WORK/csv"
+rm -rf "$WORK/folder"; docker cp i2vm-influx:/var/lib/influxdb2 "$WORK/folder" >/dev/null
+aside_files "$WORK/folder" "engine/data/$BUCKET_ID/autogen" -e "BUCKET_ID=$BUCKET_ID"
 echo "== SOURCE: the whole 2.x data folder"
 # (to a file first: grep -q closes a pipe early, which pipefail counts as an error)
 docker run --rm -v i2vm-influx-data:/source:ro "$IMAGE" inspect > "$WORK/src-folder.log"

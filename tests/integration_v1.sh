@@ -306,6 +306,9 @@ same_as_live legacy "$WORK/legacy" -e DATABASE=home -e RETENTION_POLICY=autogen
 migrate_source portable "$WORK/bk" -e DATABASE=home -e RETENTION_POLICY=autogen
 loose_copy i2vm-influx1 /var/lib/influxdb/data/home/autogen
 same_as_live loose1 "$WORK/loose"
+odd_files
+rm -rf "$WORK/folder"; docker cp i2vm-influx1:/var/lib/influxdb "$WORK/folder" >/dev/null
+aside_files "$WORK/folder" data/home/autogen -e DATABASE=home -e RETENTION_POLICY=autogen
 echo "== SOURCE: the whole 1.x data folder"
 docker run --rm -v i2vm-influx1-data:/source:ro "$IMAGE" inspect > "$WORK/src-folder.log"
 grep -Eq "^home +autogen" "$WORK/src-folder.log" || { echo "FAIL: 1.x folder as SOURCE"; exit 1; }

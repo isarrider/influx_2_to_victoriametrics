@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 
 use crate::anysource::{self, Kind};
 use crate::cli::{CommonArgs, CompareArgs, InfluxVersion, SourceArgs, VmArgs, WindowArgs};
+use crate::files::{self, Found, What};
 use crate::mapping::Rules;
 use crate::native::{Bucket, Metric};
 use crate::timeutil::{ns_to_time, rfc3339};
@@ -53,6 +54,10 @@ pub struct Item {
     pub measurements_total: usize,
     /// InfluxDB's own monitoring data
     pub system: bool,
+    /// only the files InfluxDB has set aside in it (ASIDE)
+    pub aside: bool,
+    /// single files that were looked at: these, or those in the folder of an ordinary source
+    pub files: Vec<Found>,
 }
 
 /// What the user entered for one entry.
@@ -120,9 +125,12 @@ struct Args {
 fn job_args(a: &Args, it: &Item, job: &Job) -> Result<Args> {
     let mut a = a.clone();
     a.cmp.report = None; // one report per run, in its folder
-    if it.version == 2 {
+    a.src.aside = it.aside;
+    if it.version == 0 {
+        // the files in SOURCE, no bucket or database
+    } else if it.version == 2 {
         a.src.influx_version = InfluxVersion::V2;
-        a.src.bucket_id = Some(it.key.clone());
+        a.src.bucket_id = Some(it.sub.clone());
     } else {
         a.src.influx_version = InfluxVersion::V1;
         a.src.database = Some(it.name.clone());
@@ -174,7 +182,8 @@ pub fn wanted(src: &SourceArgs) -> Result<bool> {
         return Ok(false);
     }
     Ok(match anysource::detect(src)? {
-        Some(Kind::Loose(_)) => false,
+        // single files start directly; if it is not obvious what is used, show it first
+        Some(Kind::Loose(p)) => !anysource::odd_files(&p).is_empty(),
         Some(Kind::Backup(units)) => anysource::select(&units, src).is_err(),
         Some(_) => true,
         None => location::version(src).is_ok(),
@@ -232,7 +241,9 @@ pub fn existing_folder(top: &Path, src: &SourceArgs) -> Option<PathBuf> {
 
 /// Folder of an entry: its own, or `top` if it was migrated there before (without the page).
 fn item_dir(top: &Path, it: &Item) -> PathBuf {
-    let mine = if it.version == 2 {
+    let mine = if it.aside || it.version == 0 {
+        false
+    } else if it.version == 2 {
         top_is(top, Some(&it.key), None)
     } else {
         top_is(top, None, Some((&it.name, &it.sub)))
@@ -276,6 +287,10 @@ fn analyse(src: &SourceArgs) -> Result<(String, Vec<Item>)> {
                 });
             }
         }
+        Some(Kind::Loose(p)) => {
+            label = format!("files in {}", p.display());
+            items.push(loose_item(&src, &p)?);
+        }
         found => {
             if found.is_some() {
                 anysource::resolve(&mut src)?; // a data folder: only sets the paths
@@ -300,6 +315,11 @@ fn analyse(src: &SourceArgs) -> Result<(String, Vec<Item>)> {
                             ..Default::default()
                         },
                     ));
+                    items.extend(aside_item(
+                        items.last().unwrap(),
+                        &[],
+                        &data.join(&items.last().unwrap().sub),
+                    ));
                     with(|q| q.items = items.clone()); // show them as they are found
                 }
             } else {
@@ -323,6 +343,9 @@ fn analyse(src: &SourceArgs) -> Result<(String, Vec<Item>)> {
                                 ..Default::default()
                             },
                         ));
+                        let it = items.last().unwrap().clone();
+                        let dir = src.data_path.join(&it.name).join(&it.sub);
+                        items.extend(aside_item(&it, &[dir], Path::new("")));
                         with(|q| q.items = items.clone());
                     }
                 }
@@ -331,6 +354,73 @@ fn analyse(src: &SourceArgs) -> Result<(String, Vec<Item>)> {
     }
     items.sort_by_key(|i| (i.system, std::cmp::Reverse(i.bytes)));
     Ok((label, items))
+}
+
+/// An entry of its own for the files InfluxDB has set aside in `it`, if there are any that can be
+/// used. They can be imported after the bucket, or years after it. `rps`: folders of the
+/// retention policies; if empty, all in `bucket` (2.x).
+fn aside_item(it: &Item, rps: &[PathBuf], bucket: &Path) -> Option<Item> {
+    let dirs = if rps.is_empty() {
+        location::dir_names(bucket)
+            .iter()
+            .map(|n| bucket.join(n))
+            .collect()
+    } else {
+        rps.to_vec()
+    };
+    let found = files::set_aside(&dirs);
+    let used: Vec<&Found> = found.iter().filter(|f| f.used).collect();
+    if found.is_empty() {
+        return None;
+    }
+    let t = |ns: Option<i64>| ns.map(|v| rfc3339(ns_to_time(v)));
+    Some(Item {
+        key: format!("{}-aside", it.key),
+        bytes: used.iter().map(|f| f.bytes).sum(),
+        wal_bytes: 0,
+        keys: Some(used.iter().map(|f| f.series).max().unwrap_or(0)),
+        first: t(used.iter().filter_map(|f| f.range).map(|r| r.0).min()),
+        last: t(used.iter().filter_map(|f| f.range).map(|r| r.1).max()),
+        measurements: Vec::new(),
+        measurements_total: 0,
+        aside: true,
+        files: found,
+        ..it.clone()
+    })
+}
+
+/// The entry for a folder with single files of any kind.
+fn loose_item(src: &SourceArgs, p: &Path) -> Result<Item> {
+    let odd = anysource::odd_files(p);
+    let groups = anysource::loose_groups(p)?;
+    let convert = odd.iter().any(|f| f.used && f.what != What::Tsm);
+    let plain: Vec<&PathBuf> = groups.iter().flat_map(|g| &g.files).collect();
+    let used = odd.iter().filter(|f| f.used);
+    let times: Vec<(i64, i64)> = groups
+        .iter()
+        .map(|g| (g.min, g.max))
+        .chain(used.clone().filter_map(|f| f.range))
+        .collect();
+    let t = |ns: Option<i64>| ns.map(|v| rfc3339(ns_to_time(v)));
+    let size = |p: &&PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let series = used.clone().map(|f| f.series).max().unwrap_or(0);
+    Ok(Item {
+        key: "files".into(),
+        name: if plain.is_empty() {
+            format!("{} files", used.clone().count())
+        } else {
+            format!("{} files", plain.len() + used.clone().count())
+        },
+        sub: src.source.display().to_string(),
+        version: 0,
+        bytes: plain.iter().map(size).sum::<u64>() + used.map(|f| f.bytes).sum::<u64>(),
+        // the content of what has to be converted is only known after that
+        keys: (!convert).then_some(series),
+        first: t(times.iter().map(|r| r.0).min()).filter(|_| !convert),
+        last: t(times.iter().map(|r| r.1).max()).filter(|_| !convert),
+        files: odd,
+        ..Default::default()
+    })
 }
 
 fn from_scan(s: tsm::BucketScan, base: Item) -> Item {
@@ -518,7 +608,7 @@ pub fn names(body: &[u8]) -> Result<Value> {
         let have = q.inventory.get(&job.key).cloned();
         Some(a.and_then(|a| {
             if it.keys.is_none() {
-                bail!("the content of a backup is only known after it was unpacked; use EXCLUDE and RENAME in the docker command");
+                bail!("the content is only known after unpacking or converting; use EXCLUDE and RENAME in the docker command");
             }
             Ok((a, have))
         }))

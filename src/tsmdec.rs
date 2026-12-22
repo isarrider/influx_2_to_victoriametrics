@@ -311,6 +311,84 @@ fn floats(b: &[u8], out: &mut Vec<f64>) -> Result<()> {
     }
 }
 
+/// Gorilla encoder, mirrors InfluxDB's FloatEncoder (incl. the NaN that ends the stream).
+pub struct FloatEncoder {
+    out: Vec<u8>,
+    /// bits written
+    n: usize,
+    prev: Option<u64>,
+    /// leading and trailing zeros of the current window
+    window: Option<(u32, u32)>,
+}
+
+impl FloatEncoder {
+    pub fn new() -> Self {
+        FloatEncoder {
+            out: vec![1 << 4],
+            n: 8,
+            prev: None,
+            window: None,
+        }
+    }
+
+    /// The lowest `bits` bits of `v`, most significant first.
+    fn put(&mut self, v: u64, bits: u32) {
+        for i in (0..bits).rev() {
+            if self.n % 8 == 0 {
+                self.out.push(0);
+            }
+            if (v >> i) & 1 == 1 {
+                *self.out.last_mut().unwrap() |= 0x80 >> (self.n % 8);
+            }
+            self.n += 1;
+        }
+    }
+
+    pub fn push(&mut self, v: f64) {
+        self.push_bits(v.to_bits());
+    }
+
+    fn push_bits(&mut self, v: u64) {
+        let Some(prev) = self.prev.replace(v) else {
+            return self.put(v, 64);
+        };
+        let x = v ^ prev;
+        if x == 0 {
+            return self.put(0, 1);
+        }
+        self.put(1, 1);
+        let (l, t) = (x.leading_zeros().min(31), x.trailing_zeros());
+        match self.window {
+            Some((pl, pt)) if l >= pl && t >= pt => {
+                self.put(0, 1);
+                self.put(x >> pt, 64 - pl - pt);
+            }
+            _ => {
+                self.window = Some((l, t));
+                self.put(1, 1);
+                self.put(l as u64, 5);
+                let sig = 64 - l - t;
+                self.put(if sig == 64 { 0 } else { sig as u64 }, 6);
+                self.put(x >> t, sig);
+            }
+        }
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        self.push_bits(FLOAT_END);
+        self.out
+    }
+}
+
+/// Append a Go uvarint.
+pub fn put_uvarint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v as u8 & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
 // =============================================================================================
 // booleans and strings
 // =============================================================================================
@@ -538,14 +616,6 @@ pub fn write_line(out: &mut Vec<u8>, series: &[u8], field: &[u8], v: &Value, ts:
 pub mod tests {
     use super::*;
 
-    pub fn put_uvarint(out: &mut Vec<u8>, mut v: u64) {
-        while v >= 0x80 {
-            out.push((v as u8) | 0x80);
-            v >>= 7;
-        }
-        out.push(v as u8);
-    }
-
     fn zz(v: i64) -> u64 {
         ((v << 1) ^ (v >> 63)) as u64
     }
@@ -641,63 +711,10 @@ pub mod tests {
         assert_eq!(out[1], i64::MAX.wrapping_add(i64::MIN));
     }
 
-    /// MSB-first bit writer for the float test encoder.
-    struct BitW {
-        out: Vec<u8>,
-        n: usize,
-    }
-    impl BitW {
-        fn put(&mut self, v: u64, bits: u32) {
-            for i in (0..bits).rev() {
-                if self.n % 8 == 0 {
-                    self.out.push(0);
-                }
-                if (v >> i) & 1 == 1 {
-                    *self.out.last_mut().unwrap() |= 0x80 >> (self.n % 8);
-                }
-                self.n += 1;
-            }
-        }
-    }
-
-    /// Gorilla encoder, mirrors InfluxDB's FloatEncoder (incl. the NaN terminator).
     pub fn encode_floats(vals: &[f64]) -> Vec<u8> {
-        let mut w = BitW {
-            out: vec![1 << 4],
-            n: 8,
-        };
-        let mut all: Vec<u64> = vals.iter().map(|v| v.to_bits()).collect();
-        all.push(FLOAT_END);
-        let mut prev = all[0];
-        w.put(prev, 64);
-        let (mut pl, mut pt) = (u32::MAX, 0u32);
-        for &v in &all[1..] {
-            let x = v ^ prev;
-            prev = v;
-            if x == 0 {
-                w.put(0, 1);
-                continue;
-            }
-            w.put(1, 1);
-            let mut l = x.leading_zeros();
-            let t = x.trailing_zeros();
-            if l >= 32 {
-                l = 31;
-            }
-            if pl != u32::MAX && l >= pl && t >= pt {
-                w.put(0, 1);
-                w.put(x >> pt, 64 - pl - pt);
-            } else {
-                pl = l;
-                pt = t;
-                w.put(1, 1);
-                w.put(l as u64, 5);
-                let sig = 64 - l - t;
-                w.put(if sig == 64 { 0 } else { sig as u64 }, 6);
-                w.put(x >> t, sig);
-            }
-        }
-        w.out
+        let mut e = FloatEncoder::new();
+        vals.iter().for_each(|v| e.push(*v));
+        e.finish()
     }
 
     #[test]

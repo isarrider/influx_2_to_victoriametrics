@@ -126,6 +126,15 @@ pub fn run(src: &SourceArgs) -> Result<u8> {
         "FIRST/LAST come from the TSM files; data still in the WAL (last minutes) is not included."
     );
 
+    let rps = |id: &String| {
+        let b = data.join(id);
+        location::dir_names(&b)
+            .into_iter()
+            .map(move |n| b.join(n))
+            .collect::<Vec<_>>()
+    };
+    print_aside(&ids.iter().flat_map(rps).collect::<Vec<_>>());
+
     // suggestion for the largest user bucket (system buckets start with "_" when names are known)
     let best = scans
         .iter()
@@ -210,8 +219,42 @@ fn run_backup(src: &SourceArgs, units: &[anysource::Unit]) -> Result<u8> {
     Ok(0)
 }
 
+/// Files that were told by their content.
+fn print_found(title: &str, files: &[crate::files::Found]) {
+    if files.is_empty() {
+        return;
+    }
+    let head = ["FILE", "SIZE", "USED", "FIRST", "LAST", "WHAT"];
+    let mut rows = vec![Vec::from(head.map(String::from))];
+    for f in files {
+        rows.push(vec![
+            f.name.clone(),
+            human_bytes(f.bytes),
+            if f.used { "yes" } else { "no" }.into(),
+            f.first.clone().unwrap_or_else(|| "-".into()),
+            f.last.clone().unwrap_or_else(|| "-".into()),
+            f.note.clone(),
+        ]);
+    }
+    println!();
+    println!("{title}");
+    println!();
+    print_table(&rows);
+}
+
+/// Files InfluxDB has set aside, over all buckets or retention policies (`dirs`).
+fn print_aside(dirs: &[std::path::PathBuf]) {
+    let found = crate::files::set_aside(dirs);
+    print_found("Files InfluxDB does not read:", &found);
+    if found.iter().any(|f| f.used) {
+        println!();
+        println!("They have data that is missing in the others. ASIDE=true imports only these.");
+    }
+}
+
 /// Loose TSM files: one row per time span (= chunk).
 fn run_loose(p: &std::path::Path) -> Result<u8> {
+    let odd = anysource::odd_files(p);
     let groups = anysource::loose_groups(p)?;
     let mut rows = vec![Vec::from(
         ["FILES", "SIZE", "FIRST", "LAST"].map(String::from),
@@ -230,11 +273,14 @@ fn run_loose(p: &std::path::Path) -> Result<u8> {
             fmt_ns(Some(g.max)),
         ]);
     }
-    println!("Loose TSM files: {}", p.display());
-    println!();
-    print_table(&rows);
-    println!();
-    println!("Each row becomes one chunk. No bucket or database has to be set.");
+    if !groups.is_empty() {
+        println!("Loose TSM files: {}", p.display());
+        println!();
+        print_table(&rows);
+        println!();
+        println!("Each row becomes one chunk. No bucket or database has to be set.");
+    }
+    print_found("Other files, by their content:", &odd);
     Ok(0)
 }
 
@@ -286,6 +332,11 @@ fn run_v1(src: &SourceArgs) -> Result<u8> {
     println!(
         "FIRST/LAST come from the TSM files; data still in the WAL (last minutes) is not included."
     );
+    let dirs: Vec<_> = scans
+        .iter()
+        .map(|(db, rp, _)| src.data_path.join(db).join(rp))
+        .collect();
+    print_aside(&dirs);
     // `_internal` is InfluxDB's own monitoring database
     if let Some((db, rp, s)) = scans
         .iter()

@@ -63,6 +63,7 @@ mod cli;
 mod compare;
 mod existing;
 mod export;
+mod files;
 mod gaps;
 mod http;
 mod import;
@@ -89,6 +90,7 @@ mod stop;
 mod timeutil;
 mod tsm;
 mod tsmdec;
+mod tsmenc;
 
 use std::process::ExitCode;
 

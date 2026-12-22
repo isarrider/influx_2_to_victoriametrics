@@ -131,6 +131,43 @@ pub fn version(src: &SourceArgs) -> Result<u8> {
 
 /// Resolve the source from the options (2.x: BUCKET_ID / BUCKET; 1.x: DATABASE / RETENTION_POLICY).
 pub fn resolve(src: &mut SourceArgs) -> Result<Location> {
+    let loc = resolve_folder(src)?;
+    if src.aside {
+        if loc.origin.is_some() {
+            bail!("ASIDE is for the data folder of an InfluxDB; loose files are looked at in any case");
+        }
+        return crate::anysource::aside(&loc, src);
+    }
+    Ok(loc)
+}
+
+/// Tell the user about files of this bucket that InfluxDB does not read.
+pub fn note_aside(loc: &Location) {
+    // nobody should have to find out by a gap in a chart, years later
+    if loc.origin.is_none() {
+        let found = crate::files::set_aside(&crate::anysource::rp_dirs(loc));
+        for f in &found {
+            log!(
+                "NOTE: InfluxDB does not read {} ({}): {}",
+                f.name,
+                crate::inspect::human_bytes(f.bytes),
+                f.note
+            );
+        }
+        let n = found.iter().filter(|f| f.used).count();
+        if n > 0 {
+            let w = format!(
+                "InfluxDB has set aside {n} file(s) of {} with data that is missing in the others. They can be imported on \
+                 their own: choose them in the page, or run again with ASIDE=true.",
+                loc.describe()
+            );
+            log!("NOTE: {w}");
+            crate::status::warn(&w);
+        }
+    }
+}
+
+fn resolve_folder(src: &mut SourceArgs) -> Result<Location> {
     if let Some(loc) = crate::anysource::resolve(src)? {
         return Ok(loc);
     }

@@ -873,7 +873,8 @@ fn wal_write_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tsmdec::tests::{encode_floats, put_uvarint};
+    use crate::tsmdec::put_uvarint;
+    use crate::tsmdec::tests::encode_floats;
 
     /// 2.x-style location for a test engine dir with bucket "b1".
     fn test_loc(root: &Path) -> Location {

@@ -9,9 +9,10 @@
 //! | `influx backup` (2.x) | `*.manifest` with `buckets` | unpacked |
 //! | `influxd backup -portable` (1.x) | `*.manifest` with `files` | unpacked |
 //! | `influxd backup` (1.x, legacy) | `<db>.<rp>.<shard>.00` | unpacked |
-//! | loose `.tsm` (`.tombstone`, `.wal`) files | any depth | linked |
+//! | loose `.tsm` (`.tombstone`) files | any depth | linked |
+//! | any other file with data, whatever its name | its content, see `files.rs` | linked, repaired or converted |
 //!
-//! The last four become an ordinary InfluxDB engine folder below `WORK_DIR`
+//! The last five become an ordinary InfluxDB engine folder below `WORK_DIR`
 //! (`data/<id>/autogen/<shard>/*.tsm`), so everything else - the decoder, InfluxDB's own
 //! exporter for the check, one chunk per shard - works on them unchanged. The 2.x layout is
 //! used for 1.x files too: the TSM format is the same.
@@ -34,6 +35,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 use crate::cli::{SourceArgs, DEFAULT_SOURCE};
+use crate::files::{self, Covered, Found, What};
 use crate::inspect::human_bytes;
 use crate::location::{dir_names, Location, Origin};
 use crate::progress::Throttle;
@@ -125,7 +127,7 @@ pub fn detect(src: &SourceArgs) -> Result<Option<Kind>> {
     if kind.is_none() && !is_default {
         bail!(
             "nothing to migrate found in SOURCE {}: expected InfluxDB data (engine/ or data/), a backup \
-             (*.manifest, or <db>.<rp>.<shard>.00) or .tsm files",
+             (*.manifest, or <db>.<rp>.<shard>.00), .tsm files, line protocol or annotated CSV",
             p.display()
         );
     }
@@ -134,7 +136,8 @@ pub fn detect(src: &SourceArgs) -> Result<Option<Kind>> {
 
 fn detect_path(p: &Path) -> Result<Option<Kind>> {
     if p.is_file() {
-        return Ok(is_ext(p, "tsm").then(|| Kind::Loose(p.to_path_buf())));
+        let data = is_ext(p, "tsm") || files::sniff(p).is_some_and(|w| w.0 != What::Other);
+        return Ok(data.then(|| Kind::Loose(p.to_path_buf())));
     }
     if p.join("engine/data").is_dir() {
         return Ok(Some(Kind::V2(p.join("engine"))));
@@ -157,9 +160,11 @@ fn detect_path(p: &Path) -> Result<Option<Kind>> {
     if !units.is_empty() {
         return Ok(Some(Kind::Backup(units)));
     }
-    let mut files = Vec::new();
-    find_files(p, "tsm", &mut files);
-    Ok((!files.is_empty()).then(|| Kind::Loose(p.to_path_buf())))
+    let mut all = Vec::new();
+    files::all_files(p, &mut all);
+    let data =
+        |f: &PathBuf| is_ext(f, "tsm") || files::sniff(f).is_some_and(|w| w.0 != What::Other);
+    Ok(all.iter().any(data).then(|| Kind::Loose(p.to_path_buf())))
 }
 
 fn is_ext(p: &Path, ext: &str) -> bool {
@@ -610,18 +615,91 @@ pub struct Group {
     pub files: Vec<PathBuf>,
 }
 
-/// Find the loose files and sort them into shards.
+/// Is the index of this TSM file readable? Without it nothing in the file has a name: a copy
+/// that was cut off, for example. One such file must not stop the import of all others.
+fn has_index(f: &Path) -> bool {
+    tsm::file_range(f).is_ok()
+}
+
+/// The files in `p` that InfluxDB would read by their name, without exact copies.
+fn plain_files(p: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if p.is_file() {
+        if is_ext(p, "tsm") && has_index(p) {
+            files.push(p.to_path_buf());
+        }
+        return files;
+    }
+    find_files(p, "tsm", &mut files);
+    let mut seen = std::collections::HashSet::new();
+    files.retain(|f| {
+        if !has_index(f) {
+            return false; // named by odd_files
+        }
+        let new = fingerprint(f).map_or(true, |k| seen.insert(k));
+        if !new {
+            log!(
+                "NOTE: {} is a copy of another file and left out",
+                f.display()
+            );
+        }
+        new
+    });
+    files
+}
+
+/// Size and checksum of the end of a file: for a TSM file that is its index, with the time and
+/// place of every block.
+fn fingerprint(f: &Path) -> Option<(u64, u32)> {
+    let mut h = fs::File::open(f).ok()?;
+    let len = h.metadata().ok()?.len();
+    h.seek(SeekFrom::Start(len.saturating_sub(1 << 20))).ok()?;
+    let mut b = Vec::new();
+    h.read_to_end(&mut b).ok()?;
+    Some((len, crc32fast::hash(&b)))
+}
+
+/// All other files with data in `p`, compared with the plain ones.
+pub fn odd_files(p: &Path) -> Vec<Found> {
+    let mut all = Vec::new();
+    if p.is_file() {
+        all.push(p.to_path_buf());
+    } else {
+        files::all_files(p, &mut all);
+    }
+    let (plain, odd): (Vec<PathBuf>, Vec<PathBuf>) = all
+        .into_iter()
+        .partition(|f| is_ext(f, "tsm") && has_index(f));
+    let mut odd: Vec<Found> = odd.iter().filter_map(|f| files::look(f, p)).collect();
+    let mut covered = covered_by(&plain, &odd);
+    files::compare_with(&mut odd, &mut covered);
+    odd
+}
+
+/// What `plain` files have in the time of the others.
+fn covered_by(plain: &[PathBuf], odd: &[Found]) -> Covered {
+    let mut c = Covered::default();
+    for f in plain {
+        let r = tsm::file_range(f).ok().flatten();
+        let near = |o: &Found| matches!((&r, o.range), (Some(r), Some((a, b))) if r.min_ns <= b && r.max_ns >= a);
+        if odd.iter().any(near) {
+            let _ = c.add(f);
+        }
+    }
+    c
+}
+
+/// The loose files of `p` by time span (= chunk).
+pub fn loose_groups(p: &Path) -> Result<Vec<Group>> {
+    groups_of(plain_files(p), p)
+}
+
+/// Sort files into shards.
 ///
 /// Files from the same (numbered) shard folder stay together. Others are grouped by time:
 /// files whose ranges overlap go into one group, so the groups do not overlap - what one chunk
 /// per shard needs.
-pub fn loose_groups(p: &Path) -> Result<Vec<Group>> {
-    let mut files = Vec::new();
-    if p.is_file() {
-        files.push(p.to_path_buf());
-    } else {
-        find_files(p, "tsm", &mut files);
-    }
+fn groups_of(files: Vec<PathBuf>, p: &Path) -> Result<Vec<Group>> {
     // the shard folder of a file, if it is in one (InfluxDB names them by number)
     let shard_dir = |f: &Path| -> Option<PathBuf> {
         let d = f.parent()?;
@@ -669,13 +747,70 @@ pub fn loose_groups(p: &Path) -> Result<Vec<Group>> {
     Ok(out)
 }
 
-/// Link the loose files into an engine folder and return that folder.
-fn link(p: &Path, work: &Path) -> Result<(PathBuf, usize)> {
-    let p = &p.canonicalize()?; // the links have to work from another folder
-    let base = work.join("loose");
-    let _ = fs::remove_dir_all(&base); // only links; made anew for what is there now
-    let mut count = 0;
-    for (i, g) in loose_groups(p)?.iter().enumerate() {
+/// Make an engine folder of the files: links, and new files for what has to be repaired or
+/// converted. Returns the folder and the number of files used. It is made once per set of files,
+/// so looking at a source again does not disturb a run that reads it.
+///
+/// `with_plain`: use the `plain` files, too, or only as what is there already (ASIDE).
+fn link(
+    plain: &[PathBuf],
+    with_plain: bool,
+    odd: &[Found],
+    root: &Path,
+    work: &Path,
+) -> Result<(PathBuf, usize)> {
+    let used: Vec<&Found> = odd.iter().filter(|f| f.used).collect();
+    let count = used.len() + if with_plain { plain.len() } else { 0 };
+    if count == 0 {
+        bail!("no usable data in {}", root.display());
+    }
+    // the same files give the same folder
+    let mut sign = with_plain.to_string();
+    for p in plain.iter().chain(used.iter().map(|f| &f.path)) {
+        let m = fs::metadata(p).with_context(|| format!("cannot read {}", p.display()))?;
+        sign += &format!("{}\0{}\0{:?}\n", p.display(), m.len(), m.modified().ok());
+    }
+    let base = work.join(format!("files-{:08x}", crc32fast::hash(sign.as_bytes())));
+    let done = base.join("complete");
+    if done.is_file() {
+        return Ok((base, count));
+    }
+    let _ = fs::remove_dir_all(&base);
+    let made = base.join("made");
+    fs::create_dir_all(&made).with_context(|| format!("cannot create {}", made.display()))?;
+
+    // converting needs space: about a third of plain text, up to three times a compressed file
+    let need: u64 = used
+        .iter()
+        .filter(|f| f.what != What::Tsm)
+        .map(|f| f.bytes * 3)
+        .sum();
+    let free = ramdir::free_bytes(work);
+    if need > 0 && free > 0 && free < need {
+        bail!(
+            "not enough space to convert the files: up to {} needed, {} free in {}. Mount a folder with more space \
+             and set WORK_DIR to it, e.g. -v /mnt/disk/tmp:/work -e WORK_DIR=/work",
+            human_bytes(need),
+            human_bytes(free),
+            work.display()
+        );
+    }
+    let mut files = if with_plain {
+        plain.to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut covered = covered_by(plain, odd);
+    for (n, f) in used.iter().enumerate() {
+        for new in files::make_readable(f, &made, n, &mut covered)? {
+            // deletions belong to the file
+            if let Some(t) = tombstone(&f.path).filter(|_| new != f.path) {
+                symlink(&t.canonicalize()?, &new.with_extension("tombstone"))?;
+            }
+            files.push(new);
+        }
+    }
+    for (i, g) in groups_of(files, root)?.iter().enumerate() {
         let dir = base
             .join("data")
             .join(LOOSE_ID)
@@ -688,26 +823,79 @@ fn link(p: &Path, work: &Path) -> Result<(PathBuf, usize)> {
                 "{k:06}-{}",
                 f.file_stem().unwrap_or_default().to_string_lossy()
             );
-            symlink(f, &dir.join(format!("{stem}.tsm")))?;
-            let tomb = f.with_extension("tombstone");
-            if tomb.is_file() {
-                symlink(&tomb, &dir.join(format!("{stem}.tombstone")))?;
+            // the links have to work from another folder
+            symlink(&f.canonicalize()?, &dir.join(format!("{stem}.tsm")))?;
+            if let Some(tomb) = tombstone(f) {
+                symlink(
+                    &tomb.canonicalize()?,
+                    &dir.join(format!("{stem}.tombstone")),
+                )?;
             }
-            count += 1;
         }
     }
-    let mut wal = Vec::new();
-    if p.is_dir() {
-        find_files(p, "wal", &mut wal);
-    }
-    if !wal.is_empty() {
-        let dir = base.join("wal").join(LOOSE_ID).join("autogen/1");
-        fs::create_dir_all(&dir)?;
-        for (k, f) in wal.iter().enumerate() {
-            symlink(f, &dir.join(format!("_{:05}.wal", k + 1)))?;
-        }
-    }
+    fs::write(&done, "")?;
     Ok((base, count))
+}
+
+/// ASIDE: only the files InfluxDB has set aside in the bucket or retention policy `loc`.
+pub fn aside(loc: &Location, src: &SourceArgs) -> Result<Location> {
+    let dirs = rp_dirs(loc);
+    let found = files::set_aside(&dirs);
+    let used = found.iter().filter(|f| f.used).count();
+    if used == 0 {
+        bail!(
+            "{}: InfluxDB has set aside no files that could be used",
+            loc.describe()
+        );
+    }
+    let work = src
+        .work_dir
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("i2vm-work"));
+    // compared with what InfluxDB reads: only what is missing there
+    let plain: Vec<PathBuf> = {
+        let mut v = Vec::new();
+        for d in &dirs {
+            find_files(d, "tsm", &mut v);
+        }
+        v
+    };
+    let (base, _) = link(&plain, false, &found, &dirs[0], &work)?;
+    if let Ok(mut g) = MADE.lock() {
+        g.insert(base.clone());
+    }
+    Ok(Location {
+        version: 2,
+        data_root: base.join("data"),
+        wal_root: base.join("wal"),
+        db: LOOSE_ID.into(),
+        rp: None,
+        read_ahead: loc.read_ahead,
+        origin: Some(Origin {
+            label: format!("{used} files set aside in {}", loc.describe()),
+            bucket: false,
+            database: None,
+        }),
+    })
+}
+
+/// The deletions for a TSM file: `x.tombstone` for `x.tsm`, also if that is called `x.tsm.bad`.
+pub fn tombstone(f: &Path) -> Option<PathBuf> {
+    let name = f.file_name()?.to_str()?;
+    let stem = name.split_once(".tsm").map_or(name, |(s, _)| s);
+    let t = f.with_file_name(format!("{stem}.tombstone"));
+    t.is_file().then_some(t)
+}
+
+/// The folders with the shards of a bucket or retention policy.
+pub fn rp_dirs(loc: &Location) -> Vec<PathBuf> {
+    match &loc.rp {
+        Some(rp) => vec![loc.data_dir().join(rp)],
+        None => dir_names(&loc.data_dir())
+            .iter()
+            .map(|n| loc.data_dir().join(n))
+            .collect(),
+    }
 }
 
 #[cfg(unix)]
@@ -724,8 +912,8 @@ fn symlink(target: &Path, link: &Path) -> Result<()> {
 
 // ---------------------------------------------------------------------------------------------
 
-/// The folder made by this process, for [`cleanup`].
-static MADE: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// The folders made by this process, for [`cleanup`].
+static MADE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
 /// Resolve `SOURCE`. 1.x / 2.x data folders only set the paths in `src` (`None`: go on with
 /// those); backups and loose files are made readable and returned.
@@ -770,8 +958,26 @@ pub fn resolve(src: &mut SourceArgs) -> Result<Option<Location>> {
             )
         }
         Kind::Loose(p) => {
-            let (base, n) = link(&p, &work)?;
-            let label = format!("{n} TSM files in {}", p.display());
+            let odd = odd_files(&p);
+            for f in odd.iter().filter(|f| !f.used) {
+                log!("NOTE: {} is not used: {}", f.name, f.note);
+            }
+            // a file whose data is there anyway is no loss; the others may be one
+            let lost: Vec<&str> = odd
+                .iter()
+                .filter(|f| !f.used && f.there == 0 && f.what != What::Other)
+                .map(|f| f.name.as_str())
+                .collect();
+            if !lost.is_empty() {
+                crate::status::warn(&format!(
+                    "{} file(s) of {} cannot be read and are not part of this import or its check: {}",
+                    lost.len(),
+                    p.display(),
+                    lost.join(", ")
+                ));
+            }
+            let (base, n) = link(&plain_files(&p), true, &odd, &p, &work)?;
+            let label = format!("{n} files in {}", p.display());
             log!("source: {label}");
             (
                 base,
@@ -785,7 +991,7 @@ pub fn resolve(src: &mut SourceArgs) -> Result<Option<Location>> {
         }
     };
     if let Ok(mut g) = MADE.lock() {
-        *g = Some(base.clone());
+        g.insert(base.clone());
     }
     Ok(Some(Location {
         version: 2,
@@ -800,8 +1006,8 @@ pub fn resolve(src: &mut SourceArgs) -> Result<Option<Location>> {
 
 /// Delete the unpacked / linked files after a successful run (never the source).
 pub fn cleanup() {
-    let made = MADE.lock().ok().and_then(|mut g| g.take());
-    if let Some(d) = made {
+    let made = MADE.lock().map(|mut g| std::mem::take(&mut *g));
+    for d in made.unwrap_or_default() {
         let _ = fs::remove_dir_all(&d);
         // the work folder too, if nothing else is in it
         if let Some(p) = d.parent() {
@@ -978,7 +1184,7 @@ mod tests {
         fs::write(d.join("c.tombstone"), "t").unwrap();
         assert!(matches!(detect_path(&d).unwrap(), Some(Kind::Loose(_))));
         let work = tmp("loosework");
-        let (base, n) = link(&d, &work).unwrap();
+        let (base, n) = link(&plain_files(&d), true, &[], &d, &work).unwrap();
         assert_eq!(n, 3);
         let shards = base.join("data").join(LOOSE_ID).join("autogen");
         assert_eq!(dir_names(&shards), ["1", "2"]);

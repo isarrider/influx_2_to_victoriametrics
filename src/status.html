@@ -143,7 +143,10 @@ pre.log .e { color: var(--bad-ink); font-weight: 600; } pre.log .w { color: var(
 #nmTable tr.off td { opacity: .5; } #nmTable tr.one td { background: var(--page); border-bottom-color: transparent; }
 #nmTable .pv { font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; } #nmTable .joins { color: var(--good-ink); font-weight: 600; }
 #nmTable .ex { font: 11px ui-monospace, monospace; padding: 1px 7px; margin: 3px 4px 0 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
-.meas { color: var(--ink2); font-size: 12px; max-width: 300px; }
+.chip.aside { background: var(--warn); color: #000; white-space: nowrap; display: inline-block; }
+.fl { margin: 3px 0; overflow-wrap: anywhere; } .fl.no { opacity: .65; }
+.meas details { min-width: 280px; }
+.meas { color: var(--ink2); font-size: 12px; max-width: 460px; }
 .primary { background: var(--s1); color: #fff; border-color: transparent; font-weight: 650; padding: 8px 18px; font-size: 14px; }
 .primary:disabled { opacity: .45; cursor: default; }
   .speed { display: inline-flex; align-items: center; gap: 8px; padding: 2px 10px; border: 1px solid var(--ring); border-radius: 8px; background: var(--surface); }
@@ -478,10 +481,10 @@ function renderChoose(c) {
       const inp = (n, ph, list) => `<input type="text" data-key="${esc(i.key)}" data-f="${n}" value="${esc(f[n])}" placeholder="${ph}" aria-label="${n} for ${esc(i.name || i.sub)}"${list ? ' list="chDbs"' : ""} spellcheck="false">`;
       return `<tr class="${f.on ? "on" : ""} ${i.system ? "sys" : ""}" data-row="${esc(i.key)}">
         <td><input type="checkbox" data-key="${esc(i.key)}" ${f.on ? "checked" : ""} ${busy[i.key] || c.state !== "ready" ? "disabled" : ""} aria-label="select ${esc(i.name || i.sub)}"></td>
-        <td><span class="nm">${esc(i.name || "(name unknown)")}</span>${i.system ? ' <span class="muted">InfluxDB internal</span>' : ""}<br><span class="mono muted">${esc(i.sub)}</span></td>
+        <td><span class="nm">${esc(i.name || "(name unknown)")}</span>${i.aside ? ' <span class="chip aside" title="InfluxDB does not read these files. They are imported on their own, only what is missing in the others.">set aside</span>' : ""}${i.system ? ' <span class="muted">InfluxDB internal</span>' : ""}<br><span class="mono muted">${esc(i.sub)}</span></td>
         <td class="n">${fmtBytes(i.bytes)}${i.keys != null ? `<br><span class="muted">${fmtInt(i.keys)} series</span>` : ""}</td>
         <td class="mono" style="white-space:nowrap">${day(i.first)}<br>${day(i.last)}</td>
-        <td class="meas">${(i.measurements || []).map(([m, n]) => `<span title="${fmtInt(n)} series">${esc(m)}</span>`).join(", ") || "–"}${more > 0 ? ` <i>and ${fmtInt(more)} more</i>` : ""}${i.keys != null ? `<br><button type="button" class="pt" data-names="${esc(i.key)}">choose &amp; rename…</button> ${rulesText(f)}` : ""}</td>
+        <td class="meas">${fileList(i)}${(i.files || []).length ? "" : (i.measurements || []).map(([m, n]) => `<span title="${fmtInt(n)} series">${esc(m)}</span>`).join(", ") || "–"}${more > 0 ? ` <i>and ${fmtInt(more)} more</i>` : ""}${i.keys != null ? `<br><button type="button" class="pt" data-names="${esc(i.key)}">choose &amp; rename…</button> ${rulesText(f)}` : ""}</td>
         <td>${before}</td>
         <td>${inp("vm_db", "none", true)}</td><td>${inp("start", "oldest point")}</td><td>${inp("end", "last point")}</td></tr>`;
     }).join("");
@@ -490,6 +493,13 @@ function renderChoose(c) {
       : `<tr><td class="muted">${c.state === "ready" ? "nothing found in the source" : "looking…"}</td></tr>`;
   }
   chooseButton();
+}
+// single files that were told by their content: what they are and whether they are used
+function fileList(i) {
+  const l = i.files || []; if (!l.length) return "";
+  const used = l.filter((f) => f.used).length, day = (t) => t ? t.slice(0, 10) : "";
+  return `<details ${l.length < 9 ? "open" : ""}><summary>${fmtInt(l.length)} file${l.length > 1 ? "s" : ""}${i.aside ? " InfluxDB does not read" : " told by content"}, ${fmtInt(used)} used</summary>`
+    + l.map((f) => `<div class="fl ${f.used ? "" : "no"}"><b>${f.used ? "✓" : "–"}</b> <span class="mono">${esc(f.name)}</span> ${f.first ? `<b>${day(f.first)}${day(f.last) !== day(f.first) ? " … " + day(f.last) : ""}</b> ` : ""}${esc(f.note)}</div>`).join("") + "</details>";
 }
 function chooseButton() {
   const n = Object.values(form).filter((f) => f.on).length;

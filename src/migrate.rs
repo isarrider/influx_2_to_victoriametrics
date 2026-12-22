@@ -129,6 +129,7 @@ pub fn run(
     let run_wall0 = now_wall();
     // InfluxDB 1.x (database/retention policy) or 2.x (bucket)
     let loc = location::resolve(src)?;
+    location::note_aside(&loc);
     st.set_location(&loc);
     let t0 = Instant::now();
     let mut cmp = cmp.clone();

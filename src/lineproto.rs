@@ -40,7 +40,7 @@ pub struct Line {
 
 /// Split `s` on `sep`, honouring backslash escapes (kept in the pieces) and, optionally,
 /// double-quoted strings (separators inside quotes do not split).
-fn split_unescaped(s: &str, sep: char, respect_quotes: bool) -> Vec<String> {
+pub(crate) fn split_unescaped(s: &str, sep: char, respect_quotes: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_q = false;
@@ -67,7 +67,7 @@ fn split_unescaped(s: &str, sep: char, respect_quotes: bool) -> Vec<String> {
 }
 
 /// Remove the escape backslash before `,`, space, `=`, `"` and `\`.
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     if !s.contains('\\') {
         return s.to_owned();
     }
@@ -90,7 +90,7 @@ fn unescape(s: &str) -> String {
 
 /// Split at the first unescaped (and, optionally, unquoted) `sep`: `(before, after)`.
 /// Everything after the first separator is the value, even if it contains more separators.
-fn split_first(s: &str, sep: char, respect_quotes: bool) -> Option<(String, String)> {
+pub(crate) fn split_first(s: &str, sep: char, respect_quotes: bool) -> Option<(String, String)> {
     let parts = split_unescaped(s, sep, respect_quotes);
     if parts.len() < 2 {
         return None;

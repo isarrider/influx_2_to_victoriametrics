@@ -235,6 +235,10 @@ pub struct SourceArgs {
     /// before ENGINE_PATH / DATA_PATH
     #[arg(long, env = "SOURCE", default_value = DEFAULT_SOURCE)]
     pub source: PathBuf,
+    /// Import only the files InfluxDB has set aside in the bucket or database (*.tsm.bad and other
+    /// names it does not read), as far as their data is missing
+    #[arg(long, env = "ASIDE")]
+    pub aside: bool,
     /// Where backups are unpacked (needs their full size; deleted after a successful run)
     /// [default: <EXPORT_DIR>/unpacked]
     #[arg(long, env = "WORK_DIR")]
