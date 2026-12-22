@@ -219,7 +219,7 @@ pub fn init(command: &str, export_dir: Option<&Path>) {
         phase: "starting".into(),
         started_unix: now(),
         export_dir: export_dir.map(Path::to_path_buf),
-        history_step: SAMPLE_EVERY.as_secs_f64(),
+        history_step: sample_every().as_secs_f64(),
         ..Default::default()
     };
     // a second run in the same process (buckets chosen in the page) counts from zero
@@ -615,6 +615,14 @@ fn push_sample(h: &mut VecDeque<Sample>, step: &mut f64, s: Sample) {
     }
 }
 
+/// [`SAMPLE_EVERY`]; tests use `I2VM_TEST_SAMPLE_MS` to see hours of running time in a minute.
+fn sample_every() -> Duration {
+    std::env::var("I2VM_TEST_SAMPLE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(SAMPLE_EVERY, Duration::from_millis)
+}
+
 /// Start the sampler thread. `target`: polls what VictoriaMetrics holds (optional).
 pub fn start_sampler(target: Option<Box<dyn Fn() -> Option<Target> + Send>>) {
     std::thread::Builder::new()
@@ -623,6 +631,7 @@ pub fn start_sampler(target: Option<Box<dyn Fn() -> Option<Target> + Send>>) {
             let mut prev = CpuPrev::default();
             let mut last_file = std::time::Instant::now() - FILE_EVERY;
             let mut last_vm = std::time::Instant::now() - VM_SIZE_EVERY;
+            let every = sample_every();
             loop {
                 let (mut sample, resources) = take_sample(&mut prev);
                 if let Some(f) = target.as_ref() {
@@ -657,7 +666,7 @@ pub fn start_sampler(target: Option<Box<dyn Fn() -> Option<Target> + Send>>) {
                     last_file = std::time::Instant::now();
                     write_file();
                 }
-                std::thread::sleep(SAMPLE_EVERY);
+                std::thread::sleep(every);
             }
         })
         .ok();
@@ -677,6 +686,24 @@ pub fn write_file() {
     }
 }
 
+/// Positions of at most `max` evenly spaced entries out of `len` (always the last one).
+fn spaced_at(len: usize, max: usize) -> impl Iterator<Item = usize> {
+    let all = len <= max || max < 2;
+    let step = if all {
+        1.0
+    } else {
+        (len - 1) as f64 / (max - 1) as f64
+    };
+    (0..if all { len } else { max }).map(move |i| ((i as f64 * step).round() as usize).min(len - 1))
+}
+
+/// The samples to send. They are chosen *before* anything is converted: a sample is about 100
+/// bytes here, but a few KB as a JSON value. Converting all of them (up to 7200) for every
+/// refresh of the page made the memory of i2vm grow with the running time.
+fn spaced(h: &VecDeque<Sample>, max: usize) -> Vec<&Sample> {
+    spaced_at(h.len(), max).map(|i| &h[i]).collect()
+}
+
 /// Keep at most `max` evenly spaced entries of a JSON array (always the last one).
 pub fn downsample(v: &Value, max: usize) -> Value {
     let Some(a) = v.as_array() else {
@@ -685,12 +712,7 @@ pub fn downsample(v: &Value, max: usize) -> Value {
     if a.len() <= max || max < 2 {
         return v.clone();
     }
-    let step = (a.len() - 1) as f64 / (max - 1) as f64;
-    Value::Array(
-        (0..max)
-            .map(|i| a[((i as f64 * step).round() as usize).min(a.len() - 1)].clone())
-            .collect(),
-    )
+    Value::Array(spaced_at(a.len(), max).map(|i| a[i].clone()).collect())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -867,7 +889,7 @@ fn build(s: &mut Inner) -> Value {
         "warnings": s.warnings,
         "resources": s.resources,
         "history_step_s": s.history_step,
-        "history": downsample(&serde_json::to_value(&s.history).unwrap_or_default(), HISTORY_SENT),
+        "history": spaced(&s.history, HISTORY_SENT),
         "log": crate::logfile::tail(),
         "files": files,
     })
@@ -944,6 +966,15 @@ mod tests {
         assert_eq!(a.len(), 10);
         assert_eq!((a[0].as_u64(), a[9].as_u64()), (Some(0), Some(999)));
         assert_eq!(downsample(&json!([1, 2]), 10), json!([1, 2]));
+    }
+
+    #[test]
+    fn evenly_spaced_samples() {
+        assert_eq!(spaced_at(3, 600).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(spaced_at(0, 600).count(), 0);
+        let v: Vec<usize> = spaced_at(7200, 600).collect();
+        assert_eq!((v.len(), v[0], v[599]), (600, 0, 7199));
+        assert!(v.windows(2).all(|w| w[0] < w[1]));
     }
 
     #[test]

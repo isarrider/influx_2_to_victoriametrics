@@ -758,6 +758,7 @@ On every push:
 * **Files with any name**: all TSM files renamed to `.tsm.bad`, plus a second copy, a cut one and a note; the live data as gzipped line protocol; on 2.x also a real `influx query --raw`. Each must give **exactly the points of the live data**.
 * **Set aside**: with one TSM file of a data folder renamed to `.bad`, the import must still give exactly the live data, with our decoder and with InfluxDB's exporter, and report the file as recovered; `ASIDE=off` and `ASIDE=only` must be its two parts.
 * **Nothing overlooked**: a TSM file of its own and a copy lying next to the data folder must be named at the end, the copy as a copy.
+* **Memory**: a paused run in fast forward (over two hours of samples, page open all the time) must stay below 60 MB in the container.
 * **Choosing in the page**: started without a bucket, the list must have the right name (from `influxd.bolt`), time range and measurements; a start is refused without the page's header and for anything not in the list; stopped halfway, a new container must show the progress and resume; `BUCKET_ID` afterwards must not import anything again; unlabelled data must match next to labelled data.
 * **Choosing and renaming**: with special characters in names and labels, for one series, and continued by live data; checked by `influxd`, and the resulting series are compared exactly.
 * **Importing twice**: the same bucket without its folder must be refused, in the page and on the command line; with `ALLOW_EXISTING` the check must find the duplicates.

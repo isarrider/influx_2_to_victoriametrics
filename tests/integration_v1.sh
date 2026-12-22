@@ -17,7 +17,7 @@ WORK=${WORK:-$(mktemp -d)}
 mkdir -p "$WORK/export" "$WORK/export-offline"
 
 cleanup() {
-  docker rm -f i2vm-influx1 i2vm-vm1 i2vm-status i2vm-serve i2vm-ram >/dev/null 2>&1 || true
+  docker rm -f i2vm-influx1 i2vm-vm1 i2vm-status i2vm-serve i2vm-ram i2vm-memory >/dev/null 2>&1 || true
   docker volume rm i2vm-influx1-data >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
 }
@@ -323,5 +323,17 @@ for chunk in shard month; do
   # the last month with data was imported, not only the chunks before the first gap
   grep -Eq "OK   2024-03[^:]*: [1-9]" "$WORK/gap-$chunk.log" || { echo "FAIL: gap run ($chunk) stopped early"; cat "$WORK/gap-$chunk.log"; exit 1; }
 done
+
+echo "== memory does not grow with the running time (a paused run, 100 times faster, page open)"
+docker run -d --name i2vm-memory --network "$NET" -p 127.0.0.1:18085:4444 -v "$WORK/loose:/source:ro" \
+  -e I2VM_TEST_SAMPLE_MS=10 -e SPEED=1 -e CHUNK=day -e CHECK=native \
+  -e VM_URL=http://victoriametrics:8428 -e VM_DB=memory "$IMAGE" migrate >/dev/null
+for _ in $(seq 50); do
+  curl -fsS -X POST -H 'X-I2VM: 1' -d '{"percent":0}' http://127.0.0.1:18085/api/speed && break
+  sleep 0.2
+done
+echo
+bash "$(dirname "$0")/memory.sh" http://127.0.0.1:18085 80 60 || { docker logs i2vm-memory | tail -20; exit 1; }
+docker rm -f i2vm-memory >/dev/null
 
 echo "== all InfluxDB 1.x integration tests passed"
