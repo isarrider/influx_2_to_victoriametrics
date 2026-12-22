@@ -171,6 +171,7 @@ struct Inner {
     problems: Vec<Problem>,
     problems_more: u64,
     summary: Vec<(String, String)>,
+    gaps: Value,
     warnings: Vec<(String, String)>,
     history: VecDeque<Sample>,
     history_step: f64,
@@ -392,6 +393,11 @@ pub fn problem_points(chunk: &str, series: &str, points: Vec<[String; 3]>, total
             (p.points, p.points_total) = (points, total);
         }
     });
+}
+
+/// Gaps in the InfluxDB data so far (`Gaps::for_page`).
+pub fn set_gaps(v: Value) {
+    with(|s| s.gaps = v);
 }
 
 /// Something the user should know (shown on top of the page).
@@ -848,6 +854,7 @@ fn build(s: &mut Inner) -> Value {
         "chunks": chunks,
         "check": { "total": check_total, "problems": s.problems, "problems_more": s.problems_more },
         "summary": s.summary,
+        "gaps": s.gaps,
         "warnings": s.warnings,
         "resources": s.resources,
         "history_step_s": s.history_step,

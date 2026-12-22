@@ -249,17 +249,18 @@ pub fn run(
     if let Some(t) = vm0 {
         status::vm_held(t);
         log!("VictoriaMetrics holds {}", holds(&t));
-        // It usually needs less than InfluxDB, but its merges need room for a second copy of
-        // the parts they join. Only a warning: retention or a cleanup may free space meanwhile.
-        if t.free.is_some_and(|f| f < total_est) {
-            let msg = format!(
-                "VictoriaMetrics' disk has {} free, and the data to import takes ~{} in InfluxDB: it may not fit",
-                human_bytes(t.free.unwrap_or(0)),
+        // The size in InfluxDB is only an upper limit, VictoriaMetrics usually needs a fraction
+        // of it: no warning before that was measured (see `space_warning`)
+        if let Some(free) = t.free.filter(|f| *f < total_est) {
+            log!(
+                "NOTE: {} are free there, and the data takes ~{} in InfluxDB. VictoriaMetrics usually needs much less; \
+                 how much is measured with the first chunks",
+                human_bytes(free),
                 human_bytes(total_est)
             );
-            log!("WARNING: {msg}");
         }
     }
+    let mut space_warned = false;
 
     let title = format!("{bucket_id} · {} .. {}", rfc3339(start), rfc3339(end));
     let dir = common.export_dir.clone();
@@ -551,7 +552,7 @@ pub fn run(
             import::flush(vm);
             let rep = match report.as_mut() {
                 Some(r) => r,
-                None => report.insert(Report::create(common, cmp)?),
+                None => report.insert(Report::create(common, cmp, win.force)?),
             };
             let t = Instant::now();
             let exp = match expected.take() {
@@ -661,6 +662,15 @@ pub fn run(
         if let Some(s) = &sizes {
             log!("{}: size so far: {s}", c.label);
         }
+        if let (Some(g), false) = (growth, space_warned) {
+            let free = import::target(vm).and_then(|t| t.free);
+            let left = total_est.saturating_sub(est_done);
+            if let Some(w) = space_warning(left, tot.size_influx, g, free) {
+                log!("WARNING: {w}");
+                status::warn(&w);
+                space_warned = true;
+            }
+        }
         live::write(
             &dir,
             st,
@@ -705,7 +715,7 @@ pub fn run(
     if let Some(t) = vm1 {
         status::vm_holds(t);
     }
-    let rows = summary_rows(
+    let mut rows = summary_rows(
         &bucket_id,
         start,
         end,
@@ -716,6 +726,9 @@ pub fn run(
         run_t0.elapsed(),
         &run_wall0,
     );
+    if let Some(r) = &report {
+        rows.push(("Gaps in InfluxDB".into(), r.gaps.summary()));
+    }
     status::set_summary(&rows);
     log!("");
     log!("summary of this run:");
@@ -790,6 +803,24 @@ fn holds(t: &import::Target) -> String {
         s += &format!(" · {} disk space free", human_bytes(f));
     }
     s
+}
+
+/// Will the rest fit? `left`: its size in InfluxDB; `influx` / `vm`: what was imported so far, in
+/// InfluxDB and in VictoriaMetrics. 10 % reserve; nothing to say as long as it is unknown.
+fn space_warning(left: u64, influx: u64, vm: u64, free: Option<u64>) -> Option<String> {
+    let free = free?;
+    if influx == 0 || vm == 0 || left == 0 {
+        return None;
+    }
+    let need = (left as f64 * vm as f64 / influx as f64) as u64;
+    (need as f64 > free as f64 * 0.9).then(|| {
+        format!(
+            "The rest needs about {} in VictoriaMetrics (going by the chunks so far), but only {} are free on its disk: \
+             it may not fit.",
+            human_bytes(need),
+            human_bytes(free)
+        )
+    })
 }
 
 /// The part of `bytes` that `lines` of `all` lines stand for.
@@ -925,6 +956,16 @@ fn summary_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn space_is_judged_by_what_was_measured() {
+        const G: u64 = 1 << 30;
+        // 3 GB left in InfluxDB, 2 GB free: fits, because VictoriaMetrics needs a seventh
+        assert_eq!(space_warning(3 * G, 7 * G, G, Some(2 * G)), None);
+        assert!(space_warning(3 * G, G, G, Some(2 * G)).is_some());
+        assert_eq!(space_warning(3 * G, 0, 0, Some(1)), None);
+        assert_eq!(space_warning(3 * G, G, G, None), None);
+    }
 
     #[test]
     fn size_comparison() {

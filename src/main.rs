@@ -63,6 +63,7 @@ mod cli;
 mod compare;
 mod existing;
 mod export;
+mod gaps;
 mod http;
 mod import;
 mod influx;

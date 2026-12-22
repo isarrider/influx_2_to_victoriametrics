@@ -41,6 +41,7 @@ pub const FILES: &[&str] = &[
     "compare_report.html",
     "compare_report.csv",
     "compare_points.csv",
+    "gaps.csv",
     "plan.csv",
     "state.json",
     "status.json",

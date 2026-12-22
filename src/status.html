@@ -98,6 +98,9 @@ section > h2 .hint { font-weight: 400; color: var(--ink2); font-size: 12px; }
 svg text { fill: var(--ink2); font-size: 11px; font-variant-numeric: tabular-nums; }
 .tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--ring); border-radius: 6px; padding: 6px 8px; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.15); white-space: nowrap; display: none; z-index: 5; }
 .tip .sw { display: inline-block; width: 10px; height: 3px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+.gapbar { position: relative; height: 22px; border-radius: 4px; background: var(--good); overflow: hidden; }
+.gapbar i { position: absolute; top: 0; bottom: 0; background: var(--page); min-width: 2px; box-shadow: inset 0 0 0 1px var(--axis); }
+h3.gh { font-size: 13px; margin: 0 0 6px; }
 button.pt { font-size: 12px; padding: 1px 8px; margin-top: 3px; }
 tr.pts > td { background: var(--page); } tr.pts table { width: auto; min-width: 60%; }
 details.data { font-size: 12px; margin-top: 4px; color: var(--ink2); }
@@ -245,6 +248,17 @@ footer { color: var(--ink2); font-size: 12px; margin-top: 16px; }
     <div class="row" style="margin-bottom:6px"><span id="problemNote" class="muted"></span><span class="spacer"></span>
       <input type="search" id="problemFilter" placeholder="filter series / status / chunk" aria-label="filter problems"></div>
     <div class="scroll"><table id="problemTable"></table></div>
+  </section>
+
+  <section id="gapSec" class="hidden">
+    <h2>Gaps in the InfluxDB data <span class="hint" id="gapHint"></span></h2>
+    <div class="gapbar" id="gapBar" role="img"></div>
+    <div class="row muted" id="gapAxis" style="font-size:12px;justify-content:space-between;margin-bottom:10px"></div>
+    <div class="two">
+      <div><h3 class="gh">No data at all <span class="muted" id="gapAllHint"></span></h3><div class="scroll" style="max-height:340px"><table id="gapAll"></table></div></div>
+      <div><h3 class="gh">Single series, longer than usual for them <span class="muted" id="gapOneHint"></span></h3><div class="scroll" style="max-height:340px"><table id="gapOne"></table></div></div>
+    </div>
+    <p class="muted" style="font-size:12px;margin:10px 0 0">For information: these gaps are in InfluxDB and therefore in VictoriaMetrics, too. A pause counts if it is at least 5 minutes long, more than 10 times the usual interval, and not a habit of the series (nights of an inverter are not listed). <a id="gapCsv" target="_blank" rel="noopener">gaps.csv</a> has all of them.</p>
   </section>
 
   <section id="sumSec" class="hidden">
@@ -555,7 +569,7 @@ function render(d) {
   $("banners").innerHTML = b;
 
   renderOverview(d); renderCurrent(d); renderCharts(d); renderChunks(d); renderCheck(d);
-  renderSummary(d); renderResources(d); renderConfig(cfg); renderLog(d);
+  renderGaps(d); renderSummary(d); renderResources(d); renderConfig(cfg); renderLog(d);
   $("foot").textContent = `times: ${Intl.DateTimeFormat().resolvedOptions().timeZone || "browser time"}, data windows: UTC · schema ${d.schema ?? "?"} · history step ${d.history_step_s ? fmtDur(d.history_step_s) : "–"}`;
 }
 
@@ -574,10 +588,11 @@ function spaceTile(d, sz) {
   const left = d.finished_unix ? 0 : Math.max(0, (p.est_bytes_total || 0) - (p.est_bytes_done || 0));
   const need = left * (sz ? sz.size_vm / sz.size_influx : 1);
   const share = need / Math.max(1, now.free);
-  const cls = share > 0.9 ? "bad" : share > 0.6 ? "warn" : "";
+  // the size in InfluxDB is far too high as an estimate: no alarm before the ratio is measured
+  const cls = !sz ? "" : share > 0.9 ? "bad" : share > 0.6 ? "warn" : "";
   const word = cls === "bad" ? '<b style="color:var(--bad-ink)">✗ may not fit:</b> ' : cls === "warn" ? "<b>▲ getting tight:</b> " : "";
   return tile("Free space", fmtBytes(now.free), left
-    ? `${word}still needed: ${sz ? "about" : "at most about"} ${fmtBytes(need)} (${pct(share)} of the free space)` : "on the disk of VictoriaMetrics' data folder", left ? share : null, cls);
+    ? (sz ? `${word}still needed: about ${fmtBytes(need)} (${pct(share)} of the free space)` : `still needed: less than ${fmtBytes(need)}, measured with the first chunk`) : "on the disk of VictoriaMetrics' data folder", left && sz ? share : null, cls);
 }
 function renderOverview(d) {
   const p = d.progress || {}, t = d.totals || {}, r = d.rates || {};
@@ -777,6 +792,13 @@ $("problemTable").addEventListener("click", (e) => {
   openPts.has(k) ? openPts.delete(k) : openPts.add(k);
   renderCheck(last || {});
 });
+// a series that differs, linked to the first differing hour in vmui (or its whole range)
+function linkSeries(p, d) {
+  const m = (p.differs_in || "").split(" (")[0].split(" .. "), ms = (s) => Date.parse(s);
+  const a = ms(m[0]) || ms(p.first_expected) || ms(p.first_vm), b = ms(m[1]) || ms(p.last_expected) || ms(p.last_vm);
+  const u = a && b ? vmui(d, p.series, a, b) : "";
+  return u ? `<a href="${esc(u)}" target="_blank" rel="noopener" title="open in VictoriaMetrics (vmui)">${esc(p.series)}</a>` : esc(p.series);
+}
 function renderCheck(d) {
   const c = d.check || {}, tot = c.total || {};
   const n = Object.values(tot).reduce((a, b) => a + b, 0);
@@ -786,13 +808,44 @@ function renderCheck(d) {
   const q = $("problemFilter").value.toLowerCase();
   $("problemNote").textContent = probs.length ? `series that did not match${c.problems_more ? ` (first ${probs.length}; ${fmtInt(c.problems_more)} more in the CSV report)` : ""}` : (n ? "every checked series matches" : "");
   const rows = probs.filter((p) => !q || `${p.series} ${p.status} ${p.chunk}`.toLowerCase().includes(q)).map((p) =>
-    `<tr><td class="mono">${esc(p.chunk)}</td><td><b style="color:var(--bad-ink)">${esc(p.status)}</b></td><td class="mono">${esc(p.series)}</td>
+    `<tr><td class="mono">${esc(p.chunk)}</td><td><b style="color:var(--bad-ink)">${esc(p.status)}</b></td><td class="mono">${linkSeries(p, d)}</td>
      <td class="n">${esc(p.count_expected)}</td><td class="n">${esc(p.count_vm)}</td><td class="n">${esc(p.sum_expected)}</td><td class="n">${esc(p.sum_vm)}</td>
      <td class="mono muted">${esc(p.first_expected)} / ${esc(p.first_vm)}</td><td class="mono muted">${esc(p.last_expected)} / ${esc(p.last_vm)}</td><td class="mono muted">${esc(p.differs_in)}${p.points_total ? `<br><button type="button" class="pt" data-pt="${esc(p.chunk + "|" + p.series)}">${openPts.has(p.chunk + "|" + p.series) ? "hide" : "show"} ${fmtInt(p.points_total)} point${p.points_total > 1 ? "s" : ""}</button>` : ""}</td></tr>${p.points_total && openPts.has(p.chunk + "|" + p.series) ? pointRows(p) : ""}`).join("");
   $("problemTable").innerHTML = probs.length ? `<tr><th>chunk</th><th>status</th><th>series</th><th class="n">count exp.</th><th class="n">count VM</th><th class="n">sum exp.</th><th class="n">sum VM</th><th>first exp. / VM</th><th>last exp. / VM</th><th>differs in (UTC)</th></tr>` + rows : "";
 }
 $("problemFilter").oninput = () => renderCheck(last || {});
 
+// Link to a series in VictoriaMetrics' own page, around [from, to] (ms). Works if the browser reaches
+// the same address as i2vm. The key is `name{a="b"}`; the name may hold characters that are only
+// allowed as a value, so it goes into the braces.
+function vmui(d, key, from, to) {
+  const url = ((d.config || {}).target || {}).vm_url, i = key.indexOf("{");
+  if (!url || i < 0) return "";
+  const q = (s) => '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+  const sel = `{__name__=${q(key.slice(0, i))}${key.length > i + 2 ? "," + key.slice(i + 1, -1) : ""}}`;
+  const len = Math.max(to - from, 1.8e6), end = new Date(to + len).toISOString().slice(0, 19);
+  const p = new URLSearchParams({ "g0.expr": sel, "g0.range_input": Math.ceil(3 * len / 6e4) + "m", "g0.end_input": end, "g0.relative_time": "none", "g0.tab": "0" });
+  return `${url.replace(/\/+$/, "")}/vmui/#/?${p}`;
+}
+function renderGaps(d) {
+  const g = d.gaps || {}, all = g.all || [], one = g.single || [];
+  $("gapSec").classList.toggle("hidden", !g.from);
+  if (!g.from) return;
+  const t = (ms) => new Date(ms).toISOString().slice(0, 16).replace("T", " "), span = Math.max(1, g.to - g.from);
+  $("gapHint").textContent = `${fmtInt(g.series)} series in ${fmtInt(g.chunks)} chunk${g.chunks > 1 ? "s" : ""} so far · times in UTC`;
+  $("gapBar").setAttribute("aria-label", `data from ${t(g.from)} to ${t(g.to)} with ${all.length} gaps`);
+  $("gapBar").innerHTML = all.map((x) => `<i style="left:${(x.from - g.from) / span * 100}%;width:${(x.to - x.from) / span * 100}%" title="${t(x.from)} – ${t(x.to)}: ${fmtDur((x.to - x.from) / 1000)} without data"></i>`).join("");
+  $("gapAxis").innerHTML = `<span>${t(g.from).slice(0, 10)}</span><span>green: data · empty: nothing at all was written (${(g.without_ms / span * 100).toFixed(g.without_ms / span < .01 ? 2 : 1)} % of the time)</span><span>${t(g.to).slice(0, 10)}</span>`;
+  $("gapAllHint").textContent = all.length ? `(${fmtInt(all.length)})` : "";
+  $("gapAll").innerHTML = all.length ? `<tr><th>from</th><th>to</th><th class="n">duration</th></tr>` + all.map((x) =>
+    `<tr><td class="mono">${t(x.from)}</td><td class="mono">${t(x.to)}</td><td class="n">${fmtDur((x.to - x.from) / 1000)}</td></tr>`).join("") : `<tr><td class="muted">none – something was written all the time</td></tr>`;
+  $("gapOneHint").textContent = g.single_total ? `(${fmtInt(g.single_total)}${g.single_total > one.length ? `, the ${one.length} longest` : ""})` : "";
+  $("gapOne").innerHTML = one.length ? `<tr><th>from</th><th class="n">duration</th><th>series</th><th class="n">usually every</th></tr>` + one.map((x) => {
+    const u = vmui(d, x.examples[0], x.from, x.to), n = `<span class="mono">${esc(x.examples[0])}</span>`;
+    return `<tr><td class="mono" style="white-space:nowrap" title="to ${t(x.to)}">${t(x.from)}</td><td class="n">${fmtDur((x.to - x.from) / 1000)}</td>
+      <td title="${esc(x.examples.join("\n"))}">${u ? `<a href="${esc(u)}" target="_blank" rel="noopener" title="open in VictoriaMetrics (vmui)">${n}</a>` : n}${x.series > 1 ? ` <b>and ${fmtInt(x.series - 1)} more</b>` : ""}</td><td class="n">${x.typical < 1000 ? x.typical + " ms" : fmtDur(x.typical / 1000)}</td></tr>`; }).join("") : `<tr><td class="muted">none</td></tr>`;
+  $("gapCsv").href = "files/gaps.csv" + runQuery();
+}
 function renderSummary(d) {
   const s = d.summary || [];
   $("sumSec").classList.toggle("hidden", !s.length);

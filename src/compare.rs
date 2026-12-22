@@ -24,6 +24,7 @@ use serde::Deserialize;
 
 use crate::agg::{diff_points, verdict, Agg, Grid};
 use crate::cli::{Check, CommonArgs, CompareArgs, SourceArgs, StringFields, VmArgs};
+use crate::gaps::{Gaps, Minutes};
 use crate::http::{self, Req};
 use crate::import;
 use crate::lineproto::{self, FieldValue};
@@ -79,6 +80,8 @@ pub struct LpAgg<'a> {
     fast: bool,
     /// keep the points of these series (to show which ones differ)
     keep: HashSet<String>,
+    /// look for gaps: the minutes with data (`None` = do not look)
+    minutes: Option<Minutes>,
 }
 
 /// A new aggregate for `key`; with its points if the series is in `keep`.
@@ -158,6 +161,7 @@ impl<'a> LpAgg<'a> {
             last: None,
             fast: true,
             keep: HashSet::new(),
+            minutes: None,
         }
     }
 
@@ -204,12 +208,18 @@ impl<'a> LpAgg<'a> {
             FieldValue::Str if self.cmp.string_fields == StringFields::Zero => 0.0,
             FieldValue::Str | FieldValue::Invalid => return true,
         };
+        if let Some(m) = self.minutes.as_mut() {
+            m.mark(ts_ms);
+        }
         match self.aggs.get_mut(key) {
             Some(a) => a.add(Some(v), ts_ms),
             None => {
                 // the line that filled the cache had no usable value, so its series is new
                 self.names.insert(name.clone());
                 let mut a = new_agg(self.grid, &self.keep, key);
+                if self.minutes.is_some() {
+                    a = a.track_gaps();
+                }
                 a.add(Some(v), ts_ms);
                 self.aggs.insert(key.clone(), a);
             }
@@ -264,6 +274,9 @@ impl<'a> LpAgg<'a> {
                 FieldValue::Str if self.cmp.string_fields == StringFields::Zero => 0.0,
                 FieldValue::Str | FieldValue::Invalid => continue,
             };
+            if let Some(m) = self.minutes.as_mut() {
+                m.mark(ts_ms);
+            }
             let name = metric_name(self.cmp, &p.measurement, field, nfields);
             let key = series_key(&name, &mut labels.clone());
             if !self.names.contains(&name) {
@@ -274,6 +287,9 @@ impl<'a> LpAgg<'a> {
                 Some(a) => a.add(Some(v), ts_ms),
                 None => {
                     let mut a = new_agg(self.grid, &self.keep, &key);
+                    if self.minutes.is_some() {
+                        a = a.track_gaps();
+                    }
                     a.add(Some(v), ts_ms);
                     self.aggs.insert(key, a);
                 }
@@ -341,6 +357,8 @@ pub struct Expected {
     pub own_db: bool,
     /// unparsable lines
     pub bad: u64,
+    /// minutes with data (for the gaps)
+    pub minutes: Minutes,
     /// which source it came from (for the log)
     pub source: &'static str,
 }
@@ -356,8 +374,10 @@ pub fn expected(
     on_lines: &mut dyn FnMut(u64),
 ) -> Result<Expected> {
     let mut agg = LpAgg::new(cmp, vm_db, ms(start), ms(end) - 1);
+    agg.minutes = Some(Minutes::default());
     truth.feed(start, end, &mut agg, on_lines)?;
     Ok(Expected {
+        minutes: agg.minutes.unwrap_or_default(),
         aggs: agg.aggs,
         names: agg.names,
         own_db: agg.own_db,
@@ -517,6 +537,8 @@ pub struct Report {
     own_db: bool,
     /// chunks whose points were looked at
     looked: usize,
+    /// gaps in the InfluxDB data
+    pub gaps: Gaps,
 }
 
 /// A series that differs in `[from, to)`; `max`: its largest value.
@@ -538,7 +560,8 @@ const POINTS_FILE: usize = 1000;
 const POINTS_PAGE: usize = 50;
 
 impl Report {
-    pub fn create(common: &CommonArgs, cmp: &CompareArgs) -> Result<Report> {
+    /// `fresh`: do not continue the gaps of an earlier run (all chunks are read again).
+    pub fn create(common: &CommonArgs, cmp: &CompareArgs, fresh: bool) -> Result<Report> {
         let csv_path = cmp
             .report
             .clone()
@@ -561,6 +584,7 @@ impl Report {
             names: BTreeSet::new(),
             own_db: false,
             looked: 0,
+            gaps: Gaps::open(&common.export_dir, fresh),
         })
     }
 
@@ -723,7 +747,14 @@ impl Report {
     ) -> Result<BTreeMap<String, u64>> {
         // [start, end) in ms, inclusive upper bound = end - 1 ms
         let (lo, hi) = (ms(start), ms(end) - 1);
-        let (lp, bad) = (exp.aggs, exp.bad);
+        let (mut lp, bad) = (exp.aggs, exp.bad);
+        // gaps in InfluxDB: information only, independent of the result
+        let tracks = lp
+            .iter_mut()
+            .filter_map(|(k, a)| Some((k.clone(), *a.track.take()?)))
+            .collect();
+        self.gaps.chunk(label, &exp.minutes, tracks);
+        crate::status::set_gaps(self.gaps.for_page());
         let vmagg = aggregate_vm(vm, cmp, &exp.names, exp.own_db, lo, hi, &HashSet::new())?;
         self.bad.clear();
         (self.names, self.own_db) = (exp.names, exp.own_db);
@@ -859,6 +890,7 @@ impl Report {
         )?;
         log!("report: {}", self.csv_path.display());
         log!("        {}", html.display());
+        log!("gaps in the InfluxDB data: {}", self.gaps.summary());
         if !self.failed.is_empty() {
             log!("chunks with differences: {}", self.failed.join(", "));
             return Ok(1);
@@ -895,7 +927,7 @@ pub fn run(
     st.fill_source(src);
     let mut loc: Option<Location> = None;
     let mut native_bucket: Option<native::Bucket> = None;
-    let mut rep = Report::create(common, cmp)?;
+    let mut rep = Report::create(common, cmp, true)?;
     for label in &labels {
         let cs = st.chunk(label).clone();
         let start = timeutil::parse_stored(&cs.start, "start", label)?;

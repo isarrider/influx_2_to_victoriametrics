@@ -17,6 +17,7 @@
 //! below is that bound, summed over the points of one hour - which is why the groups are small.
 
 use crate::cli::CompareArgs;
+use crate::gaps::Track;
 
 /// Length of a fingerprint group, and how many a chunk may have at most (longer chunks than a
 /// week get longer groups, so memory stays bounded).
@@ -95,6 +96,8 @@ pub struct Agg {
     cur: usize,
     /// the points themselves; only when a difference is looked at closely ([`Agg::keep_points`])
     points: Option<Vec<(i64, f64)>>,
+    /// the intervals between the points (InfluxDB's side only, see `gaps.rs`)
+    pub track: Option<Box<Track>>,
 }
 
 impl Agg {
@@ -110,7 +113,14 @@ impl Agg {
             groups: Vec::new(),
             cur: 0,
             points: None,
+            track: None,
         }
+    }
+
+    /// Also look at the intervals between the points.
+    pub fn track_gaps(mut self) -> Agg {
+        self.track = Some(Box::default());
+        self
     }
 
     /// Also keep every point (for one hour of a few series, see `Report::points`).
@@ -132,6 +142,9 @@ impl Agg {
         self.last = Some(self.last.map_or(ts_ms, |l| l.max(ts_ms)));
         if let Some(p) = self.points.as_mut() {
             p.push((ts_ms, v.unwrap_or(f64::NAN)));
+        }
+        if let Some(t) = self.track.as_mut() {
+            t.point(ts_ms, crate::gaps::KEEP_SERIES);
         }
         let h = mix(ts_ms);
         let g = self.group(ts_ms);
