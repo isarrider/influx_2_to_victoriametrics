@@ -5,7 +5,7 @@ Migrate historical data from **InfluxDB 2.x or 1.x** to **VictoriaMetrics**, and
 `vmctl` only supports InfluxDB 1.x (through its query API), and the existing InfluxDB 2.x scripts query through Flux and rebuild the line protocol themselves, which goes wrong with string fields, escaping and series that have different tag sets. This tool reads InfluxDB's files directly instead - both versions use the same storage engine - so it works without a running InfluxDB. `migrate` works chunk by chunk (one per InfluxDB shard file by default, usually a week):
 
 1. **import**: i2vm's own decoder reads the TSM files (plus WAL and tombstones) and streams the points as line protocol straight to VictoriaMetrics' `/write`. That's the same endpoint your live writers use, so backfilled and live series get identical names and labels. No temp files, batched, with retries.
-2. **check**: for every series of the chunk, it compares the **point count, value sum, first and last timestamp** in VictoriaMetrics (`/api/v1/export`) against InfluxDB's own exporter, streamed: **`influxd inspect export-lp`** (2.x) or **`influx_inspect export`** (1.x). Because the reference is independent code, both a decoder bug and a lost import would show up. The reference is read **while the chunk is imported**, so the disk serves each block once (see [Speed](#speed)).
+2. **check**: for every series of the chunk, it reads all points back from VictoriaMetrics (`/api/v1/export`) and compares count, sum, first and last timestamp, and **for every hour a fingerprint of all timestamps and of all values** (see [What the check proves](#what-the-check-proves)) against InfluxDB's own exporter, streamed: **`influxd inspect export-lp`** (2.x) or **`influx_inspect export`** (1.x). Because the reference is independent code, both a decoder bug and a lost import would show up. The reference is read **while the chunk is imported**, so the disk serves each block once (see [Speed](#speed)).
 3. **stop**: the first chunk with differences stops the run (exit code 1). The CSV report and a static HTML page show what differs.
 
 Plus **inspect**: lists the buckets (2.x) or databases and retention policies (1.x) in a data directory with size and time range, read straight from the TSM files, so it works without a running InfluxDB.
@@ -243,7 +243,7 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 | `SKIP_SINGLE_FIELD` | `false` | VM runs with `-influxSkipSingleField` |
 | `STRING_FIELDS` | `zero` | `zero`: expect string fields as series with value 0 (VM default). `skip`: you drop them via relabeling |
 | `MATCH` | own metrics | Series selector for the VM side of the check. By default VictoriaMetrics is asked for exactly the metric names a chunk contains, with the db label from `VM_DB` (or without one), so live data and other buckets in the same VictoriaMetrics are not reported as differences |
-| `REL_TOL` | `1e-9` | Relative tolerance for comparing sums |
+| `REL_TOL` | `1.1e-12` | Relative tolerance per value; VictoriaMetrics keeps 12 significant digits. Raise it only if VictoriaMetrics runs with `-precisionBits` below 64 |
 | `NO_COMPARE` | `false` | Same as `CHECK=off` for `migrate` |
 | `EXPORT_DIR` | `/export` | The export folder: `state.json`, `status.json`, `progress.html`, the reports, `plan.csv`, `i2vm.log` (and `.lp.gz` files only with `DECODER=influxd` / `export`) |
 | `SAMPLE_HOURS` | `24` | `plan`: hours of the newest data in the window to sample |
@@ -358,17 +358,37 @@ At the end, a **summary** goes to the log and to the top of the HTML report:
 
 `compare_report.html` gives the overview: verdict, number of series per status, one row per chunk, and the differing series (up to 1000 rows). Open it in any browser; it is a plain file, no server involved.
 
-`compare_report.csv` has everything, one row per chunk and series: `chunk, status, series, export_count, vm_count, count_delta, export_sum, vm_sum, export_first, vm_first, export_last, vm_last`.
+`compare_report.csv` has everything, one row per chunk and series: `chunk, status, series, export_count, vm_count, count_delta, export_sum, vm_sum, export_first, vm_first, export_last, vm_last, differs_in`. `differs_in` is the first hour (UTC) that differs, and how many more there are.
 
 | Status | Meaning | Usual cause | Fix |
 |---|---|---|---|
-| 🟢 `OK` | Count, sum, first and last timestamp identical | – | – |
+| 🟢 `OK` | Count, sum, first and last timestamp and every hour's fingerprints match | – | – |
 | 🔴 `MISSING_IN_VM` | Series exists in the export, not in VM | Retention too short, chunk not imported, series dropped by relabeling | Check `-retentionPeriod`, run `import` again (state shows which chunks are done) |
 | 🟡 `EXTRA_IN_VM` | Series in VM but not in the export | Live data in the window (`END` too late), naming flags differ, string fields with `STRING_FIELDS=skip` | Fix `END` / naming flags |
 | 🟡 `DIFF_COUNT` (VM has more) | Duplicates | A chunk was imported twice (`FORCE`), or the window overlaps live data | Run VM with `-dedup.minScrapeInterval=1ms`, which drops samples with identical timestamps |
 | 🟡 `DIFF_COUNT` (VM has fewer) | Points merged | Several points within the same millisecond (VM stores ms, InfluxDB ns) together with dedup | Usually harmless |
 | 🔴 `DIFF_SUM` with equal count | Values changed | Should not happen, so look at the series in vmui | – |
+| 🔴 `DIFF_TIME` | Same number of points, but at least one timestamp differs; `differs_in` says in which hour | Should not happen | Compare that hour in InfluxDB and vmui |
+| 🔴 `DIFF_VALUE` | Timestamps match, but at least one value differs, or values are swapped | Should not happen. `-precisionBits` below 64 rounds values | Compare that hour in InfluxDB and vmui; with `-precisionBits` raise `REL_TOL` |
 | 🟡 `DIFF_RANGE` | First/last timestamp differ | Follows from one of the above | – |
+
+### What the check proves
+
+Both sides are read completely, point by point: InfluxDB through its own exporter (`CHECK=influxd`, code that i2vm shares nothing with), VictoriaMetrics through `/api/v1/export`. Keeping all points to compare them one by one would need too much memory on a small board, so each side reduces them, per series, to:
+
+| Compared | Strictness | Finds |
+|---|---|---|
+| Number of points | 🟢 exact | lost or duplicated points |
+| First and last timestamp | 🟢 exact (ms) | a wrong window |
+| Every hour: sum of a 64-bit hash of each timestamp | 🟢 exact (ms) | a single shifted point, one lost and another one doubled |
+| Every hour: sum of value × a weight that depends on the timestamp | 🟢 1.1e-12 per value | a single wrong value, swapped values, errors that cancel each other out |
+| Sum of all values | 🟡 same tolerance, over the whole chunk | shown in the report for orientation |
+
+**Why a tolerance at all:** VictoriaMetrics stores decimals, not doubles. Measured (v1.110, 12 kinds of data with 40 000 points each, before and after a forced merge): values with **up to 12 significant digits come back exactly**, longer ones within 1e-12 of the value. A value can lose more only if a far larger one (about a factor of 1000 or more) sits next to it in the same series: up to 1.4e-15 of the larger one.
+
+**What remains:** the tolerances of an hour's points add up. A single wrong value is found if it is off by more than about 3e-12 × the number of points in that hour, relative to the typical value: 1 part in 10⁹ with a point every 10 s, 1 in 10⁸ with one per second. Two different sets of timestamps with the same fingerprint are possible in theory (1 in 2⁶⁴). Chunks longer than about 8 days use longer groups (at most about 200 per series), which makes the value check coarser in proportion; `CHUNK=shard` with weekly shards uses hours. Extra data under a metric name that does not occur in the chunk is not looked for.
+
+`CHECK=native` compares against i2vm's own decoder: the same strictness, but a decoder bug would be on both sides.
 
 ## What VictoriaMetrics does with InfluxDB data
 
@@ -526,6 +546,12 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 * Points that exist in several TSM files (before InfluxDB compacted them) are emitted once per file. With `-dedup.minScrapeInterval=1ms`, VictoriaMetrics keeps one of them.
 * Delete entries that are still in the WAL are not applied. A delete is normally applied to the TSM files within minutes, so this only matters if you delete data and migrate right after.
 
+## Upgrading from 2.1
+
+* The check is stricter: every hour is compared by fingerprints, and the tolerance went from 1e-9 to 1.1e-12. If you set `REL_TOL` yourself, consider removing it.
+* `compare_report.csv` has one more column at the end, `differs_in`; new statuses `DIFF_TIME` and `DIFF_VALUE`.
+* Chunks checked by an older version are not checked again by `migrate`. To do that, run `compare` with the same options.
+
 ## Upgrading from 2.0
 
 * New: without a bucket on the command line, choose one or several in the page.
@@ -620,6 +646,7 @@ On every push:
   * **offline**: InfluxDB stopped, only the data directory, no API, no START, all defaults (`CHUNK=shard`, zstd) → START detected from the TSM files, one chunk per shard, every series `OK`, no zstd fallback, HTML report written
   * **guard**: `CHUNK=month` on that shard-filled folder must be refused
   * negative test: after one series is deleted in VM, `compare` must fail and report `MISSING_IN_VM`
+  * **manipulated points**: a series is deleted and written back unchanged (must be `OK`), with two values swapped (`DIFF_VALUE`), and with one timestamp moved by 1 ms (`DIFF_TIME`) - count, sum, first and last are the same each time
 
 * **End-to-end InfluxDB 1.x**: [`tests/integration_v1.sh`](tests/integration_v1.sh) runs the same image against InfluxDB `1.11-alpine`:
 
