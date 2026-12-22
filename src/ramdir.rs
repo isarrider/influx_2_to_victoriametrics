@@ -231,12 +231,23 @@ pub fn relocate_if_low() -> Result<bool> {
     Ok(true)
 }
 
+/// Copy a folder with its subfolders (one per bucket, when they were chosen in the page).
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            copy_tree(&e.path(), &to.join(e.file_name()))?;
+        } else {
+            std::fs::copy(e.path(), to.join(e.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
 fn relocate(r: &Ram) -> Result<()> {
     let files = r.base.join("files");
-    for e in std::fs::read_dir(&files)? {
-        let e = e?;
-        std::fs::copy(e.path(), r.disk.join(e.file_name()))?;
-    }
+    copy_tree(&files, &r.disk)?;
     // flip the symlink atomically, then free the RAM
     let tmp = r.base.join("export.new");
     symlink(&r.disk, &tmp)?;

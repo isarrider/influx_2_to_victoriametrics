@@ -182,6 +182,27 @@ pub struct BucketScan {
     pub keys: usize,
     pub data_bytes: u64,
     pub wal_bytes: u64,
+    /// Measurements with their number of series x fields.
+    pub measurements: std::collections::BTreeMap<String, usize>,
+}
+
+/// The measurement of a TSM key (`measurement,tag=value#!~#field`), without its escapes.
+fn measurement_of(key: &[u8]) -> String {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < key.len() {
+        match key[i] {
+            b'\\' if matches!(key.get(i + 1), Some(b',' | b' ' | b'=')) => {
+                out.push(key[i + 1]);
+                i += 1;
+            }
+            b',' => break,
+            _ if key[i..].starts_with(b"#!~#") => break,
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Scan all TSM files of one bucket (2.x) or retention policy (1.x): time range, number of
@@ -203,6 +224,10 @@ pub fn bucket_scan(data: &Path, wal: &Path, id: &str) -> BucketScan {
             Err(e) => log!("  WARN cannot read {}: {e:#}", f.display()),
         }
     }
+    let mut measurements = std::collections::BTreeMap::new();
+    for k in &keys {
+        *measurements.entry(measurement_of(k)).or_insert(0) += 1;
+    }
     BucketScan {
         id: id.to_owned(),
         min_ns: lo,
@@ -210,6 +235,7 @@ pub fn bucket_scan(data: &Path, wal: &Path, id: &str) -> BucketScan {
         keys: keys.len(),
         data_bytes: dir_size(&data),
         wal_bytes: dir_size(wal),
+        measurements,
     }
 }
 

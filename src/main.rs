@@ -32,6 +32,7 @@
 //! * [`logfile`]    - copy of the log in `<export dir>/i2vm.log`
 //! * [`live`]       - live status page `<export dir>/progress.html`
 //! * [`anysource`]  - SOURCE: data folder, backup or loose files - finds out and prepares it
+//! * [`chooser`]    - choose buckets in the status page, run them one after the other
 //! * [`location`]   - where the data lives: InfluxDB 1.x or 2.x layout
 //! * [`stop`]       - clean stop on Ctrl+C / docker stop
 //! * [`status`]     - live status of a migrate run (snapshot, samples from /proc, status.json)
@@ -56,6 +57,7 @@ macro_rules! log {
 }
 
 mod anysource;
+mod chooser;
 mod cli;
 mod compare;
 mod export;
@@ -200,8 +202,8 @@ fn run(mut command: Command) -> anyhow::Result<u8> {
         }
         Command::Serve { common, status } => serve(&common, &status),
         Command::Migrate {
-            common,
-            mut src,
+            mut common,
+            src,
             win,
             vm,
             mut cmp,
@@ -209,17 +211,70 @@ fn run(mut command: Command) -> anyhow::Result<u8> {
             status,
         } => {
             common.ensure_export_dir()?;
-            // live status: page + sampler (VM storage size polled for the growth tile)
-            status::init("migrate", Some(&common.export_dir));
+            let keep = status.status_keep && status.status_port != 0;
+            // nothing chosen: let the user choose in the page (needs a page that stays open)
+            let choose = keep && src.decoder == cli::Decoder::Native && chooser::wanted(&src)?;
+            if cmp.check != cli::Check::Off && no_compare {
+                cmp.check = cli::Check::Off;
+            }
+            if choose {
+                chooser::init(&chooser::Base {
+                    common: &common,
+                    src: &src,
+                    win: &win,
+                    vm: &vm,
+                    cmp: &cmp,
+                });
+            } else if let Some(dir) = chooser::existing_folder(&common.export_dir, &src) {
+                log!(
+                    "this bucket was migrated from the page before - using its folder {}",
+                    dir.display()
+                );
+                common.log_file = Some(
+                    common
+                        .log_path()
+                        .map_or("off".into(), |p| p.to_string_lossy().into_owned()),
+                );
+                common.export_dir = dir;
+            }
+            if !choose {
+                status::init("migrate", Some(&common.export_dir));
+            }
             let page = start_page(&status, server::Mode::Live, &common);
-            ramdir::announce();
+            // samples CPU, memory, rates; the VM storage size for the growth tile
             let vm2 = vm.clone();
             status::start_sampler(Some(Box::new(move || import::vm_storage_bytes(&vm2))));
-            let res = migrate_steps(&common, &mut src, &win, &vm, &mut cmp, no_compare);
-            if matches!(res, Ok(0)) {
-                anysource::cleanup(); // unpacked backup; kept after a stop or error, to resume
+            // one complete run
+            let mut one = |common: cli::CommonArgs,
+                           mut src: cli::SourceArgs,
+                           win: cli::WindowArgs,
+                           vm: cli::VmArgs,
+                           mut cmp: cli::CompareArgs| {
+                common.ensure_export_dir()?;
+                status::init("migrate", Some(&common.export_dir));
+                ramdir::announce();
+                let res = migrate_steps(&common, &mut src, &win, &vm, &mut cmp, no_compare);
+                if matches!(res, Ok(0)) {
+                    anysource::cleanup(); // unpacked backup; kept after a stop or error, to resume
+                }
+                finish_status(&res);
+                res
+            };
+            if choose {
+                let Some(url) = &page else {
+                    anyhow::bail!("no bucket is set (BUCKET_ID, BUCKET or DATABASE), and the page to choose one in could not be started");
+                };
+                log!("no bucket is set: open {url} and choose what to migrate (Ctrl+C / docker stop to end)");
+                let base = chooser::Base {
+                    common: &common,
+                    src: &src,
+                    win: &win,
+                    vm: &vm,
+                    cmp: &cmp,
+                };
+                return chooser::run(&base, &mut one);
             }
-            finish_status(&res);
+            let res = one(common, src, win, vm, cmp);
             // after a stop request the page ends too
             if status.status_keep && page.is_some() && !stop::requested() {
                 // log the error now, not only after the page was closed (exit code 1 either way)

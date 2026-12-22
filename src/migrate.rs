@@ -58,7 +58,7 @@ fn all_ok(stats: &Option<std::collections::BTreeMap<String, u64>>) -> bool {
 }
 
 /// `http://user:pw@host:8428` -> `http://host:8428` (for the status page).
-fn without_userinfo(url: &str) -> String {
+pub fn without_userinfo(url: &str) -> String {
     match url.split_once("://") {
         Some((scheme, rest)) => match rest
             .split('/')

@@ -1,8 +1,9 @@
-//! Read-only status web server.
+//! Status web server.
 //!
 //! Started by `migrate` (port `STATUS_PORT`, default 4444, `0` = off) and by `i2vm serve`.
 //! Plain HTTP/1.1 on std's `TcpListener`, one short-lived thread per request, no dependencies.
-//! Only GET and HEAD; nothing on the page can change the migration.
+//! Only GET and HEAD, with one exception: `POST /api/start` starts entries of the list that
+//! `migrate` offers when no bucket was set (see `chooser.rs`).
 //!
 //! | path | content |
 //! |------|---------|
@@ -11,7 +12,10 @@
 //! | `/api/log?n=500` | the last n lines of `i2vm.log` (text) |
 //! | `/files/<name>` | the reports and files of the export folder ([`FILES`]) |
 //! | `/download/i2vm-export.tar.gz` | all of them in one archive (built on request, in memory) |
+//! | `/api/choose` | the list of buckets / databases to choose from, `null` without a choice |
 //! | `/healthz` | `ok` |
+//!
+//! `?run=<key>` selects one of several runs (`/api/status`, `/files`).
 //!
 //! Live mode (inside `migrate`) answers `/api/status` from memory; folder mode (`serve`) reads
 //! `status.json` (written every 10 s by a running or finished `migrate`), or builds a minimal
@@ -54,7 +58,10 @@ pub enum Mode {
 
 struct Ctx {
     mode: Mode,
+    /// folder of the run
     dir: PathBuf,
+    /// the export folder; other runs are in its subfolders
+    top: PathBuf,
     /// path of the log file (may be outside the export folder: LOG_FILE)
     log: Option<PathBuf>,
     busy: AtomicUsize,
@@ -74,6 +81,7 @@ pub fn start(
     let ctx = Arc::new(Ctx {
         mode,
         dir: dir.to_path_buf(),
+        top: dir.to_path_buf(),
         log,
         busy: AtomicUsize::new(0),
     });
@@ -141,12 +149,18 @@ pub fn parse_request_line(line: &str) -> Option<Request> {
 fn handle(stream: &TcpStream, ctx: &Ctx) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let mut rd = BufReader::new(stream.take(16 * 1024)); // request line + headers, bounded
+    let mut rd = BufReader::new(stream.take(128 * 1024)); // the whole request, bounded
     let mut line = String::new();
     rd.read_line(&mut line)?;
-    // skip the headers (nothing in them matters for a read-only page)
+    // of the headers, only two matter, and only for the start request
+    let (mut body_len, mut ours) = (0usize, false);
     let mut h = String::new();
     while rd.read_line(&mut h)? > 2 {
+        let l = h.to_ascii_lowercase();
+        if let Some(v) = l.strip_prefix("content-length:") {
+            body_len = v.trim().parse().unwrap_or(0);
+        }
+        ours |= l.starts_with("x-i2vm:");
         h.clear();
     }
     let Some(req) = parse_request_line(&line) else {
@@ -159,16 +173,45 @@ fn handle(stream: &TcpStream, ctx: &Ctx) -> std::io::Result<()> {
         );
     };
     let head = req.method == "HEAD";
+    if req.method == "POST" && req.path == "/api/start" {
+        return start_request(stream, &mut rd, body_len, ours);
+    }
     if req.method != "GET" && !head {
         return respond(
             stream,
             "405 Method Not Allowed",
             "text/plain",
-            b"read-only: GET and HEAD only\n",
+            b"GET and HEAD only\n",
             false,
         );
     }
+    // `?run=<key>`: another run than the current one (several buckets, see chooser.rs)
+    let run = req
+        .query
+        .iter()
+        .find(|(k, _)| k == "run")
+        .map(|(_, v)| v.as_str());
+    let (view, choosing) = match ctx.view(run) {
+        Some(v) => v,
+        None => {
+            return respond(
+                stream,
+                "404 Not Found",
+                "text/plain",
+                b"no such run\n",
+                head,
+            )
+        }
+    };
+    let ctx = &view;
     match req.path.as_str() {
+        "/api/choose" => respond(
+            stream,
+            "200 OK",
+            "application/json",
+            &serde_json::to_vec(&crate::chooser::snapshot()).unwrap_or_default(),
+            head,
+        ),
         "/" | "/index.html" => respond(
             stream,
             "200 OK",
@@ -177,7 +220,7 @@ fn handle(stream: &TcpStream, ctx: &Ctx) -> std::io::Result<()> {
             head,
         ),
         "/api/status" => {
-            let v = status_json(ctx);
+            let v = status_json(ctx, choosing);
             respond(
                 stream,
                 "200 OK",
@@ -231,6 +274,127 @@ fn handle(stream: &TcpStream, ctx: &Ctx) -> std::io::Result<()> {
     }
 }
 
+/// `POST /api/start`: start the entries chosen in the page.
+///
+/// The `X-I2VM` header is not a secret: a browser only lets the page itself send it, so another
+/// web site open in the same browser cannot start anything.
+fn start_request(
+    stream: &TcpStream,
+    rd: &mut dyn Read,
+    len: usize,
+    ours: bool,
+) -> std::io::Result<()> {
+    let json = "application/json";
+    if !ours {
+        return respond(
+            stream,
+            "403 Forbidden",
+            json,
+            br#"{"error":"only the page may do this"}"#,
+            false,
+        );
+    }
+    if len > 64 * 1024 {
+        return respond(
+            stream,
+            "413 Content Too Large",
+            json,
+            br#"{"error":"request too large"}"#,
+            false,
+        );
+    }
+    let mut body = vec![0u8; len];
+    rd.read_exact(&mut body)?;
+    match crate::chooser::start(&body) {
+        Ok(n) => respond(
+            stream,
+            "200 OK",
+            json,
+            format!("{{\"queued\":{n}}}").as_bytes(),
+            false,
+        ),
+        Err(e) => {
+            let v = serde_json::json!({ "error": format!("{e:#}") });
+            respond(
+                stream,
+                "400 Bad Request",
+                json,
+                v.to_string().as_bytes(),
+                false,
+            )
+        }
+    }
+}
+
+/// Subfolders of an export folder that hold a run of their own.
+fn sub_runs(dir: &Path) -> Vec<String> {
+    crate::location::dir_names(dir)
+        .into_iter()
+        .filter(|n| dir.join(n).join("state.json").is_file())
+        .collect()
+}
+
+/// Tabs for `i2vm serve` on a folder with several runs.
+fn folder_runs(dir: &Path) -> Value {
+    let v: Vec<Value> = sub_runs(dir)
+        .into_iter()
+        .map(|key| {
+            let s: Value = std::fs::read(dir.join(&key).join("status.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            let name = s["config"]["source"]["describe"].as_str().unwrap_or(&key).to_owned();
+            serde_json::json!({ "key": key, "name": name, "phase": s["phase"].as_str().unwrap_or("unknown") })
+        })
+        .collect();
+    if v.is_empty() {
+        Value::Null
+    } else {
+        Value::Array(v)
+    }
+}
+
+impl Ctx {
+    /// The run a request is about, as its own context, and whether this process lets the
+    /// user choose. `None`: no such run. Without `run`: the current one.
+    fn view(&self, run: Option<&str>) -> Option<(Ctx, bool)> {
+        let ctx = |mode: Mode, dir: PathBuf| Ctx {
+            mode,
+            dir,
+            top: self.top.clone(),
+            log: self.log.clone(),
+            busy: AtomicUsize::new(0),
+        };
+        match self.mode {
+            Mode::Live => {
+                let choosing = !crate::chooser::runs().is_null();
+                let current = crate::status::run_dir();
+                Some(match run {
+                    None => (
+                        ctx(Mode::Live, current.unwrap_or_else(|| self.dir.clone())),
+                        choosing,
+                    ),
+                    Some(key) => {
+                        let dir = crate::chooser::dir_of(key)?;
+                        let live = current.as_ref() == Some(&dir);
+                        (
+                            ctx(if live { Mode::Live } else { Mode::Folder }, dir),
+                            choosing,
+                        )
+                    }
+                })
+            }
+            Mode::Folder => {
+                // only names from the listing, so nothing outside of the folder is reachable
+                let subs = sub_runs(&self.dir);
+                let dir = match run {
+                    Some(key) => self.dir.join(subs.iter().find(|s| *s == key)?),
+                    None if self.dir.join("state.json").is_file() => self.dir.clone(),
+                    None => subs.first().map_or(self.dir.clone(), |s| self.dir.join(s)),
+                };
+                Some((ctx(Mode::Folder, dir), false))
+            }
+        }
+    }
+}
+
 /// Path of one of the [`FILES`] (the log may live outside the export folder: LOG_FILE).
 fn file_path(ctx: &Ctx, name: &str) -> PathBuf {
     if name == "i2vm.log" {
@@ -250,8 +414,29 @@ fn bundle(ctx: &Ctx) -> Vec<u8> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    for name in FILES {
-        if let Ok(data) = std::fs::read(file_path(ctx, name)) {
+    // the files of the export folder itself, then those of every run in a subfolder
+    let mut files: Vec<(String, PathBuf)> = FILES
+        .iter()
+        .map(|n| {
+            (
+                (*n).to_owned(),
+                if *n == "i2vm.log" {
+                    file_path(ctx, n)
+                } else {
+                    ctx.top.join(n)
+                },
+            )
+        })
+        .collect();
+    for sub in sub_runs(&ctx.top) {
+        files.extend(
+            FILES
+                .iter()
+                .map(|n| (format!("{sub}/{n}"), ctx.top.join(&sub).join(n))),
+        );
+    }
+    for (name, path) in files {
+        if let Ok(data) = std::fs::read(path) {
             let _ = gz.write_all(&tar_header(
                 &format!("i2vm-export/{name}"),
                 data.len() as u64,
@@ -317,7 +502,26 @@ fn content_type(name: &str) -> &'static str {
 }
 
 /// `/api/status` in either mode.
-fn status_json(ctx: &Ctx) -> Value {
+fn status_json(ctx: &Ctx, choosing: bool) -> Value {
+    let mut v = run_json(ctx);
+    v["choosing"] = choosing.into();
+    v["runs"] = if choosing {
+        crate::chooser::runs()
+    } else {
+        folder_runs(&ctx.top)
+    };
+    // which of them this is
+    v["run"] = ctx
+        .dir
+        .file_name()
+        .filter(|_| ctx.dir != ctx.top)
+        .map(|n| n.to_string_lossy().into_owned())
+        .into();
+    v
+}
+
+/// The status of one run.
+fn run_json(ctx: &Ctx) -> Value {
     match ctx.mode {
         Mode::Live => {
             let mut v = crate::status::snapshot();
@@ -339,7 +543,8 @@ fn status_json(ctx: &Ctx) -> Value {
                     v["source"] = "status.json".into();
                     v["file_age_s"] = age.into();
                     // the log tail in the file is up to 10 s old: take the current one
-                    if let Some(p) = ctx.log.as_deref() {
+                    // (a run in a subfolder shares the log with others: keep its own lines)
+                    if let Some(p) = ctx.log.as_deref().filter(|_| ctx.dir == ctx.top) {
                         let t: Vec<Value> = tail_lines(p, 300).lines().map(Value::from).collect();
                         if !t.is_empty() {
                             v["log"] = Value::Array(t);

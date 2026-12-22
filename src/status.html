@@ -6,7 +6,7 @@
 <title>i2vm status</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23257de0'/%3E%3C/svg%3E">
 <!--
-  i2vm status page (read-only). Served by i2vm itself (migrate: STATUS_PORT, or `i2vm serve`).
+  i2vm status page. Served by i2vm itself (migrate: STATUS_PORT, or `i2vm serve`).
   Polls api/status (relative URL, so it also works behind a reverse proxy sub-path) and renders
   everything client-side. No external assets: works on a LAN without internet access.
 -->
@@ -117,6 +117,19 @@ pre.log .e { color: var(--bad-ink); font-weight: 600; } pre.log .w { color: var(
 .mono { font-family: ui-monospace, monospace; font-size: 12px; }
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 @media (max-width: 900px) { .two { grid-template-columns: 1fr; } }
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+.tabs button { display: inline-flex; align-items: center; gap: 7px; border-radius: 999px; padding: 4px 13px; }
+.tabs button[aria-selected=true] { border-color: var(--s1); box-shadow: inset 0 0 0 1px var(--s1); font-weight: 600; }
+.tabs .badge { padding: 0; background: none; }
+#chooseTable td { padding: 9px 8px; } #chooseTable input[type=checkbox] { width: 18px; height: 18px; }
+#chooseTable input[type=text] { font: inherit; font-size: 12px; color: var(--ink); background: var(--page); border: 1px solid var(--axis); border-radius: 6px; padding: 4px 7px; width: 100%; min-width: 105px; }
+#chooseTable tr.on td { background: color-mix(in srgb, var(--s1) 9%, transparent); }
+#chooseTable tr.sys { opacity: .6; }
+#chooseTable .nm { font-weight: 650; font-size: 14px; }
+.meas { color: var(--ink2); font-size: 12px; max-width: 300px; }
+.primary { background: var(--s1); color: #fff; border-color: transparent; font-weight: 650; padding: 8px 18px; font-size: 14px; }
+.primary:disabled { opacity: .45; cursor: default; }
+.err { color: var(--bad-ink); font-weight: 600; }
 footer { color: var(--ink2); font-size: 12px; margin-top: 16px; }
 .hidden { display: none !important; }
 </style>
@@ -137,6 +150,29 @@ footer { color: var(--ink2); font-size: 12px; margin-top: 16px; }
     </span>
   </header>
 
+  <nav class="tabs hidden" id="tabs" role="tablist"></nav>
+
+  <!-- choose what to migrate (only when no bucket was set, see chooser.rs) -->
+  <div id="chooseView" class="hidden">
+    <div class="banner hidden" id="chVol"><b>note</b>No volume is mounted: a run that is stopped halfway cannot be resumed. If you want that, restart the container with <span class="mono">-v &lt;name&gt;:/export</span>.</div>
+    <section>
+      <h2>Choose what to migrate <span class="hint" id="chSource"></span></h2>
+      <p class="muted" id="chTarget" style="margin:0 0 10px"></p>
+      <div style="overflow-x:auto"><table id="chooseTable"></table></div>
+      <datalist id="chDbs"></datalist>
+      <div class="row" style="margin-top:14px">
+        <button type="button" class="primary" id="chStart" disabled>Start</button>
+        <button type="button" id="chAll">select all</button>
+        <span id="chMsg" role="status"></span>
+      </div>
+      <p class="muted" style="font-size:12px;margin:14px 0 0">
+        <b>db label</b>: only if your live data in VictoriaMetrics has one, e.g. <span class="mono">home_assistant</span> – otherwise old and new data end up in different series.
+        <b>From</b> / <b>to</b> (UTC): empty = from the oldest point until now. If something already writes this data to VictoriaMetrics, set <b>to</b> to the moment it started, or those points are stored twice.
+        The selected ones run one after the other, each point is checked.</p>
+    </section>
+  </div>
+
+  <div id="runView">
   <div id="banners"></div>
   <div class="banner info" id="activityBox"><b>now</b><span id="activity" class="mono"></span></div>
 
@@ -221,7 +257,9 @@ footer { color: var(--ink2); font-size: 12px; margin-top: 16px; }
     <pre class="log" id="log"></pre>
   </section>
 
-  <footer>i2vm status page · read-only · data: <a href="api/status">api/status</a> · <span id="foot"></span></footer>
+  </div>
+
+  <footer>i2vm status page · data: <a href="api/status">api/status</a> · <span id="foot"></span></footer>
 </div>
 <div class="tip" id="tip"></div>
 
@@ -288,9 +326,14 @@ function schedule(ms) { clearTimeout(timer); timer = setTimeout(poll, ms); }
 async function poll() {
   if (paused) return;
   try {
-    const r = await fetch("api/status", { cache: "no-store" });
+    const r = await fetch("api/status" + runQuery(), { cache: "no-store" });
     if (!r.ok) throw new Error("HTTP " + r.status);
     last = await r.json(); lastOk = Date.now(); failures = 0;
+    if (last.choosing && showChoose()) {
+      const c = await fetch("api/choose", { cache: "no-store" });
+      if (!c.ok) throw new Error("HTTP " + c.status);
+      renderChoose(await c.json());
+    }
     render(last);
   } catch (e) {
     failures++;
@@ -299,7 +342,8 @@ async function poll() {
   const base = Number($("interval").value) * 1000;
   // a finished run changes no more: poll slowly
   const done = last && ["finished", "differences", "stopped", "failed"].includes(last.phase);
-  schedule(done ? Math.max(base, 15000) : base);
+  // (with several runs, the next one may start at any time)
+  schedule(done && !last.choosing ? Math.max(base, 15000) : base);
 }
 function liveText() {
   const el = $("live");
@@ -317,6 +361,106 @@ function liveText() {
 }
 setInterval(liveText, 1000);
 
+// ------------------------------------------------------------------ choose, several runs
+// view: "choose", a run's key, or null = whatever is running now
+let view = null;
+const form = {}; // key -> { on, vm_db, start, end }: what the user entered, survives re-rendering
+let chooseSig = "";
+const runQuery = () => view && view !== "choose" ? "?run=" + encodeURIComponent(view) : "";
+const showChoose = () => view === "choose" || (view === null && last && last.choosing && !(last.runs || []).length);
+function setView(v) { view = v; extraLog = null; schedule(0); }
+
+function renderTabs(d) {
+  const runs = d.runs || [];
+  $("tabs").classList.toggle("hidden", !runs.length || (!d.choosing && runs.length < 2));
+  const sel = showChoose() ? "choose" : view || d.run;
+  const btn = (key, html) => `<button type="button" role="tab" data-key="${esc(key)}" aria-selected="${sel === key}">${html}</button>`;
+  const names = { queued: "waiting", running: "running", finished: "done", differences: "differences", failed: "failed", stopped: "stopped", unknown: "" };
+  const html = (d.choosing ? btn("choose", "＋ choose") : "") + runs.map((r) => btn(r.key,
+    `<span class="badge ph-${esc(r.phase)}"><span class="dot"></span></span>${esc(r.name)} <span class="muted">${esc(names[r.phase] ?? r.phase)}</span>`)).join("");
+  if ($("tabs").innerHTML !== html) $("tabs").innerHTML = html;
+}
+$("tabs").onclick = (e) => {
+  const b = e.target.closest("button"); if (!b) return;
+  const r = ((last || {}).runs || []).find((x) => x.key === b.dataset.key);
+  if (r && r.phase === "queued") return; // nothing to show yet
+  setView(b.dataset.key);
+};
+
+function renderChoose(c) {
+  if (!c) return;
+  $("chVol").classList.toggle("hidden", !c.no_volume);
+  $("chSource").textContent = c.state === "analysing" ? "analysing the source – reading the index of every file…" : c.source || "";
+  const vm = c.vm || {};
+  $("chTarget").innerHTML = `target: <b class="mono">${esc(vm.url)}</b> ` + (vm.reachable === undefined ? "– checking…"
+    : vm.reachable ? `– reachable${vm.bytes != null ? (vm.bytes ? `, held ${fmtBytes(vm.bytes)} at the start` : ", empty at the start") : ""}${(vm.dbs || []).length ? `, db labels there: ${vm.dbs.map(esc).join(", ")}` : ""}`
+    : `<span class="err">– does not answer. Check VM_URL in your docker command.</span>`);
+  $("chDbs").innerHTML = (vm.dbs || []).map((x) => `<option value="${esc(x)}">`).join("");
+  const busy = {}; for (const r of c.runs || []) if (r.phase === "queued" || r.phase === "running") busy[r.key] = r.phase;
+  // redraw only when something changed, so typing is not disturbed
+  const sig = JSON.stringify([c.state, c.error, c.items, busy]);
+  if (sig !== chooseSig && !(document.activeElement && document.activeElement.closest && document.activeElement.closest("#chooseTable input[type=text]"))) {
+    chooseSig = sig;
+    const rows = (c.items || []).map((i) => {
+      const b = i.before, open = b && b.phase !== "finished";
+      const f = form[i.key] ??= { on: false, vm_db: (b ? b.vm_db : c.defaults.vm_db) || "", start: (open && b.start) || c.defaults.start || "", end: (open && b.end) || c.defaults.end || "" };
+      if (busy[i.key]) f.on = false;
+      const before = busy[i.key] ? `<b>${busy[i.key] === "running" ? "running" : "waiting"}</b>`
+        : !b ? `<span class="muted">–</span>`
+        : b.phase === "finished" ? `<span class="st st-ok"><i></i>✓ done</span>`
+        : `<span class="st st-partial"><i></i>${fmtInt(b.done)} of ${fmtInt(b.total)} chunks</span><br><span class="muted">start resumes it</span>`;
+      const day = (t) => t ? esc(t.slice(0, 10)) : "?";
+      const more = i.measurements_total - (i.measurements || []).length;
+      const inp = (n, ph, list) => `<input type="text" data-key="${esc(i.key)}" data-f="${n}" value="${esc(f[n])}" placeholder="${ph}" aria-label="${n} for ${esc(i.name || i.sub)}"${list ? ' list="chDbs"' : ""} spellcheck="false">`;
+      return `<tr class="${f.on ? "on" : ""} ${i.system ? "sys" : ""}" data-row="${esc(i.key)}">
+        <td><input type="checkbox" data-key="${esc(i.key)}" ${f.on ? "checked" : ""} ${busy[i.key] || c.state !== "ready" ? "disabled" : ""} aria-label="select ${esc(i.name || i.sub)}"></td>
+        <td><span class="nm">${esc(i.name || "(name unknown)")}</span>${i.system ? ' <span class="muted">InfluxDB internal</span>' : ""}<br><span class="mono muted">${esc(i.sub)}</span></td>
+        <td class="n">${fmtBytes(i.bytes)}${i.keys != null ? `<br><span class="muted">${fmtInt(i.keys)} series</span>` : ""}</td>
+        <td class="mono" style="white-space:nowrap">${day(i.first)}<br>${day(i.last)}</td>
+        <td class="meas">${(i.measurements || []).map(([m, n]) => `<span title="${fmtInt(n)} series">${esc(m)}</span>`).join(", ") || "–"}${more > 0 ? ` <i>and ${fmtInt(more)} more</i>` : ""}</td>
+        <td>${before}</td>
+        <td>${inp("vm_db", "none", true)}</td><td>${inp("start", "oldest point")}</td><td>${inp("end", "now")}</td></tr>`;
+    }).join("");
+    $("chooseTable").innerHTML = c.state === "error" ? `<tr><td class="err">${esc(c.error)}</td></tr>`
+      : rows ? `<tr><th></th><th>bucket / database</th><th class="n">size</th><th>data from / to</th><th>measurements</th><th>migrated</th><th>db label</th><th>from (UTC)</th><th>to (UTC)</th></tr>` + rows
+      : `<tr><td class="muted">${c.state === "ready" ? "nothing found in the source" : "looking…"}</td></tr>`;
+  }
+  chooseButton();
+}
+function chooseButton() {
+  const n = Object.values(form).filter((f) => f.on).length;
+  $("chStart").disabled = !n;
+  $("chStart").textContent = n > 1 ? `Start ${n} migrations` : "Start migration";
+}
+$("chooseTable").addEventListener("input", (e) => {
+  const t = e.target, f = form[t.dataset.key]; if (!f) return;
+  $("chMsg").textContent = "";
+  if (t.type === "checkbox") { f.on = t.checked; t.closest("tr").classList.toggle("on", f.on); } else f[t.dataset.f] = t.value.trim();
+  chooseButton();
+});
+$("chAll").onclick = () => {
+  for (const x of document.querySelectorAll("#chooseTable input[type=checkbox]:not(:disabled)")) {
+    if (x.closest("tr").classList.contains("sys")) continue;
+    x.checked = true; form[x.dataset.key].on = true; x.closest("tr").classList.add("on");
+  }
+  chooseButton();
+};
+$("chStart").onclick = async () => {
+  const items = Object.entries(form).filter(([, f]) => f.on).map(([key, f]) => ({ key, vm_db: f.vm_db, start: f.start, end: f.end }));
+  $("chStart").disabled = true; $("chMsg").textContent = "";
+  try {
+    const r = await fetch("api/start", { method: "POST", headers: { "Content-Type": "application/json", "X-I2VM": "1" }, body: JSON.stringify({ items }) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    for (const f of Object.values(form)) f.on = false;
+    chooseSig = "";
+    setTimeout(() => setView(null), 600); // follow the run that starts now
+  } catch (e) {
+    $("chMsg").innerHTML = `<span class="err">${esc(e.message)}</span>`;
+    chooseButton();
+  }
+};
+
 // ------------------------------------------------------------------ rendering
 function kv(el, rows) {
   el.innerHTML = rows.filter((r) => r).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("");
@@ -326,8 +470,21 @@ function statusChip(s) { const [l, ic] = STATE[s] || [s, "?"]; return `<span cla
 function render(d) {
   if (!d) return;
   liveText();
+  renderTabs(d);
+  const ch = showChoose();
+  $("chooseView").classList.toggle("hidden", !ch);
+  $("runView").classList.toggle("hidden", ch);
+  $("dlAll").classList.toggle("hidden", ch && !(d.runs || []).length);
+  if (ch) {
+    $("title").textContent = "i2vm · InfluxDB → VictoriaMetrics"; document.title = "i2vm – choose";
+    const busy = (d.runs || []).some((r) => r.phase === "running");
+    $("phase").className = "badge ph-" + (busy ? "running" : "idle"); $("phaseText").textContent = busy ? "running" : "waiting for your choice";
+    $("meta").textContent = "i2vm " + ((d.meta || {}).version || "");
+    return;
+  }
   const cfg = d.config || {}, src = cfg.source || {}, tgt = cfg.target || {};
-  const title = `${src.describe || "InfluxDB"} → ${tgt.vm_url || "VictoriaMetrics"}${tgt.vm_db ? " (db=" + tgt.vm_db + ")" : ""}`;
+  const me = (d.runs || []).find((r) => r.key === d.run && d.choosing);
+  const title = `${me ? me.name + " (" + (src.describe || "") + ")" : src.describe || "InfluxDB"} → ${tgt.vm_url || "VictoriaMetrics"}${tgt.vm_db ? " (db=" + tgt.vm_db + ")" : ""}`;
   $("title").textContent = "i2vm · " + title;
   document.title = `i2vm ${d.phase || ""} ${d.progress ? pct(d.progress.fraction) : ""} – ${src.describe || ""}`;
   const phase = d.phase || "unknown";
@@ -586,7 +743,7 @@ function renderLog(d) {
   }).join("\n");
   if ($("logFollow").checked && atBottom) pre.scrollTop = pre.scrollHeight;
   $("logHint").textContent = `${lines.length} of ${src.length} lines${extraLog ? " (last 5000 from i2vm.log)" : " (most recent)"}`;
-  $("files").innerHTML = (d.files || []).map((f) => `<a href="files/${encodeURIComponent(f)}" target="_blank" rel="noopener">${esc(f)}</a>`).join(" · ");
+  $("files").innerHTML = (d.files || []).map((f) => `<a href="files/${encodeURIComponent(f)}${runQuery()}" target="_blank" rel="noopener">${esc(f)}</a>`).join(" · ");
 }
 $("logFilter").oninput = () => renderLog(last || {});
 $("logProgress").onchange = () => renderLog(last || {});

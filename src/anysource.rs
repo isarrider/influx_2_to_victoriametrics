@@ -89,7 +89,7 @@ impl Unit {
     }
 
     /// InfluxDB's own monitoring data, not what anyone wants to migrate by default.
-    fn is_system(&self) -> bool {
+    pub fn is_system(&self) -> bool {
         self.name.starts_with('_')
     }
 
@@ -445,7 +445,7 @@ fn unpacked_len(file: &Path) -> u64 {
 }
 
 /// Pick the bucket (BUCKET_ID, BUCKET) or database (DATABASE, RETENTION_POLICY) of a backup.
-fn select(units: &[Unit], src: &SourceArgs) -> Result<Unit> {
+pub fn select(units: &[Unit], src: &SourceArgs) -> Result<Unit> {
     let hits: Vec<&Unit> = units
         .iter()
         .filter(|u| {

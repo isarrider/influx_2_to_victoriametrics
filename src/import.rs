@@ -434,6 +434,31 @@ pub fn flush(vm: &VmArgs) {
     }
 }
 
+/// For the page: storage size (if /metrics is reachable) and the values of the db label in
+/// VictoriaMetrics; `None` if it does not answer.
+pub fn target_info(vm: &VmArgs) -> Option<(Option<u64>, Vec<String>)> {
+    #[derive(serde::Deserialize)]
+    struct Values {
+        data: Vec<String>,
+    }
+    let (url, auth) = (vm.url("/api/v1/label/db/values"), vm.auth());
+    let resp = http::send(
+        &http::agent(15),
+        &Req {
+            method: "GET",
+            url: &url,
+            query: &[("start", "0")], // default: only the last days
+            headers: &[],
+            body: None,
+            auth: Some(&auth),
+            attempts: 1,
+        },
+    )
+    .ok()?;
+    let v: Values = serde_json::from_reader(resp.into_reader()).ok()?;
+    Some((vm_storage_bytes(vm), v.data))
+}
+
 /// Total on-disk size VictoriaMetrics reports (`vm_data_size_bytes` from `/metrics`: data parts
 /// and index). `None` if /metrics is not reachable (e.g. behind vmauth). Used for the summary:
 /// the difference before/after the run is the storage the migrated data needs - before

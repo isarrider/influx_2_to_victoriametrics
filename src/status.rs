@@ -212,9 +212,26 @@ pub fn init(command: &str, export_dir: Option<&Path>) {
         history_step: SAMPLE_EVERY.as_secs_f64(),
         ..Default::default()
     };
+    // a second run in the same process (buckets chosen in the page) counts from zero
+    for c in [
+        &C.chunk_lines,
+        &C.run_sent,
+        &C.check_lines,
+        &C.check_before,
+        &C.run_read,
+        &C.run_wire,
+        &C.run_raw,
+    ] {
+        c.store(0, Relaxed);
+    }
     if let Ok(mut g) = S.lock() {
         *g = Some(inner);
     }
+}
+
+/// The export folder of the current run.
+pub fn run_dir() -> Option<PathBuf> {
+    with(|s| s.export_dir.clone()).flatten()
 }
 
 /// The run's settings (without secrets), shown in the "Configuration" section.
@@ -576,19 +593,20 @@ pub fn start_sampler(vm_size: Option<Box<dyn Fn() -> Option<u64> + Send>>) {
                         });
                     }
                 }
-                let alive = with(|s| {
+                let running = with(|s| {
+                    if s.finished_unix.is_some() {
+                        return false; // keep the numbers of the finished run as they are
+                    }
                     // cumulative check lines over all chunks of the run
                     sample.check = C.check_before.load(Relaxed) + C.check_lines.load(Relaxed);
                     s.resources = resources;
                     let mut step = s.history_step;
                     push_sample(&mut s.history, &mut step, sample);
                     s.history_step = step;
-                    s.finished_unix.is_none()
+                    true
                 });
-                if alive.is_none() {
-                    return;
-                }
-                if last_file.elapsed() >= FILE_EVERY {
+                // written a last time at the end of the run; after that nothing changes
+                if running == Some(true) && last_file.elapsed() >= FILE_EVERY {
                     last_file = std::time::Instant::now();
                     write_file();
                 }
