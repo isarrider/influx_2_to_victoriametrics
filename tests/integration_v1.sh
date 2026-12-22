@@ -289,4 +289,15 @@ same_as_live loose1 "$WORK/loose"
 echo "== SOURCE: the whole 1.x data folder"
 docker run --rm -v i2vm-influx1-data:/source:ro "$IMAGE" inspect | grep -Eq "^home +autogen" || { echo "FAIL: 1.x folder as SOURCE"; exit 1; }
 
+echo "== gaps: START before the oldest point (not at midnight) and months without data must not stop the run"
+for chunk in shard month; do
+  docker run --rm --network "$NET" -v "$WORK/loose:/source:ro" -e STATUS_KEEP=false -e CHECK=native \
+    -e START=2023-10-15T07:30:00Z -e END=2024-07-01T00:00:00Z -e CHUNK=$chunk \
+    -e VM_URL=http://victoriametrics:8428 -e "VM_DB=gap_$chunk" "$IMAGE" migrate > "$WORK/gap-$chunk.log" 2>&1 \
+    || { echo "FAIL: gap run ($chunk)"; tail -20 "$WORK/gap-$chunk.log"; exit 1; }
+  grep -q "all series match" "$WORK/gap-$chunk.log" || { echo "FAIL: gap run ($chunk) does not match"; exit 1; }
+  # the last month with data was imported, not only the chunks before the first gap
+  grep -Eq "OK   2024-03[^:]*: [1-9]" "$WORK/gap-$chunk.log" || { echo "FAIL: gap run ($chunk) stopped early"; cat "$WORK/gap-$chunk.log"; exit 1; }
+done
+
 echo "== all InfluxDB 1.x integration tests passed"
