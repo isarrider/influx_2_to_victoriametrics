@@ -464,8 +464,9 @@ pub struct CompareArgs {
     /// Series selector for the VM side [default: the metric names of the chunk, with the db label]
     #[arg(long, env = "MATCH")]
     pub r#match: Option<String>,
-    /// Relative tolerance when comparing sums
-    #[arg(long, env = "REL_TOL", default_value_t = 1e-9)]
+    /// Relative tolerance per value. VictoriaMetrics keeps 12 significant digits, so the default
+    /// is just above that; raise it if VictoriaMetrics runs with -precisionBits below 64
+    #[arg(long, env = "REL_TOL", default_value_t = 1.1e-12)]
     pub rel_tol: f64,
     /// CSV report path [default: <export-dir>/compare_report.csv]
     #[arg(long, env = "REPORT")]

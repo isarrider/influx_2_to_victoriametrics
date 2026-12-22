@@ -56,6 +56,7 @@ macro_rules! log {
     }};
 }
 
+mod agg;
 mod anysource;
 mod chooser;
 mod cli;

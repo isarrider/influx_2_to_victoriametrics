@@ -698,8 +698,8 @@ function renderCheck(d) {
   const rows = probs.filter((p) => !q || `${p.series} ${p.status} ${p.chunk}`.toLowerCase().includes(q)).map((p) =>
     `<tr><td class="mono">${esc(p.chunk)}</td><td><b style="color:var(--bad-ink)">${esc(p.status)}</b></td><td class="mono">${esc(p.series)}</td>
      <td class="n">${esc(p.count_expected)}</td><td class="n">${esc(p.count_vm)}</td><td class="n">${esc(p.sum_expected)}</td><td class="n">${esc(p.sum_vm)}</td>
-     <td class="mono muted">${esc(p.first_expected)} / ${esc(p.first_vm)}</td><td class="mono muted">${esc(p.last_expected)} / ${esc(p.last_vm)}</td></tr>`).join("");
-  $("problemTable").innerHTML = probs.length ? `<tr><th>chunk</th><th>status</th><th>series</th><th class="n">count exp.</th><th class="n">count VM</th><th class="n">sum exp.</th><th class="n">sum VM</th><th>first exp. / VM</th><th>last exp. / VM</th></tr>` + rows : "";
+     <td class="mono muted">${esc(p.first_expected)} / ${esc(p.first_vm)}</td><td class="mono muted">${esc(p.last_expected)} / ${esc(p.last_vm)}</td><td class="mono muted">${esc(p.differs_in)}</td></tr>`).join("");
+  $("problemTable").innerHTML = probs.length ? `<tr><th>chunk</th><th>status</th><th>series</th><th class="n">count exp.</th><th class="n">count VM</th><th class="n">sum exp.</th><th class="n">sum VM</th><th>first exp. / VM</th><th>last exp. / VM</th><th>differs in (UTC)</th></tr>` + rows : "";
 }
 $("problemFilter").oninput = () => renderCheck(last || {});
 

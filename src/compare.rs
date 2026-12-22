@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
+use crate::agg::{verdict, Agg, Grid};
 use crate::cli::{Check, CommonArgs, CompareArgs, SourceArgs, StringFields, VmArgs};
 use crate::http::{self, Req};
 use crate::import;
@@ -33,27 +34,6 @@ use crate::source;
 use crate::state::{chunk_file, State};
 use crate::stop;
 use crate::timeutil::{self, fmt_ms, ms, ns, Time};
-
-/// Running aggregate of one series.
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct Agg {
-    pub count: u64,
-    pub sum: f64,
-    pub first: Option<i64>,
-    pub last: Option<i64>,
-}
-
-impl Agg {
-    /// Add one point. `None` / non-finite values count as a point but not into the sum.
-    fn add(&mut self, v: Option<f64>, ts_ms: i64) {
-        self.count += 1;
-        if let Some(v) = v.filter(|v| v.is_finite()) {
-            self.sum += v;
-        }
-        self.first = Some(self.first.map_or(ts_ms, |f| f.min(ts_ms)));
-        self.last = Some(self.last.map_or(ts_ms, |l| l.max(ts_ms)));
-    }
-}
 
 /// Canonical series key: `name{k1="v1",k2="v2"}` with labels sorted, so both sides match.
 pub(crate) fn series_key(name: &str, labels: &mut [(String, String)]) -> String {
@@ -81,6 +61,7 @@ pub struct LpAgg<'a> {
     vm_db: Option<&'a str>,
     lo_ms: i64,
     hi_ms: i64,
+    grid: Grid,
     pub aggs: HashMap<String, Agg>,
     /// unparsable lines
     pub bad: u64,
@@ -92,7 +73,8 @@ pub struct LpAgg<'a> {
     /// field one after another, so most lines start exactly like the previous one. Then only
     /// value and timestamp are new: `prefix` is the previous line up to and including the `=`
     /// of its (single) field, `key` the VictoriaMetrics series key computed for it.
-    last: Option<(Vec<u8>, String)>,
+    /// The last part is the metric name.
+    last: Option<(Vec<u8>, String, String)>,
     /// false = always the full parse (tests compare both)
     fast: bool,
 }
@@ -156,6 +138,7 @@ impl<'a> LpAgg<'a> {
             vm_db,
             lo_ms,
             hi_ms,
+            grid: Grid::new(lo_ms, hi_ms),
             aggs: HashMap::new(),
             bad: 0,
             names: BTreeSet::new(),
@@ -176,7 +159,7 @@ impl<'a> LpAgg<'a> {
     /// The fast path (see [`LpAgg::last`]): only when the line has one field and starts byte
     /// for byte like the previous line. Returns false to let the full parse handle the line.
     fn add_fast(&mut self, raw: &[u8]) -> bool {
-        let Some((prefix, key)) = self.last.as_ref() else {
+        let Some((prefix, key, name)) = self.last.as_ref() else {
             return false;
         };
         let line = raw.strip_suffix(b"\n").unwrap_or(raw);
@@ -210,11 +193,13 @@ impl<'a> LpAgg<'a> {
         };
         match self.aggs.get_mut(key) {
             Some(a) => a.add(Some(v), ts_ms),
-            None => self
-                .aggs
-                .entry(key.clone())
-                .or_default()
-                .add(Some(v), ts_ms),
+            None => {
+                // the line that filled the cache had no usable value, so its series is new
+                self.names.insert(name.clone());
+                let mut a = Agg::new(self.grid);
+                a.add(Some(v), ts_ms);
+                self.aggs.insert(key.clone(), a);
+            }
         }
         true
     }
@@ -254,11 +239,9 @@ impl<'a> LpAgg<'a> {
         if nfields == 1 {
             let bytes = line.as_bytes();
             if let Some((prefix, _, _)) = split_single_field(bytes) {
-                let key = series_key(
-                    &metric_name(self.cmp, &p.measurement, &p.fields[0].0, 1),
-                    &mut labels.clone(),
-                );
-                self.last = Some((prefix.to_vec(), key));
+                let name = metric_name(self.cmp, &p.measurement, &p.fields[0].0, 1);
+                let key = series_key(&name, &mut labels.clone());
+                self.last = Some((prefix.to_vec(), key, name));
             }
         }
         for (field, val) in &p.fields {
@@ -273,7 +256,11 @@ impl<'a> LpAgg<'a> {
             if !self.names.contains(&name) {
                 self.names.insert(name);
             }
-            self.aggs.entry(key).or_default().add(Some(v), ts_ms);
+            let grid = self.grid;
+            self.aggs
+                .entry(key)
+                .or_insert_with(|| Agg::new(grid))
+                .add(Some(v), ts_ms);
         }
     }
 }
@@ -452,13 +439,16 @@ fn aggregate_vm_batch(
             attempts: 5,
         },
     )?;
+    let grid = Grid::new(lo_ms, hi_ms); // the same as on the expected side
     let rd = BufReader::with_capacity(1 << 16, resp.into_reader());
     for item in serde_json::Deserializer::from_reader(rd).into_iter::<ExportLine>() {
         let line = item.context("unexpected data from /api/v1/export")?;
         let mut metric = line.metric;
         let name = metric.remove("__name__").unwrap_or_default();
         let mut labels: Vec<(String, String)> = metric.into_iter().collect();
-        let agg = aggs.entry(series_key(&name, &mut labels)).or_default();
+        let agg = aggs
+            .entry(series_key(&name, &mut labels))
+            .or_insert_with(|| Agg::new(grid));
         for (v, ts) in line.values.into_iter().zip(line.timestamps) {
             if (lo_ms..=hi_ms).contains(&ts) {
                 agg.add(v, ts);
@@ -468,38 +458,16 @@ fn aggregate_vm_batch(
     Ok(())
 }
 
-/// math.isclose(a, b, rel_tol, abs_tol=1e-9)
-fn is_close(a: f64, b: f64, rel_tol: f64) -> bool {
-    (a - b).abs() <= (rel_tol * a.abs().max(b.abs())).max(1e-9)
-}
-
-/// Compare status of one series.
-fn status(a: Option<&Agg>, b: Option<&Agg>, rel_tol: f64) -> String {
-    match (a, b) {
-        (Some(_), None) => "MISSING_IN_VM".into(),
-        (None, Some(_)) => "EXTRA_IN_VM".into(),
-        (Some(a), Some(b)) => {
-            let mut probs = Vec::new();
-            if a.count != b.count {
-                probs.push("COUNT");
-            }
-            if !is_close(a.sum, b.sum, rel_tol) {
-                probs.push("SUM");
-            }
-            if a.first != b.first || a.last != b.last {
-                probs.push("RANGE");
-            }
-            if probs.is_empty() {
-                "OK".into()
-            } else {
-                format!("DIFF_{}", probs.join("+"))
-            }
-        }
-        (None, None) => unreachable!("key comes from one of the sides"),
+/// `2024-03-05T14:00:00.000Z .. 2024-03-05T15:00:00.000Z (+2 more)`
+fn differs_in(d: Option<(i64, i64, usize)>) -> String {
+    match d {
+        None => String::new(),
+        Some((a, b, 1)) => format!("{} .. {}", fmt_ms(a), fmt_ms(b)),
+        Some((a, b, n)) => format!("{} .. {} (+{} more)", fmt_ms(a), fmt_ms(b), n - 1),
     }
 }
 
-pub const CSV_HEADER: [&str; 12] = [
+pub const CSV_HEADER: [&str; 13] = [
     "chunk",
     "status",
     "series",
@@ -512,6 +480,7 @@ pub const CSV_HEADER: [&str; 12] = [
     "vm_first",
     "export_last",
     "vm_last",
+    "differs_in",
 ];
 
 /// The compare report of one run: CSV rows, per-chunk summary, totals, then the HTML page.
@@ -607,7 +576,8 @@ impl Report {
         let opt = |v: Option<String>| v.unwrap_or_default();
         for k in keys {
             let (a, b) = (lp.get(k), vmagg.get(k));
-            let st = status(a, b, cmp.rel_tol);
+            let v = verdict(cmp, a, b);
+            let (st, wh) = (v.status, differs_in(v.differs));
             *stats.entry(st.clone()).or_default() += 1;
             if st != "OK" {
                 // the first ones for the status page (the CSV report has all)
@@ -617,12 +587,13 @@ impl Report {
                     series: k.clone(),
                     count_expected: opt(a.map(|a| a.count.to_string())),
                     count_vm: opt(b.map(|b| b.count.to_string())),
-                    sum_expected: opt(a.map(|a| format!("{:?}", a.sum))),
-                    sum_vm: opt(b.map(|b| format!("{:?}", b.sum))),
+                    sum_expected: opt(a.map(|a| format!("{:?}", a.total()))),
+                    sum_vm: opt(b.map(|b| format!("{:?}", b.total()))),
                     first_expected: opt(a.and_then(|a| a.first).map(fmt_ms)),
                     first_vm: opt(b.and_then(|b| b.first).map(fmt_ms)),
                     last_expected: opt(a.and_then(|a| a.last).map(fmt_ms)),
                     last_vm: opt(b.and_then(|b| b.last).map(fmt_ms)),
+                    differs_in: wh.clone(),
                 });
             }
             self.w.write_record([
@@ -634,12 +605,13 @@ impl Report {
                 opt(a
                     .zip(b)
                     .map(|(a, b)| (b.count as i64 - a.count as i64).to_string())),
-                opt(a.map(|a| format!("{:?}", a.sum))),
-                opt(b.map(|b| format!("{:?}", b.sum))),
+                opt(a.map(|a| format!("{:?}", a.total()))),
+                opt(b.map(|b| format!("{:?}", b.total()))),
                 opt(a.and_then(|a| a.first).map(fmt_ms)),
                 opt(b.and_then(|b| b.first).map(fmt_ms)),
                 opt(a.and_then(|a| a.last).map(fmt_ms)),
                 opt(b.and_then(|b| b.last).map(fmt_ms)),
+                wh,
             ])?;
         }
         let pts_lp: u64 = lp.values().map(|a| a.count).sum();
@@ -922,6 +894,7 @@ mod tests {
                 full.add(l);
             }
             assert_eq!(fast.bad, full.bad, "seed {seed}");
+            assert_eq!(fast.names, full.names, "seed {seed}");
             assert_eq!(fast.aggs.len(), full.aggs.len(), "seed {seed}");
             for (k, a) in &full.aggs {
                 // same additions in the same order: bit-identical sums
@@ -929,11 +902,7 @@ mod tests {
                     .aggs
                     .get(k)
                     .unwrap_or_else(|| panic!("seed {seed}: {k} missing"));
-                assert_eq!(
-                    (a.count, a.sum.to_bits(), a.first, a.last),
-                    (b.count, b.sum.to_bits(), b.first, b.last),
-                    "seed {seed}: {k}"
-                );
+                assert_eq!(a, b, "seed {seed}: {k}"); // fingerprints included
             }
             assert!(full.aggs.values().map(|a| a.count).sum::<u64>() > 100_000);
         }
@@ -1047,20 +1016,20 @@ mod tests {
     }
 
     #[test]
-    fn statuses() {
-        let a = Agg {
-            count: 2,
-            sum: 3.0,
-            first: Some(1),
-            last: Some(2),
-        };
-        let mut b = a.clone();
-        assert_eq!(status(Some(&a), Some(&b), 1e-9), "OK");
-        b.count = 4;
-        b.sum = 6.0;
-        assert_eq!(status(Some(&a), Some(&b), 1e-9), "DIFF_COUNT+SUM");
-        assert_eq!(status(Some(&a), None, 1e-9), "MISSING_IN_VM");
-        assert_eq!(status(None, Some(&a), 1e-9), "EXTRA_IN_VM");
+    fn differs_in_text() {
+        assert_eq!(differs_in(None), "");
+        assert!(differs_in(Some((0, 3_600_000, 1))).ends_with("T01:00:00.000Z"));
+        assert!(differs_in(Some((0, 3_600_000, 3))).ends_with(" (+2 more)"));
+    }
+
+    #[test]
+    fn name_is_known_when_the_first_value_was_unusable() {
+        let cmp = cmp_args(&["--string-fields", "skip"]);
+        let mut a = LpAgg::new(&cmp, None, 0, 10_000);
+        a.add(br#"m,t=a f="text" 1000000000"#);
+        assert!(a.names.is_empty());
+        a.add(b"m,t=a f=1 2000000000");
+        assert_eq!((a.aggs.len(), a.names.contains("m_f")), (1, true));
     }
 
     #[test]
@@ -1099,7 +1068,7 @@ mod tests {
         assert_eq!(bad, 1);
         let v = &aggs[r#"°C_value{db="ha",entity_id="wz"}"#];
         assert_eq!(
-            (v.count, v.sum, v.first, v.last),
+            (v.count, v.total(), v.first, v.last),
             (2, 23.0, Some(1000), Some(2000))
         );
         assert_eq!(

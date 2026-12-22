@@ -116,6 +116,8 @@ pub struct Problem {
     pub first_vm: String,
     pub last_expected: String,
     pub last_vm: String,
+    /// first hour that differs, and how many more
+    pub differs_in: String,
 }
 
 /// One sample of the sampler thread. Counters are cumulative; the page computes rates.

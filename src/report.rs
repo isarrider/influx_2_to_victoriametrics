@@ -113,7 +113,7 @@ pub fn write_html(
         .collect();
 
     // status first, then chunk, series, numbers
-    let cols = [1usize, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    let cols = [1usize, 0, 2, 12, 3, 4, 5, 6, 7, 8, 9, 10, 11];
     let diff_table = if all_ok {
         "<p>None.</p>".to_owned()
     } else {
