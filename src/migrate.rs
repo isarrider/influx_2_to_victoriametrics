@@ -38,6 +38,7 @@ use crate::live::{self, Page};
 use crate::location;
 use crate::native::Bucket;
 use crate::progress::{count, dur, eta, now_wall, opt_dur, Throttle};
+use crate::ramdir;
 use crate::state::State;
 use crate::status;
 use crate::stop;
@@ -187,7 +188,7 @@ pub fn run(
             "rel_tol": cmp.rel_tol,
             "match": cmp.match_selector(),
         },
-        "export_dir": common.export_dir,
+        "export_dir": ramdir::describe(&common.export_dir),
     }));
     status::set_phase("running", "planning the chunks");
 
@@ -404,11 +405,15 @@ pub fn run(
                         e.partial_lines = Some(skip + b.sent());
                         st.save()?;
                         log!(
-                            "{}: stopped after {} lines of the chunk - the next run continues with line {}{}",
+                            "{}: stopped after {} lines of the chunk (resume point: line {}){}",
                             c.label,
                             skip + b.sent(),
                             skip + b.sent() + 1,
-                            if flushed.is_err() { " (the last batch could not be sent)" } else { "" }
+                            if flushed.is_err() {
+                                " (the last batch could not be sent)"
+                            } else {
+                                ""
+                            }
                         );
                         return Err(err);
                     }
@@ -564,10 +569,28 @@ pub fn run(
             &page(&format!("{} done in {}", c.label, dur(chunk_took))),
         );
 
+        // no volume: if the RAM disk gets full, the files move to the container's folder
+        if ramdir::relocate_if_low()? {
+            if let Some(p) = common.log_path() {
+                crate::logfile::reopen(&p);
+            }
+            if let Some(r) = report.as_mut() {
+                r.reopen()?;
+            }
+        }
+
         // 3. stop at the first chunk with differences
         if !ok {
             stopped_at = Some(c.label.clone());
-            log!("stopping at {} - see the report; fix the cause and run again (imported chunks are not imported twice)", c.label);
+            if ramdir::no_volume() {
+                log!(
+                    "stopping at {} - see the report; {}",
+                    c.label,
+                    ramdir::resume_hint()
+                );
+            } else {
+                log!("stopping at {} - see the report; fix the cause and run again (imported chunks are not imported twice)", c.label);
+            }
             break;
         }
     }

@@ -34,6 +34,7 @@
 //! * [`location`]   - where the data lives: InfluxDB 1.x or 2.x layout
 //! * [`stop`]       - clean stop on Ctrl+C / docker stop
 //! * [`status`]     - live status of a migrate run (snapshot, samples from /proc, status.json)
+//! * [`ramdir`]     - files in RAM when no volume is mounted
 //! * [`server`]     - read-only status web server (STATUS_PORT, `i2vm serve`)
 //! * [`inspect`]    - the `inspect` command
 //! * [`export`]     - the `export` command
@@ -68,6 +69,7 @@ mod migrate;
 mod native;
 mod plan;
 mod progress;
+mod ramdir;
 mod report;
 mod server;
 mod source;
@@ -90,11 +92,13 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn main() -> ExitCode {
     let cli = Cli::parse();
     stop::install();
-    match run(cli.command) {
+    let res = run(cli.command);
+    ramdir::cleanup();
+    match res {
         Ok(code) => ExitCode::from(code),
         // stop requested: state.json says how far it got; run the same command again to resume
         Err(e) if e.downcast_ref::<stop::Stopped>().is_some() => {
-            log!("stopped - run the same command again to resume");
+            log!("stopped - {}", ramdir::resume_hint());
             ExitCode::from(130)
         }
         Err(e) => {
@@ -107,8 +111,25 @@ fn main() -> ExitCode {
 
 /// Dispatch one command. Returns the process exit code:
 /// 0 = success, 1 = compare found differences (errors are returned as `Err`).
-fn run(command: Command) -> anyhow::Result<u8> {
+fn run(mut command: Command) -> anyhow::Result<u8> {
     let name = command.name();
+    // migrate without a volume: keep the files in RAM (before the log file is opened). The
+    // file-based 1.0 flow writes the whole data as files, so it stays on disk.
+    if let Command::Migrate {
+        common,
+        src,
+        win,
+        status,
+        ..
+    } = &mut command
+    {
+        let native = src.decoder == cli::Decoder::Native;
+        ramdir::choose(
+            common,
+            native && status.status_keep && status.status_port != 0,
+            win.force,
+        )?;
+    }
     // `serve` only reads the folder: it does not append to its log file
     let writes_log = !matches!(command, Command::Serve { .. });
     if let Some(common) = command.common().filter(|_| writes_log) {
@@ -172,11 +193,13 @@ fn run(command: Command) -> anyhow::Result<u8> {
             // live status: page + sampler (VM storage size polled for the growth tile)
             status::init("migrate", Some(&common.export_dir));
             let page = start_page(&status, server::Mode::Live, &common);
+            ramdir::announce();
             let vm2 = vm.clone();
             status::start_sampler(Some(Box::new(move || import::vm_storage_bytes(&vm2))));
             let res = migrate_steps(&common, &mut src, &win, &vm, &mut cmp, no_compare);
             finish_status(&res);
-            if status.status_keep && page.is_some() {
+            // after a stop request the page ends too
+            if status.status_keep && page.is_some() && !stop::requested() {
                 // log the error now, not only after the page was closed (exit code 1 either way)
                 let res = match res {
                     Err(e) if e.downcast_ref::<stop::Stopped>().is_none() => {
@@ -242,7 +265,7 @@ fn finish_status(res: &anyhow::Result<u8>) {
         ),
         Err(e) if e.downcast_ref::<stop::Stopped>().is_some() => status::set_phase(
             "stopped",
-            "stopped on request - run the same command again to resume",
+            &format!("stopped on request - {}", ramdir::resume_hint()),
         ),
         Err(e) => {
             status::set_error(&format!("{e:#}"));

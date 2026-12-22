@@ -37,6 +37,17 @@ pub fn init(path: &Path, header: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Open the log file again after its folder moved (see `ramdir`); a no-op with `LOG_FILE=off`.
+pub fn reopen(path: &Path) {
+    if let Ok(mut g) = FILE.lock() {
+        if g.is_some() {
+            if let Ok(f) = OpenOptions::new().create(true).append(true).open(path) {
+                *g = Some(f);
+            }
+        }
+    }
+}
+
 /// Append one log line (no-op before `init` or with `LOG_FILE=off`).
 pub fn write(line: &str) {
     if let Ok(mut t) = TAIL.lock() {

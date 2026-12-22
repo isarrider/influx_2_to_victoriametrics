@@ -145,6 +145,7 @@ struct Shared {
 
 impl Shared {
     fn confirm(&self, lines: u64, raw: u64, wire: u64) {
+        crate::ramdir::mark_imported();
         self.sent.fetch_add(lines, Ordering::Relaxed);
         self.raw.fetch_add(raw, Ordering::Relaxed);
         self.wire.fetch_add(wire, Ordering::Relaxed);

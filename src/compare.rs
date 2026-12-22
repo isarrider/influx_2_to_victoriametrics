@@ -483,8 +483,17 @@ impl Report {
         })
     }
 
-    /// Compare one chunk: expected data from `truth`, actual data from VictoriaMetrics.
-    /// Writes the rows, logs one line and returns the per-status counts.
+    /// Go on writing after the export folder moved (see `ramdir`).
+    pub fn reopen(&mut self) -> Result<()> {
+        self.w.flush()?;
+        let f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.csv_path)
+            .with_context(|| format!("cannot reopen {}", self.csv_path.display()))?;
+        self.w = csv::Writer::from_writer(f);
+        Ok(())
+    }
+
     /// Compare one chunk: expected data from `truth`, actual data from VictoriaMetrics.
     #[allow(clippy::too_many_arguments)]
     pub fn chunk(
