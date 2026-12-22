@@ -18,6 +18,21 @@ Everything runs in one Docker image based on the official `influxdb:2-alpine` im
 
 ## Quick start
 
+Mount the InfluxDB data, say where VictoriaMetrics is, and choose the rest in the browser:
+
+```bash
+docker run --rm -it -p 4444:4444 \
+  -v influxdb2-data:/var/lib/influxdb2:ro \
+  -v i2vm-export:/export \
+  -e VM_URL=http://victoriametrics:8428 \
+  ghcr.io/isarrider/influx_2_victoriametrics:latest
+# open http://<host>:4444/
+```
+
+i2vm looks through the data and lists every bucket (1.x: database and retention policy) with its name, size, time range and measurements. Tick what you want, set the **db label** and the time range if needed, and press **Start**. See [Choosing in the page](#choosing-in-the-page).
+
+If you prefer to give everything on the command line, e.g. for a script, set `BUCKET_ID` or `DATABASE`; then it starts at once:
+
 ```bash
 docker run --rm --network <your-docker-network> \
   -v influxdb2-data:/var/lib/influxdb2:ro \
@@ -57,7 +72,7 @@ Suggested settings for the largest bucket:
   START=2024-01-01T00:00:00Z   (also detected automatically when START is empty)
 ```
 
-* Names (`NAME`) only show with `INFLUX_URL` + `INFLUX_TOKEN`. Offline, the largest bucket is almost always yours; the system buckets `_monitoring` and `_tasks` are small or have no data directory at all.
+* Names (`NAME`) come from `influxd.bolt` in the same volume, or from the API with `INFLUX_URL` + `INFLUX_TOKEN`. If you mount only the `engine` folder, they are missing; the largest bucket is almost always yours.
 * `FIRST`/`LAST` are read from the index of every `.tsm` file (no data blocks, so it's fast even for large buckets). Data still only in the WAL (written in the last minutes before InfluxDB stopped) is not included; the export itself does include it.
 * Then run `migrate` with `BUCKET_ID=…` and without `INFLUX_URL`/`INFLUX_TOKEN`. START is detected from the TSM files the same way.
 * If the directory has a different layout, point `ENGINE_PATH` directly at the `engine` folder.
@@ -227,7 +242,7 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 | `SKIP_MEASUREMENT` | `false` | VM runs with `-influxSkipMeasurement` |
 | `SKIP_SINGLE_FIELD` | `false` | VM runs with `-influxSkipSingleField` |
 | `STRING_FIELDS` | `zero` | `zero`: expect string fields as series with value 0 (VM default). `skip`: you drop them via relabeling |
-| `MATCH` | `{db="<VM_DB>"}` | Series selector for the VM side |
+| `MATCH` | own metrics | Series selector for the VM side of the check. By default VictoriaMetrics is asked for exactly the metric names a chunk contains, with the db label from `VM_DB` (or without one), so live data and other buckets in the same VictoriaMetrics are not reported as differences |
 | `REL_TOL` | `1e-9` | Relative tolerance for comparing sums |
 | `NO_COMPARE` | `false` | Same as `CHECK=off` for `migrate` |
 | `EXPORT_DIR` | `/export` | The export folder: `state.json`, `status.json`, `progress.html`, the reports, `plan.csv`, `i2vm.log` (and `.lp.gz` files only with `DECODER=influxd` / `export`) |
@@ -284,7 +299,7 @@ It updates itself every second (adjustable on the page; i2vm samples once a seco
 
 Details:
 
-* **Read-only**: only GET and HEAD; nothing on the page can change the migration. Only the files listed above are downloadable. Bind it to one interface with `STATUS_BIND` (e.g. `127.0.0.1` behind a reverse proxy; relative URLs, so a sub-path works), or switch it off with `STATUS_PORT=0`. There is no login: series names and paths are visible to whoever reaches the port.
+* **What it can do**: show, download, and start entries of the list when no bucket was set ([details](#choosing-in-the-page)). It cannot stop or change a running migration. Only the files listed above are downloadable. Bind it to one interface with `STATUS_BIND` (e.g. `127.0.0.1` behind a reverse proxy; relative URLs, so a sub-path works), or switch it off with `STATUS_PORT=0`. There is no login: series names and paths are visible to whoever reaches the port.
 * **The page stays after the run** (`STATUS_KEEP=true`, the default) until Ctrl+C / `docker stop`; the exit code is still that of the run (0 all OK, 1 differences or error, 130 stopped during the run). For scripts and cron jobs set `STATUS_KEEP=false`.
 * **Do I need the export volume?** Only to be able to resume, or to keep the files:
 
@@ -308,6 +323,17 @@ Details:
 * If the port is taken, the migration runs anyway and logs a note.
 
 `progress.html` (a static page in the export folder, reloading every 15 s) is still written, for setups that only have the folder. Without a browser, `tail -f /path/to/export/i2vm.log` shows the same progress lines.
+
+### Choosing in the page
+
+Without `BUCKET_ID`, `BUCKET` or `DATABASE`, `migrate` does not know what to do, so it opens the page with a list and waits:
+
+* **Names without a token**: bucket names are read from `influxd.bolt`, InfluxDB's metadata file, which is in the same volume. If it is missing, the measurements usually tell which bucket is which.
+* **Several at once**: the ticked ones run one after the other, and you can add more while one is running. Each gets a tab. If one fails or has differences, the others still run.
+* **db label, from, to** are set per bucket. `VM_DB`, `START` and `END` from the command line are the defaults. The page shows which db labels VictoriaMetrics already has.
+* **Resume**: each bucket has its own folder in the export folder (`/export/<bucket id>`). Start the container again, and the list shows how far each one got, with the settings you used; Start continues exactly there. If you set `BUCKET_ID` later instead, i2vm finds that folder too.
+* **Who may start?** There is no login. Whoever can open the page can start what is in the list, but nothing else: the target (`VM_URL`) and all paths come only from the `docker run` command, so the data cannot be sent anywhere else. `STATUS_BIND=127.0.0.1` limits the page to the machine itself.
+* It needs a page that stays open: with `STATUS_KEEP=false` or `STATUS_PORT=0`, a missing bucket is an error as before. Loose files and backups with a single bucket start right away, because there is nothing to choose.
 
 ### Log file
 
@@ -498,6 +524,12 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 * Points that exist in several TSM files (before InfluxDB compacted them) are emitted once per file. With `-dedup.minScrapeInterval=1ms`, VictoriaMetrics keeps one of them.
 * Delete entries that are still in the WAL are not applied. A delete is normally applied to the TSM files within minutes, so this only matters if you delete data and migrate right after.
 
+## Upgrading from 2.0
+
+* New: without a bucket on the command line, choose one or several in the page.
+* The check no longer reports other data in the same VictoriaMetrics as `EXTRA_IN_VM`; a `MATCH` you set for that is not needed any more.
+* `inspect` shows bucket names without the API.
+
 ## Upgrading from 1.9
 
 * **Fixed: 1.8 and 1.9 could stop after the first chunk and still say "all series match".** It happened when the first chunk had no data, which with `CHUNK=shard` is the case for almost every bucket (START is midnight, the oldest point is later that day), and with calendar chunks for a month without data. If your report shows `0 / 0` series and `1 of … chunks done`, nothing is broken in your data: run it again.
@@ -570,6 +602,7 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 On every push:
 
 * **`SOURCE`** (both end-to-end tests): real backups made by InfluxDB 1.11 (portable and legacy), 2.7 and 2 (gzip and uncompressed), and a flat folder of loose TSM files with tombstones. The export from each, with our decoder and with `influxd`, must hold **exactly the points of the live data**; complete migrations from them must match too.
+* **Choosing in the page**: started without a bucket, the list must have the right name (from `influxd.bolt`), time range and measurements; a start is refused without the page's header and for anything not in the list; stopped halfway, a new container must show the progress and resume; `BUCKET_ID` afterwards must not import anything again; unlabelled data must match next to labelled data.
 * **Gaps**: START before the oldest point and months without data must not stop a run.
 * **Rust job**: `cargo fmt --check`, `cargo clippy -D warnings` and the unit tests (the check's fast path against the full parse on 200 000 random lines (escapes, strings, several fields, comments, CRLF), shard chunk boundaries and labels, upload with and without the sender thread against a mock VM incl. an upload error mid-run with an exact confirmed count, read-ahead range merging and window, status web server incl. refused paths and methods, /proc parsing, history downsampling, all TSM codecs incl. CRC check, tombstone versions, WAL incl. a partial last entry, Go float formatting, line-protocol parser and escaping, chunk boundaries, TSM index reader incl. truncated files, compare naming and statuses, state.json compatibility with 0.x, report formatting).
 * **End-to-end**: [`tests/integration.sh`](tests/integration.sh) builds the Docker image and runs it against InfluxDB `2.7-alpine` and `2-alpine`:
