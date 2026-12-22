@@ -179,7 +179,8 @@ for _ in $(seq 90); do
   sleep 2
 done
 [ "$phase" = finished ] || { echo "FAIL: status page never reported finished (last: $phase)"; docker logs i2vm-status | tail -20; exit 1; }
-curl -fsS http://127.0.0.1:18080/ | grep -q '<title>i2vm status</title>' || { echo "FAIL: no status page"; exit 1; }
+curl -fsS http://127.0.0.1:18080/ > "$WORK/page.html"
+grep -q '<title>i2vm status</title>' "$WORK/page.html" || { echo "FAIL: no status page"; exit 1; }
 curl -fsS http://127.0.0.1:18080/api/status > "$WORK/status-live.json"
 python3 - "$WORK/status-live.json" <<'PY'
 import json, sys
@@ -202,7 +203,8 @@ need(d["resources"]["processes"][0]["role"] == "i2vm", "no process data")
 need("compare_report.csv" in d["files"], f"files: {d['files']}")
 print("live status OK:", d["totals"]["sent"], "lines,", len(d["history"]), "samples")
 PY
-curl -fsS http://127.0.0.1:18080/files/compare_report.csv | head -1 | grep -q '^chunk,' || { echo "FAIL: report download"; exit 1; }
+curl -fsS http://127.0.0.1:18080/files/compare_report.csv > "$WORK/page.csv"
+grep -q '^chunk,' "$WORK/page.csv" || { echo "FAIL: report download"; exit 1; }
 [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/files/../state.json)" = 404 ] || { echo "FAIL: path escape"; exit 1; }
 [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18080/api/status)" = 405 ] || { echo "FAIL: POST allowed"; exit 1; }
 curl -fsS -o "$WORK/bundle.tar.gz" http://127.0.0.1:18080/download/i2vm-export.tar.gz
@@ -253,7 +255,8 @@ docker stop -t 20 i2vm-ram >/dev/null
 docker start i2vm-ram >/dev/null
 rc=$(docker wait i2vm-ram)
 [ "$rc" = 1 ] || { echo "FAIL: restarted container was not refused (exit $rc)"; exit 1; }
-docker logs i2vm-ram 2>&1 | tail -1 | grep -q "already imported data and was restarted" || { echo "FAIL: no restart message"; exit 1; }
+docker logs i2vm-ram > "$WORK/ram.log" 2>&1
+grep -q "already imported data and was restarted" "$WORK/ram.log" || { echo "FAIL: no restart message"; exit 1; }
 docker rm -f i2vm-ram >/dev/null
 
 echo "== no volume and a full RAM disk: the files move to the container's folder between two chunks"
@@ -262,7 +265,7 @@ docker run -d --name i2vm-ram --network "$NET" -p 127.0.0.1:18082:4444 \
   -e DATABASE=home -e RETENTION_POLICY=autogen -e END=2024-04-01T00:00:00Z \
   -e VM_URL=http://victoriametrics:8428 -e VM_DB=ram2 -e CHECK=native "$IMAGE" migrate >/dev/null
 for _ in $(seq 60); do
-  curl -fsS http://127.0.0.1:18082/api/status 2>/dev/null | grep -q '"phase":"finished"' && break
+  curl -fsS http://127.0.0.1:18082/api/status > "$WORK/ram2.json" 2>/dev/null && grep -q '"phase":"finished"' "$WORK/ram2.json" && break
   sleep 1
 done
 docker exec i2vm-ram ls -A /export | tee "$WORK/moved.txt"
