@@ -252,7 +252,15 @@ Details:
 
 * **Read-only**: only GET and HEAD; nothing on the page can change the migration. Only the files listed above are downloadable. Bind it to one interface with `STATUS_BIND` (e.g. `127.0.0.1` behind a reverse proxy; relative URLs, so a sub-path works), or switch it off with `STATUS_PORT=0`. There is no login: series names and paths are visible to whoever reaches the port.
 * **The page stays after the run** (`STATUS_KEEP=true`, the default) until Ctrl+C / `docker stop`; the exit code is still that of the run (0 all OK, 1 differences or error, 130 stopped during the run). For scripts and cron jobs set `STATUS_KEEP=false`.
-* **Do I still need the export volume?** For one run straight through: no. Without `-v …:/export` the folder lives inside the container (the image declares no volume, so nothing is left behind), and with the page staying open you download everything with ⬇ before pressing Ctrl+C. **Mount a volume** (`-v i2vm-vbus-all:/export`) if you may stop and resume (the resume point lives in `state.json`), want `i2vm.log` across runs, or want `serve` later: with `--rm`, the container's own folder is gone when it ends.
+* **Do I need the export volume?** Only to be able to resume, or to keep the files:
+
+  | You start with | Files are kept | Resume after a stop | Reports and log |
+  |---|---|---|---|
+  | `-v <name>:/export` | in the volume | 🟢 yes, same command again | stay in the volume, `serve` works later |
+  | no volume | in RAM (`/dev/shm`), nothing on the SD card except a tiny marker file | 🔴 no: start over with an empty VictoriaMetrics | ⬇ download from the page before stopping |
+  | no volume, `STATUS_KEEP=false` or `STATUS_PORT=0` | in the container (there is no page to download from) | 🔴 no | `docker cp`, if you did not use `--rm` |
+
+  i2vm detects this by itself and says so at the start (log and page). If the RAM disk gets tight (Docker gives a container 64 MB), the files move to the container's folder between two chunks. A container *without* a volume that already imported something and is started again (`docker start`, a restart policy) refuses to run: its state is gone, and importing again would store every point twice. `export` and `DECODER=influxd` write the full data as files and never use RAM. For long runs, use the volume: a power cut then costs one chunk, not everything.
 * **`i2vm serve`** shows the page for an export folder - a run in another container, or a finished one. It reads `status.json`, which `migrate` writes every 10 s and at the end, and changes nothing in the folder:
 
   ```bash
@@ -271,7 +279,7 @@ Details:
 
 Everything logged also goes to **`i2vm.log` in the export folder**, appended with a timestamp per line and a separator line per run, so the history survives `docker run --rm`. `LOG_FILE=/path/x.log` puts it elsewhere, `LOG_FILE=off` disables it.
 
-Times are wall-clock in the container's time zone. For local time, pass `-e TZ=Europe/Berlin -v /etc/localtime:/etc/localtime:ro`; otherwise UTC. Every chunk's start, end, import and check time is also stored in `state.json` and shown in the HTML report.
+Times carry their UTC offset (`2026-12-22 01:42:00+01:00`), and the **status page shows them in your browser's time zone**, so no time settings are needed. In the log file and `docker logs` they are UTC; for local time there, add `-v /etc/localtime:/etc/localtime:ro`. The migrated data is always UTC, and so are the data windows (START, END, chunk boundaries). Every chunk's start, end, import and check time is also stored in `state.json` and shown in the HTML report.
 
 At the end, a **summary** goes to the log and to the top of the HTML report:
 
@@ -456,6 +464,12 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 * Points that exist in several TSM files (before InfluxDB compacted them) are emitted once per file. With `-dedup.minScrapeInterval=1ms`, VictoriaMetrics keeps one of them.
 * Delete entries that are still in the WAL are not applied. A delete is normally applied to the TSM files within minutes, so this only matters if you delete data and migrate right after.
 
+## Upgrading from 1.8
+
+* The check is several times faster (see [Speed](#speed)); nothing to set.
+* **Without a volume, `migrate` keeps its files in RAM** and a restarted container refuses to import a second time. With `-v <name>:/export` nothing changes.
+* Timestamps in the log and `state.json` now carry their UTC offset; the status page shows browser time. `-e TZ=…` and the `/etc/localtime` mount are no longer needed.
+
 ## Upgrading from 1.7
 
 * **`CHUNK=shard` is the new default** (one chunk per InfluxDB shard file). An export folder of an earlier run used `month` (or what you set): i2vm refuses to mix them, so either continue that folder with `-e CHUNK=month`, or start with a fresh folder (and a VictoriaMetrics without that data).
@@ -539,6 +553,7 @@ On every push:
   * `compare` must work from `state.json` alone; **offline** with InfluxDB stopped, the sequential native check, `PIPELINE=false` and `READ_AHEAD=0` → every series `OK`
   * **status page**: `migrate` with the defaults (port 4444, `STATUS_KEEP=true`, `CHUNK=shard`) and the port published; one chunk per shard; `api/status` must report `finished`, every chunk `OK`, totals, configuration, summary, samples and process data; the page, the report download and the `.tar.gz` bundle (state, status, reports, log) must work, `../` and POST must be refused; `docker stop` must end it with exit code 0, and `status.json` must say `finished`
   * **`i2vm serve`** on the finished folder mounted read-only must serve the same run from `status.json`
+  * **no volume**: the page must say the files are in RAM and offer them for download, the container folder must hold only the marker, and the restarted container must refuse to import again; with a (simulated) full RAM disk the files must move and the report must stay complete
 * The 2.x test also runs the parallel check (it's the default).
 
 The image is published only when all of them pass.
