@@ -218,6 +218,7 @@ pub fn run(
             "match": cmp.match_selector(),
         },
         "names": crate::mapping::describe(&cmp.rules()),
+        "rules": cmp.rules(),
         "export_dir": ramdir::describe(&common.export_dir),
     }));
     status::set_phase("running", "planning the chunks");

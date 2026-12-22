@@ -381,6 +381,32 @@ impl Bucket {
         *self.counts.lock().unwrap()
     }
 
+    /// The last point in `[lo, hi]`, WAL included (ns). Not exact for TSM files (deleted points
+    /// count), but never too early.
+    pub fn last_point(&self, lo: i64, hi: i64) -> Result<Option<i64>> {
+        let (tsm, wal) = self.list()?;
+        let mut last = tsm
+            .iter()
+            .filter_map(|(_, r)| *r)
+            .filter(|(a, b)| *b >= lo && *a <= hi)
+            .map(|(_, b)| b.min(hi))
+            .max();
+        let mut line = Vec::new();
+        for path in wal {
+            let Ok(f) = File::open(&path) else { continue };
+            stream_wal(f, lo, hi, &mut line, &mut |l| {
+                // the timestamp is what follows the last space
+                let l = l.trim_ascii_end();
+                let ts = l.rsplit(|c| *c == b' ').next().unwrap_or(b"");
+                let ts = std::str::from_utf8(ts).ok().and_then(|t| t.parse().ok());
+                last = last.max(ts);
+                Ok(())
+            })
+            .with_context(|| format!("reading {}", path.display()))?;
+        }
+        Ok(last)
+    }
+
     /// One line per series and field with data in `[lo, hi]` (value 0, timestamp 1 ms), from the
     /// index of the TSM files alone: which series a chunk has, not their points. What is only in
     /// the WAL so far is left out.

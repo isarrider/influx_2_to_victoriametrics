@@ -32,6 +32,8 @@ use crate::timeutil::{self, chunks, floor_day, ns, ns_to_time, rfc3339, Time};
 ///
 /// START, if not given: 1st the TSM files (offline, works on a plain directory copy),
 /// 2nd the InfluxDB 2.x API (also sees data that is still only in the WAL).
+///
+/// The end is END (default: now), but not later than the last point.
 pub fn window(src: &SourceArgs, win: &WindowArgs, bucket: &Bucket) -> Result<(Time, Time)> {
     let mut start = win.start().map(timeutil::parse_time).transpose()?;
     if start.is_none() {
@@ -67,6 +69,16 @@ pub fn window(src: &SourceArgs, win: &WindowArgs, bucket: &Bucket) -> Result<(Ti
             rfc3339(end),
             rfc3339(start)
         );
+    }
+    // Not further than the data: what VictoriaMetrics has after the last point of InfluxDB comes
+    // from somebody else. With an old database whose series are continued by live data, the check
+    // would otherwise count the live points as surplus.
+    if let Some(last) = bucket.last_point(ns(start), ns(end) - 1)? {
+        let after = ns_to_time(last) + chrono::Duration::seconds(1);
+        if after < end {
+            log!("last point: {}", rfc3339(ns_to_time(last)));
+            return Ok((start, after));
+        }
     }
     Ok((start, end))
 }

@@ -5,7 +5,7 @@
 //! Only GET and HEAD, with three exceptions: `POST /api/start` starts entries of the list that
 //! `migrate` offers when no bucket was set (see `chooser.rs`), and `POST /api/stop` stops the
 //! current run cleanly (see `stop.rs`), and `POST /api/speed` slows it down or pauses it
-//! (see `speed.rs`).
+//! (see `speed.rs`). `POST /api/names` changes nothing, its question is just too long for a URL.
 //!
 //! | path | content |
 //! |------|---------|
@@ -51,7 +51,10 @@ pub const FILES: &[&str] = &[
 ];
 
 /// The only requests that change something ([`post_request`]).
-const POSTS: &[&str] = &["/api/start", "/api/stop", "/api/speed"];
+const POSTS: &[&str] = &["/api/start", "/api/stop", "/api/speed", "/api/names"];
+
+/// Longest body of such a request (rules for some thousand series).
+const MAX_BODY: usize = 1024 * 1024;
 
 /// Concurrent requests served at most (a browser needs 1-2; this keeps a scanner harmless).
 const MAX_CONN: usize = 16;
@@ -158,7 +161,7 @@ pub fn parse_request_line(line: &str) -> Option<Request> {
 fn handle(stream: &TcpStream, ctx: &Ctx) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let mut rd = BufReader::new(stream.take(128 * 1024)); // the whole request, bounded
+    let mut rd = BufReader::new(stream.take(MAX_BODY as u64 + 64 * 1024)); // the whole request, bounded
     let mut line = String::new();
     rd.read_line(&mut line)?;
     // of the headers, only two matter, and only for the POST requests
@@ -304,7 +307,7 @@ fn post_request(
             false,
         );
     }
-    if len > 64 * 1024 {
+    if len > MAX_BODY {
         return respond(
             stream,
             "413 Content Too Large",
@@ -315,6 +318,16 @@ fn post_request(
     }
     let mut body = vec![0u8; len];
     rd.read_exact(&mut body)?;
+    if path == "/api/names" {
+        let (code, v) = match crate::chooser::names(&body) {
+            Ok(v) => ("200 OK", v),
+            Err(e) => (
+                "400 Bad Request",
+                serde_json::json!({ "error": format!("{e:#}") }),
+            ),
+        };
+        return respond(stream, code, json, v.to_string().as_bytes(), false);
+    }
     if path == "/api/speed" {
         // `{"percent": 0..100}`, 0 = pause
         let v: Value = serde_json::from_slice(&body).unwrap_or_default();

@@ -12,7 +12,7 @@
 //! 3. That list is not exact in time (its index works in days, or not at all for long ranges),
 //!    so for series on both lists the first point inside the range is looked for.
 //!
-//! Live data that starts where the import ends is therefore no reason to complain, and neither
+//! Live data that starts where the import ends (or where the data in InfluxDB ends) is therefore no reason to complain, and neither
 //! are other series that merely share a metric name.
 
 use std::collections::BTreeMap;

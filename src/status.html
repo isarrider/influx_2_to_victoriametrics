@@ -138,6 +138,11 @@ pre.log .e { color: var(--bad-ink); font-weight: 600; } pre.log .w { color: var(
 #chooseTable tr.on td { background: color-mix(in srgb, var(--s1) 9%, transparent); }
 #chooseTable tr.sys { opacity: .6; }
 #chooseTable .nm { font-weight: 650; font-size: 14px; }
+#nmTable input[type=text] { font: 12px ui-monospace, monospace; color: var(--ink); background: var(--page); border: 1px solid var(--axis); border-radius: 6px; padding: 5px 8px; width: 100%; min-width: 260px; }
+#nmTable input[type=checkbox] { width: 16px; height: 16px; }
+#nmTable tr.off td { opacity: .5; } #nmTable tr.one td { background: var(--page); border-bottom-color: transparent; }
+#nmTable .pv { font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; } #nmTable .joins { color: var(--good-ink); font-weight: 600; }
+#nmTable .ex { font: 11px ui-monospace, monospace; padding: 1px 7px; margin: 3px 4px 0 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
 .meas { color: var(--ink2); font-size: 12px; max-width: 300px; }
 .primary { background: var(--s1); color: #fff; border-color: transparent; font-weight: 650; padding: 8px 18px; font-size: 14px; }
 .primary:disabled { opacity: .45; cursor: default; }
@@ -197,10 +202,27 @@ footer { color: var(--ink2); font-size: 12px; margin-top: 16px; }
       </div>
       <p class="muted" style="font-size:12px;margin:14px 0 0">
         <b>db label</b>: only if your live data in VictoriaMetrics has one, e.g. <span class="mono">home_assistant</span> – otherwise old and new data end up in different series.
-        <b>From</b> / <b>to</b> (UTC): empty = from the oldest point until now. If something already writes this data to VictoriaMetrics, set <b>to</b> to the moment it started, or those points are stored twice.
+        <b>From</b> / <b>to</b> (UTC): empty = from the oldest to the last point. If something already writes the same data to VictoriaMetrics, set <b>to</b> to the moment it started, or those points are stored twice.
+        <b>Choose &amp; rename</b>: leave out what you do not need, and give old series the name they have today, so both become one line.
         The selected ones run one after the other, each point is checked.</p>
     </section>
   </div>
+
+  <!-- choose and rename series of one bucket (see names.rs) -->
+  <section id="nmSec" class="hidden">
+    <h2><span id="nmTitle"></span> <span class="hint" id="nmHint"></span></h2>
+    <div class="row" style="margin-bottom:10px">
+      <input type="search" id="nmFilter" placeholder="filter" aria-label="filter names" style="min-width:220px">
+      <button type="button" id="nmAll">tick all</button><button type="button" id="nmNone">untick all</button>
+      <button type="button" id="nmText" title="VictoriaMetrics has no text values: they would be stored as 0">untick text values</button>
+      <span class="spacer"></span><button type="button" id="nmClose">done</button>
+    </div>
+    <div id="nmMsg" role="status" style="margin-bottom:8px"></div>
+    <div class="scroll" style="max-height:640px"><table id="nmTable"></table></div>
+    <datalist id="nmNames"></datalist>
+    <p class="muted" style="font-size:12px;margin:12px 0 0"><b>New name</b>: empty = as VictoriaMetrics calls it by itself. <span class="mono">W_value</span> changes only the name, <span class="mono">W_value{entity_id="meter"}</span> name and labels.
+      <span class="mono">$id</span> is the old value of the label <span class="mono">id</span>. To continue a series that is already in VictoriaMetrics, name and all labels (with the db label) must be the same – then it says so in green. Filter, size and ticks work on names, <b>series</b> opens the single ones.</p>
+  </section>
 
   <div id="runView">
   <div id="banners"></div>
@@ -444,7 +466,8 @@ function renderChoose(c) {
     chooseSig = sig;
     const rows = (c.items || []).map((i) => {
       const b = i.before, open = b && b.phase !== "finished";
-      const f = form[i.key] ??= { on: false, vm_db: (b ? b.vm_db : c.defaults.vm_db) || "", start: (open && b.start) || c.defaults.start || "", end: (open && b.end) || c.defaults.end || "" };
+      const f = form[i.key] ??= { on: false, vm_db: (b ? b.vm_db : c.defaults.vm_db) || "", start: (open && b.start) || c.defaults.start || "", end: (open && b.end) || c.defaults.end || "",
+        rules: (b && b.rules) || c.defaults.rules || {}, locked: !!open && (b.done > 0 || b.phase === "stopped"), db_label: c.defaults.db_label || "db", label: i.name || i.sub };
       if (busy[i.key]) f.on = false;
       const before = busy[i.key] ? `<b>${busy[i.key] === "running" ? "running" : "waiting"}</b>`
         : !b ? `<span class="muted">–</span>`
@@ -458,9 +481,9 @@ function renderChoose(c) {
         <td><span class="nm">${esc(i.name || "(name unknown)")}</span>${i.system ? ' <span class="muted">InfluxDB internal</span>' : ""}<br><span class="mono muted">${esc(i.sub)}</span></td>
         <td class="n">${fmtBytes(i.bytes)}${i.keys != null ? `<br><span class="muted">${fmtInt(i.keys)} series</span>` : ""}</td>
         <td class="mono" style="white-space:nowrap">${day(i.first)}<br>${day(i.last)}</td>
-        <td class="meas">${(i.measurements || []).map(([m, n]) => `<span title="${fmtInt(n)} series">${esc(m)}</span>`).join(", ") || "–"}${more > 0 ? ` <i>and ${fmtInt(more)} more</i>` : ""}</td>
+        <td class="meas">${(i.measurements || []).map(([m, n]) => `<span title="${fmtInt(n)} series">${esc(m)}</span>`).join(", ") || "–"}${more > 0 ? ` <i>and ${fmtInt(more)} more</i>` : ""}${i.keys != null ? `<br><button type="button" class="pt" data-names="${esc(i.key)}">choose &amp; rename…</button> ${rulesText(f)}` : ""}</td>
         <td>${before}</td>
-        <td>${inp("vm_db", "none", true)}</td><td>${inp("start", "oldest point")}</td><td>${inp("end", "now")}</td></tr>`;
+        <td>${inp("vm_db", "none", true)}</td><td>${inp("start", "oldest point")}</td><td>${inp("end", "last point")}</td></tr>`;
     }).join("");
     $("chooseTable").innerHTML = c.state === "error" ? `<tr><td class="err">${esc(c.error)}</td></tr>`
       : rows ? `<tr><th></th><th>bucket / database</th><th class="n">size</th><th>data from / to</th><th>measurements</th><th>migrated</th><th>db label</th><th>from (UTC)</th><th>to (UTC)</th></tr>` + rows
@@ -479,6 +502,118 @@ $("chooseTable").addEventListener("input", (e) => {
   if (t.type === "checkbox") { f.on = t.checked; t.closest("tr").classList.toggle("on", f.on); } else f[t.dataset.f] = t.value.trim();
   chooseButton();
 });
+
+// ---- choosing and renaming the series of one bucket
+let nm = null; // { key, d: answer of the server, open: Set of expanded names }
+let nmTimer = null, nmSeq = 0;
+const rulesOf = (f) => ({ exclude: (f.rules.exclude || []), rename: (f.rules.rename || []).filter(([, b]) => b.trim()) });
+function rulesText(f) {
+  const r = rulesOf(f), t = [];
+  if (r.exclude.length) t.push(`${r.exclude.length} left out`);
+  if (r.rename.length) t.push(`${r.rename.length} renamed`);
+  return t.length ? `<b>${t.join(", ")}</b>` : "";
+}
+$("chooseTable").addEventListener("click", (e) => {
+  const k = e.target.dataset && e.target.dataset.names; if (!k) return;
+  nm = { key: k, d: null, open: new Set() };
+  $("nmTable").innerHTML = ""; $("nmFilter").value = ""; $("nmMsg").innerHTML = '<span class="muted">reading the index of the files…</span>';
+  $("nmTitle").textContent = "Choose and rename: " + form[k].label; $("nmHint").textContent = "";
+  $("nmSec").classList.remove("hidden"); $("nmSec").scrollIntoView({ behavior: "smooth", block: "start" });
+  loadNames(true);
+});
+$("nmClose").onclick = () => { nm = null; $("nmSec").classList.add("hidden"); chooseSig = ""; schedule(0); $("chooseView").scrollIntoView({ behavior: "smooth" }); };
+async function loadNames(all) {
+  if (!nm) return;
+  const me = ++nmSeq, key = nm.key, f = form[key];
+  try {
+    const r = await fetch("api/names", { method: "POST", headers: { "Content-Type": "application/json", "X-I2VM": "1" }, body: JSON.stringify({ key, vm_db: f.vm_db, ...rulesOf(f) }) });
+    const j = await r.json();
+    if (me !== nmSeq || !nm) return; // a newer question is on its way
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    nm.d = j;
+    // patterns (from EXCLUDE) become the names they stand for, so every tick can be changed
+    if (all) { f.rules.exclude = j.metrics.filter((m) => !m.to).map((m) => m.name); $("nmNames").innerHTML = j.vm_names.map((n) => `<option value="${esc(n)}">`).join(""); }
+    $("nmMsg").innerHTML = (f.locked ? '<div class="muted">This one was started already and continues with these settings. To change them, empty VictoriaMetrics and use a new container or export folder.</div>' : "")
+      + Object.entries(j.merged).slice(0, 5).map(([n, o]) => `<div>▲ <b>${o.length} series become one</b>, <span class="mono">${esc(n)}</span>: ${esc(o.join(", "))}. Fine if they follow each other in time.</div>`).join("");
+    if (all) drawNames(); else updateNames();
+  } catch (e) { if (me === nmSeq) $("nmMsg").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
+const askNames = () => { clearTimeout(nmTimer); nmTimer = setTimeout(() => loadNames(false), 350); };
+const newName = (f, old) => ((f.rules.rename || []).find(([a]) => a === old) || [, ""])[1];
+function setName(f, old, to) {
+  const r = f.rules.rename ??= [], i = r.findIndex(([a]) => a === old);
+  if (i >= 0) r.splice(i, 1);
+  if (to.trim()) r.push([old, to]);
+}
+function preview(to, joins, n) {
+  if (!to) return "not imported";
+  return (joins ? `<span class="joins">✓ continues ${n > 1 ? `${fmtInt(joins)} of ${fmtInt(n)} series` : "the series"} already there</span> · ` : "") + `<span class="muted">becomes</span> <span class="mono">${esc(to.replace(/\{\}$/, ""))}</span>`;
+}
+function examples(m) {
+  if (!m.to || !m.there.length || m.joins === m.series) return "";
+  return `<div class="muted" style="margin-top:3px">already in VictoriaMetrics, click to use:</div>` + m.there.map((x) => `<button type="button" class="ex" data-ex="${esc(x)}">${esc(x)}</button>`).join("");
+}
+function drawNames() {
+  const f = form[nm.key], q = $("nmFilter").value.toLowerCase(), dis = f.locked ? "disabled" : "";
+  let last = null;
+  const inp = (old, ph, list) => `<input type="text" data-old="${esc(old)}" value="${esc(newName(f, old))}" placeholder="${esc(ph)}" list="${list}" spellcheck="false" aria-label="new name for ${esc(old)}" ${dis}>`;
+  $("nmTable").innerHTML = `<tr><th style="width:52px"></th><th>in InfluxDB</th><th class="n">size</th><th style="width:55%">name in VictoriaMetrics</th></tr>` + nm.d.metrics.map((m, i) => {
+    if (q && !`${m.name} ${m.measurement} ${m.field}`.toLowerCase().includes(q)) return "";
+    const head = m.measurement === last ? "" : `<tr><td><input type="checkbox" data-meas="${esc(m.measurement)}" aria-label="all of ${esc(m.measurement)}" ${dis}></td><td colspan="3"><b>${esc(m.measurement)}</b></td></tr>`;
+    last = m.measurement;
+    const open = nm.open.has(m.name);
+    return head + `<tr data-m="${i}"><td style="padding-left:22px"><input type="checkbox" data-name="${esc(m.name)}" aria-label="import ${esc(m.name)}" ${dis}></td>
+      <td>${esc(m.field)}${m.text ? ' <span class="chip" title="stored as 0 in VictoriaMetrics">text</span>' : ""}<br><button type="button" class="pt" data-open="${esc(m.name)}">${open ? "▾" : "▸"} ${fmtInt(m.series)} series</button></td>
+      <td class="n">${fmtBytes(m.bytes)}</td><td>${inp(m.name, m.name, "nmNames")}<div class="pv"></div></td></tr>`
+      + (open ? m.list.map((s, k) => `<tr class="one" data-m="${i}" data-s="${k}"><td></td><td colspan="2" class="mono" style="overflow-wrap:anywhere">${esc(s.old)}</td><td>${inp(s.old, "as above", "nmEx" + i)}<div class="pv"></div></td></tr>`).join("")
+        + `<tr class="one"><td></td><td colspan="3"><datalist id="nmEx${i}">${m.there.map((x) => `<option value="${esc(withoutDb(x, f))}">`).join("")}</datalist>${m.series > m.list.length ? `<span class="muted">and ${fmtInt(m.series - m.list.length)} more</span>` : ""}</td></tr>` : "");
+  }).join("");
+  updateNames();
+}
+function updateNames() {
+  const f = form[nm.key], ms = nm.d.metrics, on = ms.filter((m) => m.to), all = ms.reduce((a, m) => a + m.bytes, 0);
+  $("nmHint").textContent = `${fmtInt(on.length)} of ${fmtInt(ms.length)} names, ${fmtBytes(on.reduce((a, m) => a + m.bytes, 0))} of ${fmtBytes(all)}`;
+  for (const tr of document.querySelectorAll("#nmTable tr[data-m]")) {
+    const m = ms[tr.dataset.m], s = tr.dataset.s != null ? m.list[tr.dataset.s] : null, pv = tr.querySelector(".pv");
+    tr.classList.toggle("off", !m.to);
+    pv.innerHTML = s ? preview(s.to, s.joins, 1) : preview(m.to, m.joins, m.series) + examples(m);
+    if (!s) tr.querySelector("[data-name]").checked = !!m.to;
+  }
+  for (const c of document.querySelectorAll("#nmTable [data-meas]")) {
+    const g = ms.filter((m) => m.measurement === c.dataset.meas), n = g.filter((m) => m.to).length;
+    c.checked = n > 0; c.indeterminate = n > 0 && n < g.length;
+  }
+}
+// the db label is not part of a rule: it is set for the whole bucket
+const withoutDb = (x, f) => x.replace(new RegExp(`([{,])${f.db_label}="(?:[^"\\\\]|\\\\.)*",?`), "$1").replace(/,\}$/, "}").replace(/\{\}$/, "");
+function tick(names, on) {
+  const f = form[nm.key], x = new Set(f.rules.exclude || []);
+  if (f.locked) return;
+  for (const n of names) on ? x.delete(n) : x.add(n);
+  f.rules.exclude = [...x]; askNames();
+}
+const shown = () => [...document.querySelectorAll("#nmTable [data-name]")].map((c) => c.dataset.name);
+$("nmAll").onclick = () => tick(shown(), true);
+$("nmNone").onclick = () => tick(shown(), false);
+$("nmText").onclick = () => tick(nm.d.metrics.filter((m) => m.text).map((m) => m.name), false);
+$("nmFilter").oninput = () => { if (nm && nm.d) drawNames(); };
+$("nmTable").addEventListener("input", (e) => {
+  const t = e.target, f = form[nm.key];
+  if (t.dataset.old != null) { setName(f, t.dataset.old, t.value); askNames(); }
+  if (t.dataset.name != null) tick([t.dataset.name], t.checked);
+  if (t.dataset.meas != null) tick(nm.d.metrics.filter((m) => m.measurement === t.dataset.meas).map((m) => m.name), t.checked);
+});
+$("nmTable").addEventListener("click", (e) => {
+  const t = e.target, f = form[nm.key];
+  if (t.dataset.open != null) { nm.open.has(t.dataset.open) ? nm.open.delete(t.dataset.open) : nm.open.add(t.dataset.open); drawNames(); }
+  if (t.dataset.ex != null && !f.locked) {
+    // one series: name and labels of the example; several: only its name, or they would all become one
+    const m = nm.d.metrics[t.closest("tr").dataset.m], x = withoutDb(t.dataset.ex, f), v = m.series === 1 ? x : x.replace(/\{.*$/, "");
+    const db = (t.dataset.ex.match(new RegExp(`[{,]${f.db_label}="((?:[^"\\\\]|\\\\.)*)"`)) || [])[1] || "";
+    if (db !== f.vm_db) { f.vm_db = db; chooseSig = ""; $("nmHint").textContent = `db label set to "${db}" for this bucket`; }
+    setName(f, m.name, v); t.closest("td").querySelector("input").value = v; askNames();
+  }
+});
 $("chAll").onclick = () => {
   for (const x of document.querySelectorAll("#chooseTable input[type=checkbox]:not(:disabled)")) {
     if (x.closest("tr").classList.contains("sys")) continue;
@@ -490,7 +625,7 @@ $("chStart").onclick = () => startChosen(false);
 $("chAnyway").onclick = () => startChosen(true);
 $("chCancel").onclick = () => $("chExists").classList.add("hidden");
 async function startChosen(anyway) {
-  const items = Object.entries(form).filter(([, f]) => f.on).map(([key, f]) => ({ key, vm_db: f.vm_db, start: f.start, end: f.end }));
+  const items = Object.entries(form).filter(([, f]) => f.on).map(([key, f]) => ({ key, vm_db: f.vm_db, start: f.start, end: f.end, ...rulesOf(f) }));
   $("chExists").classList.add("hidden");
   $("chStart").disabled = true; $("chMsg").innerHTML = '<span class="muted">checking whether VictoriaMetrics already has this data…</span>';
   try {
@@ -574,6 +709,7 @@ function render(d) {
   const ch = showChoose();
   $("chooseView").classList.toggle("hidden", !ch);
   $("runView").classList.toggle("hidden", ch);
+  $("nmSec").classList.toggle("hidden", !ch || !nm);
   $("dlAll").classList.toggle("hidden", ch && !(d.runs || []).length);
   if (ch) {
     $("title").textContent = "i2vm · InfluxDB → VictoriaMetrics"; document.title = "i2vm – choose";
@@ -914,7 +1050,8 @@ function flatten(o, prefix, out) {
   return out;
 }
 function renderConfig(cfg) {
-  kv($("cfgKv"), flatten(cfg, "", []).map(([k, v]) => [k, `<span class="mono">${esc(v)}</span>`]));
+  const { rules, ...shownCfg } = cfg || {}; // (names has them readable)
+  kv($("cfgKv"), flatten(shownCfg, "", []).map(([k, v]) => [k, `<span class="mono">${esc(v)}</span>`]));
 }
 
 const PROGRESS_RE = /^\S+ \S+ +\S+ (import|check) +\d/;

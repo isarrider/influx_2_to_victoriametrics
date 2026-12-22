@@ -13,9 +13,9 @@
 //!   come from the start command: whoever can open the page can start the migration that was
 //!   prepared, but cannot send the data anywhere else.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Result};
@@ -24,7 +24,8 @@ use serde_json::{json, Value};
 
 use crate::anysource::{self, Kind};
 use crate::cli::{CommonArgs, CompareArgs, InfluxVersion, SourceArgs, VmArgs, WindowArgs};
-use crate::native::Bucket;
+use crate::mapping::Rules;
+use crate::native::{Bucket, Metric};
 use crate::timeutil::{ns_to_time, rfc3339};
 use crate::{existing, export, import, influx, location, state, stop, timeutil, tsm};
 
@@ -64,6 +65,9 @@ pub struct Job {
     pub start: String,
     #[serde(default)]
     pub end: String,
+    /// what to leave out and rename (see `mapping.rs`)
+    #[serde(flatten)]
+    pub rules: Rules,
     /// import although VictoriaMetrics already holds this data (the user confirmed it)
     #[serde(skip)]
     pub anyway: bool,
@@ -99,6 +103,8 @@ struct Inner {
     runs: Vec<Run>,
     /// settings of the start command
     args: Option<Args>,
+    /// what is in the buckets looked at closely (`/api/names`)
+    inventory: HashMap<String, Arc<Vec<Metric>>>,
 }
 
 /// The settings a run starts from.
@@ -111,7 +117,7 @@ struct Args {
 }
 
 /// The settings for one entry: those of the start command plus what was entered in the page.
-fn job_args(a: &Args, it: &Item, job: &Job) -> Args {
+fn job_args(a: &Args, it: &Item, job: &Job) -> Result<Args> {
     let mut a = a.clone();
     a.cmp.report = None; // one report per run, in its folder
     if it.version == 2 {
@@ -126,7 +132,8 @@ fn job_args(a: &Args, it: &Item, job: &Job) -> Args {
     a.vm.vm_db = some(&job.vm_db);
     (a.win.start, a.win.end) = (some(&job.start), some(&job.end));
     a.win.allow_existing |= job.anyway;
-    a
+    a.cmp.set_rules(job.rules.clone())?;
+    Ok(a)
 }
 
 /// What VictoriaMetrics already holds of an entry, for the question in the page. Only for
@@ -347,6 +354,7 @@ fn progress(dir: &Path) -> Option<Value> {
     Some(json!({
         "phase": v["phase"], "done": done, "total": chunks.len(),
         "vm_db": v["config"]["target"]["vm_db"],
+        "rules": v["config"]["rules"],
         "start": v["config"]["window"]["start"], "end": v["config"]["window"]["end"],
     }))
 }
@@ -447,9 +455,9 @@ pub fn start(body: &[u8]) -> Result<Started> {
         let list = req.items.iter().filter_map(|j| {
             let it = q.items.iter().find(|i| i.key == j.key)?;
             let a = job_args(args.as_ref()?, it, j);
-            Some((a, it.clone(), item_dir(&q.dir, it)))
+            Some(a.map(|a| (a, it.clone(), item_dir(&q.dir, it))))
         });
-        Ok::<_, anyhow::Error>(list.collect::<Vec<_>>())
+        list.collect::<Result<Vec<_>>>()
     })
     .ok_or_else(nothing)??;
     // without the lock: this reads the index of the TSM files and asks VictoriaMetrics
@@ -495,6 +503,36 @@ pub fn start(body: &[u8]) -> Result<Started> {
     .unwrap_or_else(|| Err(nothing()))
 }
 
+/// `POST /api/names`: what is in an entry, and its names with the given settings.
+pub fn names(body: &[u8]) -> Result<Value> {
+    let job: Job = serde_json::from_slice(body).map_err(|e| anyhow::anyhow!("bad request: {e}"))?;
+    let (a, have) = with(|q| {
+        let it = q.items.iter().find(|i| i.key == job.key)?;
+        let a = job_args(q.args.as_ref()?, it, &job);
+        let have = q.inventory.get(&job.key).cloned();
+        Some(a.and_then(|a| {
+            if it.keys.is_none() {
+                bail!("the content of a backup is only known after it was unpacked; use EXCLUDE and RENAME in the docker command");
+            }
+            Ok((a, have))
+        }))
+    })
+    .flatten()
+    .unwrap_or_else(|| bail!("unknown entry '{}'", job.key))?;
+    let metrics = match have {
+        Some(m) => m,
+        None => {
+            // without the lock: reads the index of every TSM file
+            let mut src = a.src.clone();
+            let bucket = Bucket::open(&location::resolve(&mut src)?)?;
+            let m = Arc::new(bucket.inventory(&a.cmp)?);
+            with(|q| q.inventory.insert(job.key.clone(), Arc::clone(&m)));
+            m
+        }
+    };
+    crate::names::table(&metrics, job.rules, &a.vm, &a.cmp)
+}
+
 /// Everything a run needs, as given on the command line.
 pub struct Base<'a> {
     pub common: &'a CommonArgs,
@@ -518,7 +556,7 @@ pub fn init(b: &Base) {
                 vm: b.vm.clone(),
                 cmp: b.cmp.clone(),
             }),
-            defaults: json!({ "vm_db": text(b.vm.vm_db()), "start": text(b.win.start()), "end": text(b.win.end()) }),
+            defaults: json!({ "vm_db": text(b.vm.vm_db()), "rules": b.cmp.rules(), "db_label": b.cmp.db_label, "start": text(b.win.start()), "end": text(b.win.end()) }),
             ..Default::default()
         });
     }
@@ -560,7 +598,7 @@ pub fn run(
     one: &mut dyn FnMut(CommonArgs, SourceArgs, WindowArgs, VmArgs, CompareArgs) -> Result<u8>,
 ) -> Result<u8> {
     // exit code of the last run of each entry: a stopped one that was finished later is fine
-    let mut codes: std::collections::HashMap<String, u8> = Default::default();
+    let mut codes: HashMap<String, u8> = Default::default();
     loop {
         if stop::exit_requested() {
             return Ok(codes.values().copied().max().unwrap_or(0));
@@ -600,8 +638,10 @@ pub fn run(
             vm: b.vm.clone(),
             cmp: b.cmp.clone(),
         };
-        let Args { src, win, vm, cmp } = job_args(&base, &it, &job);
+        // (the rules were checked when the request came in)
+        let Args { src, win, vm, cmp } = job_args(&base, &it, &job)?;
         let res = one(common, src, win, vm, cmp);
+        crate::names::forget(); // VictoriaMetrics has more series now
         let (phase, code) = match &res {
             Ok(0) => ("finished", 0),
             Ok(_) => ("differences", 1),

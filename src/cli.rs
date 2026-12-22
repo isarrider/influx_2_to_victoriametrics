@@ -334,7 +334,7 @@ pub struct WindowArgs {
     /// RFC3339; empty = oldest point from the TSM files (offline), fallback: InfluxDB API
     #[arg(long, env = "START")]
     pub start: Option<String>,
-    /// RFC3339 or 'now', exclusive. Set it to the moment your writers switched to VM [default: now]
+    /// RFC3339 or 'now', exclusive. Set it to the moment your writers switched to VM [default: the last point]
     #[arg(long, env = "END")]
     pub end: Option<String>,
     /// Unit of import, check and resume: shard (one per InfluxDB shard file, usually a week), year, month, week, day

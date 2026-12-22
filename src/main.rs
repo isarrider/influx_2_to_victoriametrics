@@ -74,6 +74,7 @@ mod location;
 mod logfile;
 mod mapping;
 mod migrate;
+mod names;
 mod native;
 mod plan;
 mod progress;
