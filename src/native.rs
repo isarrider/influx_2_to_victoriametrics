@@ -203,6 +203,32 @@ impl Bucket {
         bail!("files keep changing while reading - stop InfluxDB for the migration")
     }
 
+    /// Oldest point of every shard that has TSM files (ns), with the shard id (folder name):
+    /// the boundaries of `CHUNK=shard`.
+    pub fn shard_starts(&self) -> Result<Vec<(i64, String)>> {
+        let (tsm, _) = self.list()?;
+        let mut by_shard: HashMap<PathBuf, i64> = HashMap::new();
+        for (path, range) in tsm {
+            if let (Some(dir), Some((min, _))) = (path.parent(), range) {
+                let e = by_shard.entry(dir.to_path_buf()).or_insert(min);
+                *e = (*e).min(min);
+            }
+        }
+        let mut v: Vec<(i64, String)> = by_shard
+            .into_iter()
+            .map(|(dir, min)| {
+                (
+                    min,
+                    dir.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        v.sort();
+        Ok(v)
+    }
+
     /// Overall time range of the TSM files (ns), from the cached index ranges.
     pub fn time_range(&self) -> Option<(i64, i64)> {
         let ranges = self.ranges.lock().unwrap();

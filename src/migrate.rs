@@ -41,7 +41,7 @@ use crate::progress::{count, dur, eta, now_wall, opt_dur, Throttle};
 use crate::state::State;
 use crate::status;
 use crate::stop;
-use crate::timeutil::{chunks, ns, rfc3339, Time};
+use crate::timeutil::{ns, rfc3339, Time};
 
 /// How often a progress line is written.
 const PROGRESS_EVERY: Duration = Duration::from_secs(15);
@@ -192,7 +192,8 @@ pub fn run(
     status::set_phase("running", "planning the chunks");
 
     // Plan: the chunks still to do in this run, with their estimated TSM bytes (for the ETA).
-    let all = chunks(start, end, win.chunk);
+    let all = crate::export::plan_chunks(start, end, win.chunk, &bucket)?;
+    crate::export::check_same_chunking(st, &all, start, end, win.chunk)?;
     let todo_est: Vec<u64> =
         all.iter()
             .map(|c| {

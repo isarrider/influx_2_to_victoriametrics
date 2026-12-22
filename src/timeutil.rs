@@ -97,6 +97,7 @@ pub fn floor_day(t: Time) -> Time {
 fn next_boundary(t: Time, chunk: Chunk) -> Time {
     let d = t.date_naive();
     let date = match chunk {
+        Chunk::Shard => unreachable!("CHUNK=shard is split by shard_chunks()"),
         Chunk::Year => NaiveDate::from_ymd_opt(d.year() + 1, 1, 1),
         Chunk::Month => {
             let (y, m) = if d.month() == 12 {
@@ -117,6 +118,7 @@ fn next_boundary(t: Time, chunk: Chunk) -> Time {
 /// File/state label of the chunk starting at `t`.
 fn label(t: Time, chunk: Chunk) -> String {
     let fmt = match chunk {
+        Chunk::Shard => unreachable!("CHUNK=shard is labelled by shard_chunks()"),
         Chunk::Year => "%Y",
         Chunk::Month => "%Y-%m",
         Chunk::Week | Chunk::Day => "%Y-%m-%d",
@@ -149,6 +151,42 @@ pub fn chunks(start: Time, end: Time, chunk: Chunk) -> Vec<ChunkSpan> {
     out
 }
 
+/// Split `[start, end)` at the shard starts: one chunk per InfluxDB shard.
+///
+/// `shards`: (oldest point of the shard, shard id), from the TSM files. Shard groups do not
+/// overlap in time, so `[shard start, next shard start)` holds exactly that shard's data - the
+/// first chunk begins at `start`, the last ends at `end` (newer data still only in the WAL
+/// lands there too). Label: start date and shard id, e.g. `2026-01-05_s123` (sorts by time,
+/// unique, usable as a file name).
+pub fn shard_chunks(start: Time, end: Time, shards: &[(Time, String)]) -> Vec<ChunkSpan> {
+    let mut sh: Vec<&(Time, String)> = shards.iter().collect();
+    sh.sort();
+    // the shard the window starts in (the last one starting at or before `start`)
+    let first = sh
+        .iter()
+        .rev()
+        .find(|(t, _)| *t <= start)
+        .map(|(_, id)| id.as_str());
+    let mut bounds: Vec<(Time, Option<&str>)> = vec![(start, first)];
+    for (t, id) in sh.iter().filter(|(t, _)| *t > start && *t < end) {
+        bounds.push((*t, Some(id.as_str())));
+    }
+    let mut out = Vec::new();
+    for (i, (t, id)) in bounds.iter().enumerate() {
+        let next = bounds.get(i + 1).map(|b| b.0).unwrap_or(end);
+        let date = t.format("%Y-%m-%d");
+        out.push(ChunkSpan {
+            label: match id {
+                Some(id) => format!("{date}_s{id}"),
+                None => format!("{date}_start"),
+            },
+            start: *t,
+            end: next,
+        });
+    }
+    out
+}
+
 /// Parse an RFC3339 string stored in state.json.
 pub fn parse_stored(s: &Option<String>, what: &str, label: &str) -> Result<Time> {
     let s = s
@@ -163,6 +201,49 @@ mod tests {
 
     fn t(s: &str) -> Time {
         parse_time(s).unwrap()
+    }
+
+    #[test]
+    fn shard_chunks_follow_the_shards() {
+        let shards = vec![
+            (t("2026-01-12T00:00:00Z"), "8".to_string()),
+            (t("2026-01-05T00:00:00Z"), "7".to_string()),
+            (t("2025-12-29T00:00:00Z"), "6".to_string()),
+            (t("2026-03-02T00:00:00Z"), "99".to_string()), // after END: ignored
+        ];
+        let c = shard_chunks(
+            t("2026-01-01T00:00:00Z"),
+            t("2026-02-01T00:00:00Z"),
+            &shards,
+        );
+        let got: Vec<(String, String, String)> = c
+            .iter()
+            .map(|c| (c.label.clone(), rfc3339(c.start), rfc3339(c.end)))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "2026-01-01_s6".into(),
+                    "2026-01-01T00:00:00Z".into(),
+                    "2026-01-05T00:00:00Z".into()
+                ),
+                (
+                    "2026-01-05_s7".into(),
+                    "2026-01-05T00:00:00Z".into(),
+                    "2026-01-12T00:00:00Z".into()
+                ),
+                (
+                    "2026-01-12_s8".into(),
+                    "2026-01-12T00:00:00Z".into(),
+                    "2026-02-01T00:00:00Z".into()
+                ),
+            ]
+        );
+        // no shards at all (data only in the WAL): one chunk for the whole window
+        let c = shard_chunks(t("2026-01-01T00:00:00Z"), t("2026-02-01T00:00:00Z"), &[]);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].label, "2026-01-01_start");
     }
 
     #[test]

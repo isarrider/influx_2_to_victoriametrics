@@ -71,6 +71,69 @@ pub fn window(src: &SourceArgs, win: &WindowArgs, bucket: &Bucket) -> Result<(Ti
     Ok((start, end))
 }
 
+/// The chunks of `[start, end)`: calendar units, or one per InfluxDB shard (`CHUNK=shard`).
+pub fn plan_chunks(
+    start: Time,
+    end: Time,
+    chunk: crate::cli::Chunk,
+    bucket: &Bucket,
+) -> Result<Vec<timeutil::ChunkSpan>> {
+    Ok(match chunk {
+        crate::cli::Chunk::Shard => {
+            let shards: Vec<(Time, String)> = bucket
+                .shard_starts()?
+                .into_iter()
+                .map(|(t, id)| (ns_to_time(t), id))
+                .collect();
+            timeutil::shard_chunks(start, end, &shards)
+        }
+        c => chunks(start, end, c),
+    })
+}
+
+/// Refuse an export folder that was filled with another `CHUNK`: its chunks have other labels,
+/// so they would not be recognised as done and their data would be imported a second time.
+pub fn check_same_chunking(
+    st: &State,
+    planned: &[timeutil::ChunkSpan],
+    start: Time,
+    end: Time,
+    chunk: crate::cli::Chunk,
+) -> Result<()> {
+    let labels: std::collections::HashSet<&str> =
+        planned.iter().map(|c| c.label.as_str()).collect();
+    let foreign: Vec<&String> = st
+        .chunks
+        .iter()
+        .filter(|(l, c)| {
+            (c.imported || c.exported || c.partial_lines.is_some()) && !labels.contains(l.as_str())
+        })
+        .filter(|(_, c)| {
+            // only chunks that overlap this window matter
+            let s = c
+                .start
+                .as_deref()
+                .and_then(|v| timeutil::parse_time(v).ok());
+            let e = c.end.as_deref().and_then(|v| timeutil::parse_time(v).ok());
+            matches!((s, e), (Some(s), Some(e)) if s < end && e > start)
+        })
+        .map(|(l, _)| l)
+        .collect();
+    if let Some(first) = foreign.first() {
+        let name = chunk
+            .to_possible_value()
+            .map(|v| v.get_name().to_owned())
+            .unwrap_or_default();
+        bail!(
+            "this export folder already holds chunks of another CHUNK setting (e.g. '{first}', {} in total) - \
+             CHUNK={name} would import their data a second time. Use the CHUNK of that run (labels like \
+             2026-01 = month, 2026-01-05_s123 = shard, 2026 = year, 2026-01-05 = week/day), or a new export folder.",
+            foreign.len()
+        );
+    }
+    Ok(())
+}
+
 /// Count line-protocol lines (non-empty, not a `#` comment) in a gzip file.
 pub fn count_lines(path: &std::path::Path) -> Result<u64> {
     let f = std::fs::File::open(path)?;
@@ -116,7 +179,9 @@ pub fn run(
             .map(|v| v.get_name().to_owned())
             .unwrap_or_default()
     );
-    for c in chunks(start, end, win.chunk) {
+    let planned = plan_chunks(start, end, win.chunk, &bucket)?;
+    check_same_chunking(st, &planned, start, end, win.chunk)?;
+    for c in planned {
         let path = chunk_file(&common.export_dir, &c.label);
         if st.chunk(&c.label).exported && path.exists() && !win.force {
             log!("{}: already exported, skipping", c.label);

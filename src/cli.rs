@@ -303,6 +303,9 @@ impl SourceArgs {
 /// Size of one export file / compare unit.
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chunk {
+    /// one chunk per InfluxDB shard (usually a week): every TSM file is read by exactly one
+    /// chunk, and the import and the parallel check read it at the same time
+    Shard,
     Year,
     Month,
     Week,
@@ -318,8 +321,8 @@ pub struct WindowArgs {
     /// RFC3339 or 'now', exclusive. Set it to the moment your writers switched to VM [default: now]
     #[arg(long, env = "END")]
     pub end: Option<String>,
-    /// Size of one export file / compare unit
-    #[arg(long, env = "CHUNK", value_enum, default_value = "month")]
+    /// Unit of import, check and resume: shard (one per InfluxDB shard file, usually a week), year, month, week, day
+    #[arg(long, env = "CHUNK", value_enum, default_value = "shard")]
     pub chunk: Chunk,
     /// Redo chunks that state.json marks as done (re-importing creates duplicates)
     #[arg(long, env = "FORCE")]
