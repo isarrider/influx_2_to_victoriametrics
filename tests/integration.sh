@@ -200,6 +200,49 @@ if run_i2vm compare; then
 fi
 grep -q 'MISSING_IN_VM,"state_starts' "$WORK/export/compare_report.csv" || { echo "FAIL: MISSING_IN_VM not reported"; exit 1; }
 
+echo "== negative test: manipulated points with the same count, sum, first and last"
+VMU=http://127.0.0.1:18428
+curl -fsS -G "$VMU/api/v1/export?start=1600000000" --data-urlencode 'match[]={__name__="°C_value"}' > "$WORK/orig.jsonl"
+for what in none swap shift; do
+  SEL=$(python3 - "$what" "$WORK" <<'PY'
+import json, sys
+what, work = sys.argv[1:]
+lines = [json.loads(l) for l in open(f"{work}/orig.jsonl")]
+name = lines[0]["metric"]
+# VictoriaMetrics may split a series over several lines: take one line of the first series
+o = max((l for l in lines if l["metric"] == name), key=lambda l: len(l["values"]))
+v, t = o["values"], o["timestamps"]
+i = len(v) // 2
+j = next(k for k in range(i + 1, len(v)) if v[k] != v[i])
+if what == "swap":
+    v[i], v[j] = v[j], v[i]
+if what == "shift":
+    assert t[i] + 1 < t[i + 1]
+    t[i] += 1
+with open(f"{work}/changed.jsonl", "w") as f:
+    for l in lines:
+        if l["metric"] == name:
+            f.write(json.dumps(l) + "\n")
+print("{" + ",".join(k + "=" + json.dumps(x, ensure_ascii=False) for k, x in name.items()) + "}")
+PY
+)
+  curl -fsS -X POST "$VMU/api/v1/admin/tsdb/delete_series" --data-urlencode "match[]=$SEL"
+  curl -fsS -X POST "$VMU/api/v1/import" -T "$WORK/changed.jsonl"
+  curl -fsS "$VMU/internal/force_flush"
+  sleep 1
+  run_i2vm compare > "$WORK/tamper.log" 2>&1 || true # state_starts is still missing
+  grep '°C_value' "$WORK/export/compare_report.csv" | grep -v ',OK,' > "$WORK/tamper.csv" || true
+  case $what in
+    none) want=0 pat='' ;; # deleted and written back unchanged: no difference
+    swap) want=1 pat=',DIFF_VALUE,' ;;
+    shift) want=1 pat=',DIFF_TIME,' ;;
+  esac
+  if [ "$(wc -l < "$WORK/tamper.csv")" != "$want" ] || { [ "$want" = 1 ] && ! grep -q "$pat" "$WORK/tamper.csv"; }; then
+    echo "FAIL: $what: expected $want row(s) $pat"; cat "$WORK/tamper.csv" "$WORK/tamper.log"; exit 1
+  fi
+  echo "$what: as expected: $(cut -c1-260 "$WORK/tamper.csv")"
+done
+
 echo "== SOURCE: a real 'influx backup' and loose .tsm files must hold exactly the live data"
 . "$HERE/source_checks.sh"
 docker start i2vm-influx >/dev/null
