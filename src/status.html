@@ -74,6 +74,7 @@ section > h2 .hint { font-weight: 400; color: var(--ink2); font-size: 12px; }
 .bar { height: 8px; border-radius: 4px; background: var(--chip); overflow: hidden; margin: 6px 0 2px; }
 .bar > i { display: block; height: 100%; border-radius: 4px; background: var(--s1); transition: width .4s; }
 .bar.check > i { background: var(--s2); }
+.bar.warn > i { background: var(--serious); } .bar.bad > i { background: var(--critical); }
 .bar.big { height: 12px; border-radius: 6px; }
 .cur { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(260px, 1.2fr); gap: 16px; }
 @media (max-width: 800px) { .cur { grid-template-columns: 1fr; } }
@@ -552,12 +553,25 @@ function render(d) {
   $("foot").textContent = `times: ${Intl.DateTimeFormat().resolvedOptions().timeZone || "browser time"}, data windows: UTC · schema ${d.schema ?? "?"} · history step ${d.history_step_s ? fmtDur(d.history_step_s) : "–"}`;
 }
 
-function tile(k, v, dsc, bar) {
-  return `<div class="tile"><div class="k">${esc(k)}</div><div class="v">${v}</div>${bar != null ? `<div class="bar"><i style="width:${(bar * 100).toFixed(1)}%"></i></div>` : ""}<div class="d">${dsc || ""}</div></div>`;
+function tile(k, v, dsc, bar, cls) {
+  return `<div class="tile"><div class="k">${esc(k)}</div><div class="v">${v}</div>${bar != null ? `<div class="bar ${cls || ""}"><i style="width:${(Math.min(1, bar) * 100).toFixed(1)}%"></i></div>` : ""}<div class="d">${dsc || ""}</div></div>`;
 }
 function sizeWord(x) {
   const q = x.size_influx / x.size_vm;
   return q >= 1 ? q.toFixed(1) + "× smaller" : (1 / q).toFixed(1) + "× larger";
+}
+// Free space of the target against what is still to come. Before the first chunk is finished the
+// size in InfluxDB is the estimate (too high, usually), then the ratio measured so far.
+function spaceTile(d, sz) {
+  const now = (d.totals || {}).vm_now, p = d.progress || {};
+  if (!now || now.free == null) return tile("Free space on the target", "–", "from VM /metrics, if reachable");
+  const left = d.finished_unix ? 0 : Math.max(0, (p.est_bytes_total || 0) - (p.est_bytes_done || 0));
+  const need = left * (sz ? sz.size_vm / sz.size_influx : 1);
+  const share = need / Math.max(1, now.free);
+  const cls = share > 0.9 ? "bad" : share > 0.6 ? "warn" : "";
+  const word = cls === "bad" ? '<b style="color:var(--bad-ink)">✗ may not fit:</b> ' : cls === "warn" ? "<b>▲ getting tight:</b> " : "";
+  return tile("Free space on the target", fmtBytes(now.free), left
+    ? `${word}still needed: ${sz ? "about" : "at most about"} ${fmtBytes(need)} (${pct(share)} of the free space)` : "on the disk of VictoriaMetrics' data folder", left ? share : null, cls);
 }
 function renderOverview(d) {
   const p = d.progress || {}, t = d.totals || {}, r = d.rates || {};
@@ -584,9 +598,10 @@ function renderOverview(d) {
     tile("From disk", fmtBytes(t.disk_read), cacheShare != null ? `${pct(cacheShare)} of all reads came from the page cache` : "i2vm + exporter, /proc io (Linux)"),
     tile("Upload", fmtBytes(t.wire), t.raw ? `${fmtBytes(t.raw)} line protocol → ${(t.raw / Math.max(1, t.wire)).toFixed(1)}× smaller (${esc((d.config.target || {}).compression || "")})` : ""),
     tile("VictoriaMetrics holds", t.vm_now ? fmtBytes(t.vm_now.size) : "–", t.vm_now
-      ? [t.vm_now.points != null ? `${fmtCount(t.vm_now.points)} points` : "", t.vm_now.free != null ? `${fmtBytes(t.vm_now.free)} disk space free` : "",
+      ? [t.vm_now.points != null ? `${fmtCount(t.vm_now.points)} points` : "",
         t.vm_start ? `at the start: ${fmtBytes(t.vm_start.size)}${t.vm_start.points != null ? `, ${fmtCount(t.vm_start.points)} points` : ""}` : ""].filter(Boolean).join(" · ")
       : "from VM /metrics, if reachable"),
+    spaceTile(d, sz),
     tile("VictoriaMetrics growth", vmGrowth != null ? fmtBytes(vmGrowth) : "–",
       vmGrowth != null && pts ? `${(vmGrowth / pts).toFixed(2)} B/point · before merges · polled ${fmtClock(t.vm_size_at)}` : "from VM /metrics every 30 s"),
     tile("Size compared", sz ? sizeWord(sz) : "–", sz ? `InfluxDB ~${fmtBytes(sz.size_influx)} → VictoriaMetrics ${fmtBytes(sz.size_vm)} · after ${esc(sz.label)}` : "after the first imported chunk"),
