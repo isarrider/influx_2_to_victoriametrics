@@ -61,6 +61,7 @@ mod anysource;
 mod chooser;
 mod cli;
 mod compare;
+mod existing;
 mod export;
 mod http;
 mod import;

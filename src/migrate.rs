@@ -25,12 +25,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::ValueEnum;
 use serde_json::json;
 
 use crate::cli::{Check, CommonArgs, CompareArgs, SourceArgs, VmArgs, WindowArgs};
 use crate::compare::{self, Report, Truth};
+use crate::existing;
 use crate::export::window;
 use crate::import::{self, Batcher};
 use crate::inspect::human_bytes;
@@ -42,7 +43,7 @@ use crate::ramdir;
 use crate::state::State;
 use crate::status;
 use crate::stop;
-use crate::timeutil::{ns, rfc3339, Time};
+use crate::timeutil::{ns, rfc3339, ChunkSpan, Time};
 
 /// How often a progress line is written.
 const PROGRESS_EVERY: Duration = Duration::from_secs(15);
@@ -217,6 +218,29 @@ pub fn run(
             .collect();
     let total_est: u64 = todo_est.iter().sum();
     status::set_plan(&all, &todo_est, total_est);
+    // The same data must not be imported twice. Chunks this folder knows about are fine (done, or
+    // stopped with an exact resume point); the others must not have points in VictoriaMetrics.
+    let untouched = |c: &&ChunkSpan| {
+        st.chunks
+            .get(&c.label)
+            .map_or(true, |s| !s.imported && s.partial_lines.is_none())
+    };
+    let new: Vec<&ChunkSpan> = all.iter().filter(untouched).collect();
+    if let (Some(a), Some(b), false) = (new.first(), new.last(), win.force || win.allow_existing) {
+        status::set_activity("looking for this data in VictoriaMetrics");
+        match existing::find(vm, cmp, &bucket, a.start, b.end) {
+            Ok(None) => log!("VictoriaMetrics has no data of this bucket in this time range yet"),
+            Ok(Some(f)) => bail!(
+                "{} Nothing was imported. Empty VictoriaMetrics, or set END to where its data starts, or \
+                 ALLOW_EXISTING=true to import anyway.",
+                f.text()
+            ),
+            Err(e) if e.downcast_ref::<crate::stop::Stopped>().is_some() => return Err(e),
+            // e.g. /api/v1/series not allowed by a proxy: the check after the first chunk
+            // would find duplicates, too
+            Err(e) => log!("NOTE: cannot look for existing data in VictoriaMetrics: {e:#}"),
+        }
+    }
     let vm0 = import::target(vm);
     let vm_size0 = vm0.map(|t| t.size);
     if let Some(t) = vm0 {

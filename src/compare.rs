@@ -351,10 +351,10 @@ pub fn expected(
 
 /// One line of VictoriaMetrics' `/api/v1/export` (JSON lines, one object per series).
 #[derive(Deserialize)]
-struct ExportLine {
-    metric: BTreeMap<String, String>,
+pub(crate) struct ExportLine {
+    pub metric: BTreeMap<String, String>,
     values: Vec<Option<f64>>,
-    timestamps: Vec<i64>,
+    pub timestamps: Vec<i64>,
 }
 
 /// Bytes of selectors per request to VictoriaMetrics (they go into the URL).
@@ -366,7 +366,7 @@ const SELECTOR_BYTES: usize = 4096;
 /// before. So it is asked for the metric names this chunk contains, with the db label from
 /// VM_DB (or without one) - other data is not a difference, and is not even transferred.
 /// `MATCH` replaces all of this.
-fn selectors(
+pub(crate) fn selectors(
     vm: &VmArgs,
     cmp: &CompareArgs,
     names: &BTreeSet<String>,

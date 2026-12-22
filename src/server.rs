@@ -31,6 +31,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::chooser::Started;
+
 /// The page, compiled into the binary.
 const PAGE: &str = include_str!("status.html");
 
@@ -321,13 +323,24 @@ fn post_request(
         };
     }
     match crate::chooser::start(&body) {
-        Ok(n) => respond(
+        Ok(Started::Queued(n)) => respond(
             stream,
             "200 OK",
             json,
             format!("{{\"queued\":{n}}}").as_bytes(),
             false,
         ),
+        // the page shows this and offers to import anyway
+        Ok(Started::Exists(found)) => {
+            let v = serde_json::json!({ "exists": found });
+            respond(
+                stream,
+                "409 Conflict",
+                json,
+                v.to_string().as_bytes(),
+                false,
+            )
+        }
         Err(e) => {
             let v = serde_json::json!({ "error": format!("{e:#}") });
             respond(

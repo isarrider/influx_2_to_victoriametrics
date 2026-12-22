@@ -168,6 +168,13 @@ footer { color: var(--ink2); font-size: 12px; margin-top: 16px; }
         <button type="button" id="chAll">select all</button>
         <span id="chMsg" role="status"></span>
       </div>
+      <div class="banner err hidden" id="chExists" role="alert">
+        <b>Already there – nothing was started</b>
+        <ul id="chExistsList" style="margin:6px 0 8px;padding-left:20px"></ul>
+        <div class="muted" style="margin-bottom:8px">Usually you want to empty VictoriaMetrics first, untick this bucket, or set <b>to</b> to the moment that data starts.</div>
+        <div class="row"><button type="button" id="chCancel">OK, back</button>
+          <button type="button" id="chAnyway" style="color:var(--bad-ink)">import anyway (points are stored twice)</button></div>
+      </div>
       <p class="muted" style="font-size:12px;margin:14px 0 0">
         <b>db label</b>: only if your live data in VictoriaMetrics has one, e.g. <span class="mono">home_assistant</span> – otherwise old and new data end up in different series.
         <b>From</b> / <b>to</b> (UTC): empty = from the oldest point until now. If something already writes this data to VictoriaMetrics, set <b>to</b> to the moment it started, or those points are stored twice.
@@ -437,7 +444,7 @@ function chooseButton() {
 }
 $("chooseTable").addEventListener("input", (e) => {
   const t = e.target, f = form[t.dataset.key]; if (!f) return;
-  $("chMsg").textContent = "";
+  $("chMsg").textContent = ""; $("chExists").classList.add("hidden");
   if (t.type === "checkbox") { f.on = t.checked; t.closest("tr").classList.toggle("on", f.on); } else f[t.dataset.f] = t.value.trim();
   chooseButton();
 });
@@ -448,21 +455,31 @@ $("chAll").onclick = () => {
   }
   chooseButton();
 };
-$("chStart").onclick = async () => {
+$("chStart").onclick = () => startChosen(false);
+$("chAnyway").onclick = () => startChosen(true);
+$("chCancel").onclick = () => $("chExists").classList.add("hidden");
+async function startChosen(anyway) {
   const items = Object.entries(form).filter(([, f]) => f.on).map(([key, f]) => ({ key, vm_db: f.vm_db, start: f.start, end: f.end }));
-  $("chStart").disabled = true; $("chMsg").textContent = "";
+  $("chExists").classList.add("hidden");
+  $("chStart").disabled = true; $("chMsg").innerHTML = '<span class="muted">checking whether VictoriaMetrics already has this data…</span>';
   try {
-    const r = await fetch("api/start", { method: "POST", headers: { "Content-Type": "application/json", "X-I2VM": "1" }, body: JSON.stringify({ items }) });
+    const r = await fetch("api/start", { method: "POST", headers: { "Content-Type": "application/json", "X-I2VM": "1" }, body: JSON.stringify({ items, anyway }) });
     const j = await r.json();
+    if (j.exists) {
+      $("chExistsList").innerHTML = j.exists.map(([n, t]) => `<li><b>${esc(n)}</b> ${esc(t)}</li>`).join("");
+      $("chExists").classList.remove("hidden"); $("chMsg").textContent = "";
+      chooseButton();
+      return;
+    }
     if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
     for (const f of Object.values(form)) f.on = false;
-    chooseSig = "";
+    chooseSig = ""; $("chMsg").textContent = "";
     setTimeout(() => setView(null), 600); // follow the run that starts now
   } catch (e) {
     $("chMsg").innerHTML = `<span class="err">${esc(e.message)}</span>`;
     chooseButton();
   }
-};
+}
 
 // ------------------------------------------------------------------ stop
 // asks once more on the button itself; the second click must come within 5 s

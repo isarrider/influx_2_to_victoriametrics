@@ -339,6 +339,10 @@ pub struct WindowArgs {
     /// Redo chunks that state.json marks as done (re-importing creates duplicates)
     #[arg(long, env = "FORCE")]
     pub force: bool,
+    /// Import even if VictoriaMetrics already holds points of the same series in the time range
+    /// (they are then stored twice, unless it runs with -dedup.minScrapeInterval)
+    #[arg(long, env = "ALLOW_EXISTING")]
+    pub allow_existing: bool,
 }
 
 impl WindowArgs {

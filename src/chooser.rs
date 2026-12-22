@@ -24,8 +24,9 @@ use serde_json::{json, Value};
 
 use crate::anysource::{self, Kind};
 use crate::cli::{CommonArgs, CompareArgs, InfluxVersion, SourceArgs, VmArgs, WindowArgs};
+use crate::native::Bucket;
 use crate::timeutil::{ns_to_time, rfc3339};
-use crate::{import, influx, location, state, stop, timeutil, tsm};
+use crate::{existing, export, import, influx, location, state, stop, timeutil, tsm};
 
 /// Measurements shown per entry.
 const MEASUREMENTS: usize = 12;
@@ -63,6 +64,17 @@ pub struct Job {
     pub start: String,
     #[serde(default)]
     pub end: String,
+    /// import although VictoriaMetrics already holds this data (the user confirmed it)
+    #[serde(skip)]
+    pub anyway: bool,
+}
+
+/// Answer to a start request.
+#[derive(Debug, PartialEq)]
+pub enum Started {
+    Queued(usize),
+    /// nothing was started: VictoriaMetrics already holds data of these (name, what was found)
+    Exists(Vec<(String, String)>),
 }
 
 #[derive(Serialize, Clone)]
@@ -85,6 +97,50 @@ struct Inner {
     defaults: Value,
     queue: VecDeque<Job>,
     runs: Vec<Run>,
+    /// settings of the start command
+    args: Option<Args>,
+}
+
+/// The settings a run starts from.
+#[derive(Clone)]
+struct Args {
+    src: SourceArgs,
+    win: WindowArgs,
+    vm: VmArgs,
+    cmp: CompareArgs,
+}
+
+/// The settings for one entry: those of the start command plus what was entered in the page.
+fn job_args(a: &Args, it: &Item, job: &Job) -> Args {
+    let mut a = a.clone();
+    a.cmp.report = None; // one report per run, in its folder
+    if it.version == 2 {
+        a.src.influx_version = InfluxVersion::V2;
+        a.src.bucket_id = Some(it.key.clone());
+    } else {
+        a.src.influx_version = InfluxVersion::V1;
+        a.src.database = Some(it.name.clone());
+        a.src.retention_policy = Some(it.sub.clone());
+    }
+    let some = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+    a.vm.vm_db = some(&job.vm_db);
+    (a.win.start, a.win.end) = (some(&job.start), some(&job.end));
+    a.win.allow_existing |= job.anyway;
+    a
+}
+
+/// What VictoriaMetrics already holds of an entry, for the question in the page. Only for
+/// entries that were not started before (their folder knows what is there) and whose files can
+/// be read right away (a backup is unpacked first; the run itself then checks).
+fn existing_data(a: &Args, it: &Item, dir: &Path) -> Result<Option<existing::Found>> {
+    let started = state::State::load(dir).is_ok_and(|s| !s.chunks.is_empty());
+    if it.keys.is_none() || started || a.win.force || a.win.allow_existing {
+        return Ok(None);
+    }
+    let mut src = a.src.clone();
+    let bucket = Bucket::open(&location::resolve(&mut src)?)?;
+    let (start, end) = export::window(&src, &a.win, &bucket)?;
+    existing::find(&a.vm, &a.cmp, &bucket, start, end)
 }
 
 static Q: Mutex<Option<Inner>> = Mutex::new(None);
@@ -332,12 +388,18 @@ pub fn dir_of(key: &str) -> Option<PathBuf> {
 }
 
 /// `POST /api/start`: check the request and queue it. An error is shown in the page.
-pub fn start(body: &[u8]) -> Result<usize> {
+///
+/// Before anything is queued, VictoriaMetrics is searched for data of these entries. If it has
+/// some, nothing starts and the page asks; with `"anyway": true` it is imported regardless.
+pub fn start(body: &[u8]) -> Result<Started> {
     #[derive(Deserialize)]
     struct Req {
         items: Vec<Job>,
+        #[serde(default)]
+        anyway: bool,
     }
-    let req: Req = serde_json::from_slice(body).map_err(|e| anyhow::anyhow!("bad request: {e}"))?;
+    let mut req: Req =
+        serde_json::from_slice(body).map_err(|e| anyhow::anyhow!("bad request: {e}"))?;
     if req.items.is_empty() {
         bail!("nothing selected");
     }
@@ -357,7 +419,10 @@ pub fn start(body: &[u8]) -> Result<usize> {
             bail!("bad db label");
         }
     }
-    with(|q| {
+    for j in req.items.iter_mut() {
+        j.anyway = req.anyway;
+    }
+    let valid = |q: &Inner| -> Result<()> {
         if q.state != "ready" {
             bail!("the source is still being analysed");
         }
@@ -373,6 +438,43 @@ pub fn start(body: &[u8]) -> Result<usize> {
                 bail!("'{}' is already queued or running", j.key);
             }
         }
+        Ok(())
+    };
+    let nothing = || anyhow::anyhow!("nothing to choose in this run");
+    let todo = with(|q| {
+        valid(q)?;
+        let args = q.args.clone();
+        let list = req.items.iter().filter_map(|j| {
+            let it = q.items.iter().find(|i| i.key == j.key)?;
+            let a = job_args(args.as_ref()?, it, j);
+            Some((a, it.clone(), item_dir(&q.dir, it)))
+        });
+        Ok::<_, anyhow::Error>(list.collect::<Vec<_>>())
+    })
+    .ok_or_else(nothing)??;
+    // without the lock: this reads the index of the TSM files and asks VictoriaMetrics
+    let mut found = Vec::new();
+    for (a, it, dir) in &todo {
+        match existing_data(a, it, dir) {
+            Ok(Some(f)) => {
+                let name = if it.name.is_empty() {
+                    &it.sub
+                } else {
+                    &it.name
+                };
+                log!("not started: {name}: {}", f.text());
+                found.push((name.clone(), f.text()));
+            }
+            Ok(None) => {}
+            // the run checks again and reports what is wrong
+            Err(e) => log!("NOTE: {}: cannot look for existing data: {e:#}", it.key),
+        }
+    }
+    if !found.is_empty() {
+        return Ok(Started::Exists(found));
+    }
+    with(|q| {
+        valid(q)?; // again: another request may have been faster
         for j in &req.items {
             let it = q.items.iter().find(|i| i.key == j.key).unwrap();
             let name = if it.name.is_empty() {
@@ -388,9 +490,9 @@ pub fn start(body: &[u8]) -> Result<usize> {
             });
             q.queue.push_back(j.clone());
         }
-        Ok(req.items.len())
+        Ok(Started::Queued(req.items.len()))
     })
-    .unwrap_or_else(|| bail!("nothing to choose in this run"))
+    .unwrap_or_else(|| Err(nothing()))
 }
 
 /// Everything a run needs, as given on the command line.
@@ -410,6 +512,12 @@ pub fn init(b: &Base) {
             dir: b.common.export_dir.clone(),
             state: "analysing".into(),
             vm: json!({ "url": crate::migrate::without_userinfo(&b.vm.vm_url) }),
+            args: Some(Args {
+                src: b.src.clone(),
+                win: b.win.clone(),
+                vm: b.vm.clone(),
+                cmp: b.cmp.clone(),
+            }),
             defaults: json!({ "vm_db": text(b.vm.vm_db()), "start": text(b.win.start()), "end": text(b.win.end()) }),
             ..Default::default()
         });
@@ -477,13 +585,7 @@ pub fn run(
                 String::new()
             }
         );
-        let (mut common, mut src, mut win, mut vm, mut cmp) = (
-            b.common.clone(),
-            b.src.clone(),
-            b.win.clone(),
-            b.vm.clone(),
-            b.cmp.clone(),
-        );
+        let mut common = b.common.clone();
         // one log for all runs, in the top folder
         common.log_file = Some(
             b.common
@@ -491,17 +593,13 @@ pub fn run(
                 .map_or("off".into(), |p| p.to_string_lossy().into_owned()),
         );
         common.export_dir = item_dir(&b.common.export_dir, &it);
-        cmp.report = None; // one report per run, in its folder
-        if it.version == 2 {
-            src.influx_version = InfluxVersion::V2;
-            src.bucket_id = Some(it.key.clone());
-        } else {
-            src.influx_version = InfluxVersion::V1;
-            src.database = Some(it.name.clone());
-            src.retention_policy = Some(it.sub.clone());
-        }
-        let some = |s: &str| (!s.is_empty()).then(|| s.to_owned());
-        (vm.vm_db, win.start, win.end) = (some(&job.vm_db), some(&job.start), some(&job.end));
+        let base = Args {
+            src: b.src.clone(),
+            win: b.win.clone(),
+            vm: b.vm.clone(),
+            cmp: b.cmp.clone(),
+        };
+        let Args { src, win, vm, cmp } = job_args(&base, &it, &job);
         let res = one(common, src, win, vm, cmp);
         let (phase, code) = match &res {
             Ok(0) => ("finished", 0),
@@ -575,7 +673,7 @@ mod tests {
         assert!(err(r#"{"items":[{"key":"a"},{"key":"a"}]}"#).contains("already"));
         assert_eq!(
             start(br#"{"items":[{"key":"a","vm_db":"ha"}]}"#).unwrap(),
-            1
+            Started::Queued(1)
         );
         assert!(err(r#"{"items":[{"key":"a"}]}"#).contains("already"));
         assert_eq!(runs()[0]["phase"], "queued");

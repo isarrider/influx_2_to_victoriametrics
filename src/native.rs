@@ -279,6 +279,39 @@ impl Bucket {
         *self.counts.lock().unwrap()
     }
 
+    /// One line per series and field with data in `[lo, hi]` (value 0, timestamp 1 ms), from the
+    /// index of the TSM files alone: which series a chunk has, not their points. What is only in
+    /// the WAL so far is left out.
+    pub fn sample_lines(
+        &self,
+        lo: i64,
+        hi: i64,
+        emit: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut seen: std::collections::HashSet<Vec<u8>> = Default::default();
+        let mut line = Vec::new();
+        for (path, _, idx, _) in self.open_window(lo, hi)?.tsm {
+            tsm::read_index_from(idx, |key, typ, blocks| {
+                let inside = blocks.iter().any(|b| b.max >= lo && b.min <= hi);
+                if inside && !seen.contains(key) {
+                    seen.insert(key.to_vec());
+                    let (series, field) = tsmdec::split_key(key);
+                    // block type 3: strings (they may be left out, see STRING_FIELDS)
+                    let v = match typ {
+                        3 => tsmdec::Value::Str(Vec::new()),
+                        _ => tsmdec::Value::Float(0.0),
+                    };
+                    line.clear();
+                    tsmdec::write_line(&mut line, series, field, &v, 1_000_000);
+                    emit(&line)?;
+                }
+                Ok(())
+            })
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        }
+        Ok(())
+    }
+
     /// Stream every point with `lo <= ts <= hi` (ns) as one line-protocol line to `emit`.
     /// Returns the number of lines.
     pub fn stream(
