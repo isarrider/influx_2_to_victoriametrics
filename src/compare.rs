@@ -84,6 +84,10 @@ pub struct LpAgg<'a> {
     pub aggs: HashMap<String, Agg>,
     /// unparsable lines
     pub bad: u64,
+    /// metric names of the series, to ask VictoriaMetrics for exactly those
+    pub names: BTreeSet<String>,
+    /// a line brought its own db tag (then the db label is not the one from VM_DB)
+    pub own_db: bool,
     /// Fast path: InfluxDB's exporters (and our decoder) write all points of one series and
     /// field one after another, so most lines start exactly like the previous one. Then only
     /// value and timestamp are new: `prefix` is the previous line up to and including the `=`
@@ -154,6 +158,8 @@ impl<'a> LpAgg<'a> {
             hi_ms,
             aggs: HashMap::new(),
             bad: 0,
+            names: BTreeSet::new(),
+            own_db: false,
             last: None,
             fast: true,
         }
@@ -237,10 +243,10 @@ impl<'a> LpAgg<'a> {
         }
         // VM adds the db label from /write?db=... unless the line already has such a tag
         let mut labels = p.tags.clone();
-        if let Some(db) = self.vm_db {
-            if !labels.iter().any(|(k, _)| *k == self.cmp.db_label) {
-                labels.push((self.cmp.db_label.clone(), db.to_owned()));
-            }
+        if labels.iter().any(|(k, _)| *k == self.cmp.db_label) {
+            self.own_db = true;
+        } else if let Some(db) = self.vm_db {
+            labels.push((self.cmp.db_label.clone(), db.to_owned()));
         }
         let nfields = p.fields.len();
         // a single-field line: remember prefix and series key for the following lines
@@ -262,10 +268,11 @@ impl<'a> LpAgg<'a> {
                 FieldValue::Str if self.cmp.string_fields == StringFields::Zero => 0.0,
                 FieldValue::Str | FieldValue::Invalid => continue,
             };
-            let key = series_key(
-                &metric_name(self.cmp, &p.measurement, field, nfields),
-                &mut labels.clone(),
-            );
+            let name = metric_name(self.cmp, &p.measurement, field, nfields);
+            let key = series_key(&name, &mut labels.clone());
+            if !self.names.contains(&name) {
+                self.names.insert(name);
+            }
             self.aggs.entry(key).or_default().add(Some(v), ts_ms);
         }
     }
@@ -324,6 +331,10 @@ impl Truth<'_> {
 /// The expected data of a chunk, aggregated per predicted VictoriaMetrics series.
 pub struct Expected {
     pub aggs: HashMap<String, Agg>,
+    /// metric names of these series
+    pub names: BTreeSet<String>,
+    /// see [`LpAgg::own_db`]
+    pub own_db: bool,
     /// unparsable lines
     pub bad: u64,
     /// which source it came from (for the log)
@@ -344,6 +355,8 @@ pub fn expected(
     truth.feed(start, end, &mut agg, on_lines)?;
     Ok(Expected {
         aggs: agg.aggs,
+        names: agg.names,
+        own_db: agg.own_db,
         bad: agg.bad,
         source: truth.name(),
     })
@@ -357,18 +370,67 @@ struct ExportLine {
     timestamps: Vec<i64>,
 }
 
+/// Bytes of selectors per request to VictoriaMetrics (they go into the URL).
+const SELECTOR_BYTES: usize = 4096;
+
+/// The series selectors for the VM side, in batches of one request each.
+///
+/// VictoriaMetrics may hold much more than this bucket: live data, or other buckets migrated
+/// before. So it is asked for the metric names this chunk contains, with the db label from
+/// VM_DB (or without one) - other data is not a difference, and is not even transferred.
+/// `MATCH` replaces all of this.
+fn selectors(
+    vm: &VmArgs,
+    cmp: &CompareArgs,
+    names: &BTreeSet<String>,
+    own_db: bool,
+) -> Vec<Vec<String>> {
+    if let Some(m) = cmp.match_selector() {
+        return vec![vec![m.to_owned()]];
+    }
+    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let db = match vm.vm_db() {
+        Some(db) => format!(",{}={}", cmp.db_label, quote(db)),
+        None if own_db => String::new(),
+        None => format!(",{}=\"\"", cmp.db_label), // no such label
+    };
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut size = usize::MAX;
+    for n in names {
+        let sel = format!("{{__name__={}{db}}}", quote(n));
+        if size.saturating_add(sel.len()) > SELECTOR_BYTES {
+            out.push(Vec::new());
+            size = 0;
+        }
+        size += sel.len();
+        out.last_mut().unwrap().push(sel);
+    }
+    out
+}
+
 /// Aggregate what VictoriaMetrics holds for `[lo_ms, hi_ms]`, streaming the answer.
 fn aggregate_vm(
     vm: &VmArgs,
     cmp: &CompareArgs,
+    names: &BTreeSet<String>,
+    own_db: bool,
     lo_ms: i64,
     hi_ms: i64,
 ) -> Result<HashMap<String, Agg>> {
-    let default_match = match vm.vm_db() {
-        Some(db) => format!("{{{}=\"{db}\"}}", cmp.db_label),
-        None => r#"{__name__=~".+"}"#.to_owned(),
-    };
-    let matcher = cmp.match_selector().unwrap_or(&default_match).to_owned();
+    let mut aggs = HashMap::new();
+    for batch in selectors(vm, cmp, names, own_db) {
+        aggregate_vm_batch(vm, &batch, lo_ms, hi_ms, &mut aggs)?;
+    }
+    Ok(aggs)
+}
+
+fn aggregate_vm_batch(
+    vm: &VmArgs,
+    matchers: &[String],
+    lo_ms: i64,
+    hi_ms: i64,
+    aggs: &mut HashMap<String, Agg>,
+) -> Result<()> {
     let (start, end) = (
         format!("{:.3}", lo_ms as f64 / 1000.0),
         format!("{:.3}", hi_ms as f64 / 1000.0),
@@ -376,12 +438,14 @@ fn aggregate_vm(
     let url = vm.url("/api/v1/export");
     let auth = vm.auth();
     let agent = http::agent(vm.timeout);
+    let mut query: Vec<(&str, &str)> = vec![("start", &start), ("end", &end)];
+    query.extend(matchers.iter().map(|m| ("match[]", m.as_str())));
     let resp = http::send(
         &agent,
         &Req {
             method: "GET",
             url: &url,
-            query: &[("match[]", &matcher), ("start", &start), ("end", &end)],
+            query: &query,
             headers: &[],
             body: None,
             auth: Some(&auth),
@@ -389,7 +453,6 @@ fn aggregate_vm(
         },
     )?;
     let rd = BufReader::with_capacity(1 << 16, resp.into_reader());
-    let mut aggs: HashMap<String, Agg> = HashMap::new();
     for item in serde_json::Deserializer::from_reader(rd).into_iter::<ExportLine>() {
         let line = item.context("unexpected data from /api/v1/export")?;
         let mut metric = line.metric;
@@ -402,7 +465,7 @@ fn aggregate_vm(
             }
         }
     }
-    Ok(aggs)
+    Ok(())
 }
 
 /// math.isclose(a, b, rel_tol, abs_tol=1e-9)
@@ -538,7 +601,7 @@ impl Report {
         // [start, end) in ms, inclusive upper bound = end - 1 ms
         let (lo, hi) = (ms(start), ms(end) - 1);
         let (lp, bad) = (exp.aggs, exp.bad);
-        let vmagg = aggregate_vm(vm, cmp, lo, hi)?;
+        let vmagg = aggregate_vm(vm, cmp, &exp.names, exp.own_db, lo, hi)?;
         let keys: BTreeSet<&String> = lp.keys().chain(vmagg.keys()).collect();
         let mut stats: BTreeMap<String, u64> = BTreeMap::new();
         let opt = |v: Option<String>| v.unwrap_or_default();
@@ -921,6 +984,39 @@ mod tests {
                 lines.len() as f64 / s / 1000.0
             );
         }
+    }
+
+    #[test]
+    fn vm_is_asked_for_the_own_metrics_only() {
+        #[derive(clap::Parser)]
+        struct V {
+            #[command(flatten)]
+            vm: VmArgs,
+        }
+        let vm = |db: &str| <V as clap::Parser>::parse_from(["t", "--vm-db", db]).vm;
+        let names: BTreeSet<String> = ["°C_value".to_string(), r#"a"b\c_f"#.to_string()].into();
+        let cmp = cmp_args(&[]);
+        assert_eq!(
+            selectors(&vm("ha"), &cmp, &names, false),
+            vec![vec![
+                r#"{__name__="a\"b\\c_f",db="ha"}"#.to_string(),
+                r#"{__name__="°C_value",db="ha"}"#.into()
+            ]]
+        );
+        assert!(selectors(&vm(""), &cmp, &names, false)[0][1].ends_with(r#",db=""}"#));
+        assert_eq!(
+            selectors(&vm(""), &cmp, &names, true)[0][1],
+            r#"{__name__="°C_value"}"#
+        );
+        // nothing expected: nothing to ask; many names: several requests; MATCH wins
+        assert!(selectors(&vm(""), &cmp, &BTreeSet::new(), false).is_empty());
+        let many: BTreeSet<String> = (0..500).map(|i| format!("metric_{i}")).collect();
+        let b = selectors(&vm(""), &cmp, &many, false);
+        assert!(b.len() > 1 && b.iter().map(Vec::len).sum::<usize>() == 500);
+        assert_eq!(
+            selectors(&vm(""), &cmp_args(&["--match", "{a=\"b\"}"]), &many, false),
+            vec![vec!["{a=\"b\"}".to_string()]]
+        );
     }
 
     #[test]

@@ -324,7 +324,7 @@ pub enum Chunk {
     Day,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 #[command(next_help_heading = "Time window")]
 pub struct WindowArgs {
     /// RFC3339; empty = oldest point from the TSM files (offline), fallback: InfluxDB API
@@ -435,7 +435,7 @@ pub enum Check {
     Off,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 #[command(next_help_heading = "Compare (mirror your VictoriaMetrics flags)")]
 pub struct CompareArgs {
     /// What VictoriaMetrics is checked against (chunks with an export file use that file)
@@ -461,7 +461,7 @@ pub struct CompareArgs {
     /// VictoriaMetrics stores string fields (e.g. HA's friendly_name_str) as series with value 0
     #[arg(long, env = "STRING_FIELDS", value_enum, default_value = "zero")]
     pub string_fields: StringFields,
-    /// Series selector for the VM side [default: {db="<VM_DB>"}]
+    /// Series selector for the VM side [default: the metric names of the chunk, with the db label]
     #[arg(long, env = "MATCH")]
     pub r#match: Option<String>,
     /// Relative tolerance when comparing sums
