@@ -271,4 +271,22 @@ rows=$(docker exec i2vm-ram sh -c "cut -d, -f1 /export/compare_report.csv | sort
 [ "$rows" -ge 12 ] || { echo "FAIL: report has only $rows chunks after the move"; exit 1; }
 docker rm -f i2vm-ram >/dev/null
 
+echo "== SOURCE: real 1.x backups (portable and legacy) and loose .tsm files must hold exactly the live data"
+. "$HERE/source_checks.sh"
+docker start i2vm-influx1 >/dev/null
+for _ in $(seq 60); do curl -fsS -o /dev/null http://127.0.0.1:18086/ping 2>/dev/null && break; sleep 2; done
+docker exec i2vm-influx1 influxd backup -portable /tmp/bk >/dev/null 2>&1 || { echo "FAIL: influxd backup -portable"; exit 1; }
+docker exec i2vm-influx1 influxd backup -database home /tmp/legacy >/dev/null 2>&1 || { echo "FAIL: influxd backup"; exit 1; }
+rm -rf "$WORK/bk" "$WORK/legacy"; docker cp i2vm-influx1:/tmp/bk "$WORK/bk" >/dev/null; docker cp i2vm-influx1:/tmp/legacy "$WORK/legacy" >/dev/null
+ls "$WORK/bk" "$WORK/legacy" | head -12
+docker run --rm -v "$WORK/bk:/source:ro" "$IMAGE" inspect | tee "$WORK/src-inspect.log"
+grep -Eq "home +autogen" "$WORK/src-inspect.log" || { echo "FAIL: inspect of the backup"; exit 1; }
+same_as_live portable "$WORK/bk" -e DATABASE=home -e RETENTION_POLICY=autogen
+same_as_live legacy "$WORK/legacy" -e DATABASE=home -e RETENTION_POLICY=autogen
+migrate_source portable "$WORK/bk" -e DATABASE=home -e RETENTION_POLICY=autogen
+loose_copy i2vm-influx1 /var/lib/influxdb/data/home/autogen
+same_as_live loose1 "$WORK/loose"
+echo "== SOURCE: the whole 1.x data folder"
+docker run --rm -v i2vm-influx1-data:/source:ro "$IMAGE" inspect | grep -Eq "^home +autogen" || { echo "FAIL: 1.x folder as SOURCE"; exit 1; }
+
 echo "== all InfluxDB 1.x integration tests passed"

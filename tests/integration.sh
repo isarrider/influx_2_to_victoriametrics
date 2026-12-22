@@ -198,4 +198,23 @@ if run_i2vm compare; then
 fi
 grep -q 'MISSING_IN_VM,"state_starts' "$WORK/export/compare_report.csv" || { echo "FAIL: MISSING_IN_VM not reported"; exit 1; }
 
+echo "== SOURCE: a real 'influx backup' and loose .tsm files must hold exactly the live data"
+. "$HERE/source_checks.sh"
+docker start i2vm-influx >/dev/null
+for _ in $(seq 60); do docker exec i2vm-influx influx ping >/dev/null 2>&1 && break; sleep 2; done
+docker exec i2vm-influx influx backup /tmp/bk -t "$TOKEN" >/dev/null 2>&1 || { echo "FAIL: influx backup"; exit 1; }
+docker exec i2vm-influx influx backup /tmp/bkraw --compression none -t "$TOKEN" >/dev/null 2>&1
+rm -rf "$WORK/bk" "$WORK/bkraw"; docker cp i2vm-influx:/tmp/bk "$WORK/bk" >/dev/null; docker cp i2vm-influx:/tmp/bkraw "$WORK/bkraw" >/dev/null
+ls "$WORK/bk" | head -5
+docker run --rm -v "$WORK/bk:/source:ro" "$IMAGE" inspect | tee "$WORK/src-inspect.log"
+grep -Eq "$BUCKET_ID +home_assistant +test" "$WORK/src-inspect.log" || { echo "FAIL: inspect of the backup"; exit 1; }
+same_as_live backup2 "$WORK/bk" -e BUCKET=home_assistant     # by name, without the API
+same_as_live backup2raw "$WORK/bkraw" -e "BUCKET_ID=$BUCKET_ID"
+migrate_source backup2 "$WORK/bk"                            # the only non-system bucket: nothing to set
+loose_copy i2vm-influx "/var/lib/influxdb2/engine/data/$BUCKET_ID/autogen"
+same_as_live loose2 "$WORK/loose"
+migrate_source loose2 "$WORK/loose"
+echo "== SOURCE: the whole 2.x data folder"
+docker run --rm -v i2vm-influx-data:/source:ro "$IMAGE" inspect | grep -q "^$BUCKET_ID " || { echo "FAIL: 2.x folder as SOURCE"; exit 1; }
+
 echo "== all integration tests passed"
