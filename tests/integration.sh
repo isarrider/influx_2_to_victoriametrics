@@ -228,7 +228,7 @@ PY
 )
   curl -fsS -X POST "$VMU/api/v1/admin/tsdb/delete_series" --data-urlencode "match[]=$SEL"
   curl -fsS -X POST "$VMU/api/v1/import" -T "$WORK/changed.jsonl"
-  curl -fsS "$VMU/internal/force_flush"
+  curl -fsS -X POST "$VMU/internal/force_flush"
   sleep 1
   run_i2vm compare > "$WORK/tamper.log" 2>&1 || true # state_starts is still missing
   grep '°C_value' "$WORK/export/compare_report.csv" | grep -v ',OK,' > "$WORK/tamper.csv" || true
