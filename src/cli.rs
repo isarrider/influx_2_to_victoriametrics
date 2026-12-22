@@ -371,8 +371,8 @@ pub struct VmArgs {
     /// Uncompressed bytes per /write request
     #[arg(long, env = "BATCH_BYTES", default_value_t = 8 * 1024 * 1024)]
     pub batch_bytes: usize,
-    /// Compression of the /write requests: gzip (any VM), zstd (recent VM; less CPU, fewer bytes), none (least CPU, LAN)
-    #[arg(long, env = "UPLOAD_COMPRESSION", value_enum, default_value = "gzip")]
+    /// Compression of the /write requests: zstd (default; falls back to gzip by itself if VM rejects it), gzip (any VM), none (least CPU, LAN)
+    #[arg(long, env = "UPLOAD_COMPRESSION", value_enum, default_value = "zstd")]
     pub upload_compression: UploadCompression,
     /// Send while decoding: a sender thread uploads the previous batch while the next one is
     /// decoded (still one request at a time). false = wait for every request

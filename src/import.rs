@@ -19,7 +19,7 @@
 //! count is the resume point in both modes.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -35,6 +35,19 @@ use crate::source;
 use crate::state::{chunk_file, State};
 use crate::stop;
 
+/// Set once VictoriaMetrics rejected a zstd upload: from then on this run sends gzip.
+/// (zstd ingestion came with recent VictoriaMetrics releases; older ones answer HTTP 400.)
+static ZSTD_REJECTED: AtomicBool = AtomicBool::new(false);
+
+/// The compression actually used (`zstd` becomes `gzip` after a rejection), for logs and summary.
+pub fn effective_compression(c: UploadCompression) -> UploadCompression {
+    if c == UploadCompression::Zstd && ZSTD_REJECTED.load(Ordering::Relaxed) {
+        UploadCompression::Gzip
+    } else {
+        c
+    }
+}
+
 /// Everything needed to POST a batch (owned, so it can move to the sender thread).
 #[derive(Clone)]
 struct Poster {
@@ -47,9 +60,34 @@ struct Poster {
 
 impl Poster {
     /// Compress and POST one batch; returns the bytes sent on the wire.
+    ///
+    /// zstd that VictoriaMetrics rejects (an older release: HTTP 400 / 415) is retried once
+    /// with gzip; if that works, the rest of the run uses gzip.
     fn post(&self, buf: &[u8]) -> Result<u64> {
+        let comp = effective_compression(self.compression);
+        match self.post_with(buf, comp) {
+            Err(e)
+                if comp == UploadCompression::Zstd && {
+                    let m = format!("{e:#}");
+                    m.contains("HTTP 400") || m.contains("HTTP 415")
+                } =>
+            {
+                let wire = self
+                    .post_with(buf, UploadCompression::Gzip)
+                    .map_err(|_| e)?;
+                if !ZSTD_REJECTED.swap(true, Ordering::Relaxed) {
+                    log!("NOTE: VictoriaMetrics does not accept zstd uploads (older release) - using gzip for the rest of the run");
+                    crate::status::warn("VictoriaMetrics rejected zstd uploads (older release): this run uses gzip instead.");
+                }
+                Ok(wire)
+            }
+            r => r,
+        }
+    }
+
+    fn post_with(&self, buf: &[u8], comp: UploadCompression) -> Result<u64> {
         let packed;
-        let (body, headers): (&[u8], &[(&str, &str)]) = match self.compression {
+        let (body, headers): (&[u8], &[(&str, &str)]) = match comp {
             UploadCompression::Gzip => {
                 // fastest level: the CPU of a small SBC matters more than a few bytes on the LAN
                 let mut enc =

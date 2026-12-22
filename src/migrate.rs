@@ -701,7 +701,7 @@ fn summary_rows(
             "{} raw -> {} on the wire ({}, {:.1}x) · {}",
             human_bytes(t.raw_bytes),
             human_bytes(t.wire_bytes),
-            enum_name(&vm.upload_compression),
+            enum_name(&import::effective_compression(vm.upload_compression)),
             t.raw_bytes as f64 / t.wire_bytes.max(1) as f64,
             per_point(t.wire_bytes, t.lines)
         ),
