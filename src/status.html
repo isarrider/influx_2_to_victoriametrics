@@ -815,7 +815,7 @@ function renderOverview(d) {
       spaceTile(d, sz),
       tile("Growth in this run", vmGrowth != null ? fmtBytes(vmGrowth) : "–",
         vmGrowth != null && pts ? `${(vmGrowth / pts).toFixed(2)} B/point · before merges · polled ${fmtClock(t.vm_size_at)}` : "from VM /metrics every 30 s"),
-      tile("Compared to InfluxDB", sz ? sizeWord(sz) : "–", sz ? `InfluxDB ~${fmtBytes(sz.size_influx)} → VictoriaMetrics ${fmtBytes(sz.size_vm)} · after ${esc(sz.label)}` : "after the first imported chunk"),
+      tile("Compared to InfluxDB", sz ? sizeWord(sz) : "–", sz ? `InfluxDB ~${fmtBytes(sz.size_influx)} → VictoriaMetrics ${fmtBytes(sz.size_vm)} · after ${esc(sz.label)}${t.files ? `<br>${esc(t.files)}` : ""}` : "after the first imported chunk"),
     ]),
   ].join("");
 }

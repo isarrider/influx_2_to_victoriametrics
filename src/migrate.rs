@@ -755,6 +755,21 @@ pub fn run(
     if let Some(t) = vm1 {
         status::vm_holds(t);
     }
+    // Only a complete run can be compared: files cannot be split by points as the size can
+    let files = if tot.chunks_skipped == 0 && tot.chunks_done as usize == all.len() {
+        vm0.zip(vm1).and_then(|(a, b)| {
+            files_line(
+                location::count_files(&loc, ns(start), ns(end)),
+                a.files?,
+                b.files?,
+            )
+        })
+    } else {
+        None
+    };
+    if let Some(f) = &files {
+        status::files_compared(f);
+    }
     let mut rows = summary_rows(
         &bucket_id,
         start,
@@ -766,6 +781,13 @@ pub fn run(
         run_t0.elapsed(),
         &run_wall0,
     );
+    if let Some(f) = files {
+        let at = rows
+            .iter()
+            .position(|r| r.0 == "Time")
+            .unwrap_or(rows.len());
+        rows.insert(at, ("Files compared".into(), f));
+    }
     if let Some(r) = &report {
         rows.push(("Gaps in InfluxDB".into(), r.gaps.summary()));
     }
@@ -883,6 +905,28 @@ fn size_line(influx: u64, vm: u64) -> Option<String> {
         "InfluxDB ~{} → VictoriaMetrics {} · {word}",
         human_bytes(influx),
         human_bytes(vm)
+    ))
+}
+
+/// `InfluxDB 812 files → VictoriaMetrics 110 files · 7.4x fewer`. `before` / `now`: files of
+/// VictoriaMetrics around the run; it merges old and new data, so there can even be fewer after it.
+fn files_line(influx: u64, before: u64, now: u64) -> Option<String> {
+    if influx == 0 || now == 0 {
+        return None;
+    }
+    let (i, v) = (influx as f64, now.saturating_sub(before) as f64);
+    if v == 0.0 {
+        return Some(format!(
+            "InfluxDB {influx} files → VictoriaMetrics no more than before ({before} → {now})"
+        ));
+    }
+    let word = if v <= i {
+        format!("{:.1}x fewer", i / v)
+    } else {
+        format!("{:.1}x more", v / i)
+    };
+    Some(format!(
+        "InfluxDB {influx} files → VictoriaMetrics {v} files · {word}"
     ))
 }
 
@@ -1015,5 +1059,17 @@ mod tests {
         assert!(s.contains("5.0x smaller"), "{s}");
         assert!(size_line(100, 200).unwrap().contains("2.0x larger"));
         assert!(size_line(0, 5).is_none() && size_line(5, 0).is_none());
+    }
+
+    #[test]
+    fn files_comparison() {
+        assert!(files_line(800, 0, 100)
+            .unwrap()
+            .ends_with("VictoriaMetrics 100 files · 8.0x fewer"));
+        assert!(files_line(10, 50, 70).unwrap().contains("2.0x more"));
+        assert!(files_line(10, 70, 60)
+            .unwrap()
+            .contains("no more than before (70 → 60)"));
+        assert!(files_line(0, 0, 5).is_none());
     }
 }

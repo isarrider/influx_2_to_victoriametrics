@@ -180,6 +180,8 @@ struct Inner {
     vm_start: Option<Target>,
     vm_now: Option<Target>,
     vm_size_at: Option<f64>,
+    /// files of both databases, after a complete run
+    files: Option<String>,
 }
 
 static S: Mutex<Option<Inner>> = Mutex::new(None);
@@ -357,6 +359,10 @@ pub fn vm_holds(t: Target) {
         s.vm_now = Some(t);
         s.vm_size_at = Some(now());
     });
+}
+
+pub fn files_compared(text: &str) {
+    with(|s| s.files = Some(text.to_owned()));
 }
 
 /// Called by `State::save`: the chunk table follows `state.json`.
@@ -851,6 +857,7 @@ fn build(s: &mut Inner) -> Value {
             "disk_read": disk1.saturating_sub(disk0), "logical_read": logical1.saturating_sub(logical0),
             "vm_size_start": s.vm_start.map(|t| t.size), "vm_size_now": s.vm_now.map(|t| t.size),
             "vm_start": s.vm_start, "vm_now": s.vm_now, "vm_size_at": s.vm_size_at,
+            "files": s.files,
         },
         "rates": rates,
         "chunks": chunks,

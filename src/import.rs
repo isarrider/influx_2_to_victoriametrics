@@ -475,6 +475,10 @@ pub struct Target {
     pub points: Option<u64>,
     /// `vm_free_disk_space_bytes` of its data folder
     pub free: Option<u64>,
+    /// Files of its data and index: `vm_parts` on disk times 5, because each part is a folder with
+    /// five files (timestamps/values/index/metaindex/metadata, or items/lens/index/metaindex/
+    /// metadata). A few more per month for bookkeeping are not counted.
+    pub files: Option<u64>,
 }
 
 impl Target {
@@ -492,6 +496,14 @@ impl Target {
             // not the index rows (type="indexdb/…")
             points: sum("vm_rows{type=\"storage/"),
             free: sum("vm_free_disk_space_bytes{"),
+            files: [
+                "vm_parts{type=\"storage/small\"}",
+                "vm_parts{type=\"storage/big\"}",
+                "vm_parts{type=\"indexdb/file\"}",
+            ]
+            .iter()
+            .filter_map(|t| sum(t))
+            .fold(None, |s: Option<u64>, n| Some(s.unwrap_or(0) + 5 * n)),
         })
     }
 }
@@ -653,6 +665,10 @@ mod tests {
                  vm_data_size_bytes{type=\"storage/small\"} 15772\n\
                  vm_data_size_bytes{type=\"indexdb/file\"} 2928\n\
                  vm_rows_added_to_storage_total 5\n\
+                 vm_parts{type=\"storage/inmemory\"} 4\n\
+                 vm_parts{type=\"storage/small\"} 13\n\
+                 vm_parts{type=\"storage/big\"} 0\n\
+                 vm_parts{type=\"indexdb/file\"} 9\n\
                  vm_rows{type=\"storage/inmemory\"} 20\n\
                  vm_rows{type=\"storage/small\"} 1.79712e+06\n\
                  vm_rows{type=\"indexdb/file\"} 991\n";
@@ -661,7 +677,8 @@ mod tests {
             Some(Target {
                 size: 18_700,
                 points: Some(1_797_140),
-                free: Some(25_094_438_912)
+                free: Some(25_094_438_912),
+                files: Some(110)
             })
         );
         assert_eq!(Target::parse("go_goroutines 5\n"), None);

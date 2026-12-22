@@ -141,6 +141,38 @@ pub fn resolve(src: &mut SourceArgs) -> Result<Location> {
     Ok(loc)
 }
 
+/// How many files InfluxDB keeps for this bucket between `lo` and `hi` (ns): everything in the
+/// folders of its shards (data, index, WAL) and its series file.
+pub fn count_files(loc: &Location, lo: i64, hi: i64) -> u64 {
+    let count = |dir: &std::path::Path| {
+        let mut v = Vec::new();
+        crate::files::all_files(dir, &mut v);
+        v.len() as u64
+    };
+    let mut n = count(&loc.data_dir().join("_series"));
+    for rp in crate::anysource::rp_dirs(loc) {
+        let name = rp.file_name().unwrap_or_default().to_owned();
+        if name == "_series" {
+            continue;
+        }
+        for shard in dir_names(&rp) {
+            let mut files = Vec::new();
+            crate::files::all_files(&rp.join(&shard), &mut files);
+            let tsm = |f: &&std::path::PathBuf| f.extension().is_some_and(|e| e == "tsm");
+            let ranges: Vec<_> = files
+                .iter()
+                .filter(tsm)
+                .filter_map(|f| crate::tsm::file_range(f).ok().flatten())
+                .collect();
+            // a shard without TSM files has its data in the WAL
+            if ranges.is_empty() || ranges.iter().any(|r| r.min_ns < hi && r.max_ns >= lo) {
+                n += files.len() as u64 + count(&loc.wal_dir().join(&name).join(&shard));
+            }
+        }
+    }
+    n
+}
+
 /// Tell the user about files of this bucket that InfluxDB does not read.
 pub fn note_aside(loc: &Location) {
     // nobody should have to find out by a gap in a chart, years later
