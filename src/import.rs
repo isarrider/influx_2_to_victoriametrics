@@ -447,7 +447,7 @@ pub fn target_info(vm: &VmArgs) -> Option<(Option<u64>, Vec<String>)> {
         &Req {
             method: "GET",
             url: &url,
-            query: &[("start", "0")], // default: only the last days
+            query: &[("start", "1")], // all time; 0 counts as "not set" (recent data only)
             headers: &[],
             body: None,
             auth: Some(&auth),
