@@ -235,10 +235,10 @@ pub struct SourceArgs {
     /// before ENGINE_PATH / DATA_PATH
     #[arg(long, env = "SOURCE", default_value = DEFAULT_SOURCE)]
     pub source: PathBuf,
-    /// Import only the files InfluxDB has set aside in the bucket or database (*.tsm.bad and other
-    /// names it does not read), as far as their data is missing
-    #[arg(long, env = "ASIDE")]
-    pub aside: bool,
+    /// Files InfluxDB has set aside in the bucket or database (*.tsm.bad and other names it does
+    /// not read), as far as their data is missing in the others
+    #[arg(long, env = "ASIDE", value_enum, default_value_t = Aside::With)]
+    pub aside: Aside,
     /// Where backups are unpacked (needs their full size; deleted after a successful run)
     /// [default: <EXPORT_DIR>/unpacked]
     #[arg(long, env = "WORK_DIR")]
@@ -434,6 +434,18 @@ pub enum StringFields {
     Zero,
     /// String-field series are dropped (e.g. via relabeling)
     Skip,
+}
+
+/// What happens to files InfluxDB has set aside, e.g. `*.tsm.bad`.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Aside {
+    /// import them together with the others, each at its place in time
+    #[default]
+    With,
+    /// only these: for a bucket that was imported before, without them
+    Only,
+    /// leave them out
+    Off,
 }
 
 /// What VictoriaMetrics is checked against.

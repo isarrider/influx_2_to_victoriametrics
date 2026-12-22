@@ -677,7 +677,7 @@ pub fn odd_files(p: &Path) -> Vec<Found> {
 }
 
 /// What `plain` files have in the time of the others.
-fn covered_by(plain: &[PathBuf], odd: &[Found]) -> Covered {
+pub fn covered_by(plain: &[PathBuf], odd: &[Found]) -> Covered {
     let mut c = Covered::default();
     for f in plain {
         let r = tsm::file_range(f).ok().flatten();
@@ -876,6 +876,7 @@ pub fn aside(loc: &Location, src: &SourceArgs) -> Result<Location> {
             bucket: false,
             database: None,
         }),
+        view: None,
     })
 }
 
@@ -890,21 +891,21 @@ pub fn tombstone(f: &Path) -> Option<PathBuf> {
 /// The folders with the shards of a bucket or retention policy.
 pub fn rp_dirs(loc: &Location) -> Vec<PathBuf> {
     match &loc.rp {
-        Some(rp) => vec![loc.data_dir().join(rp)],
-        None => dir_names(&loc.data_dir())
+        Some(rp) => vec![loc.own_data_dir().join(rp)],
+        None => dir_names(&loc.own_data_dir())
             .iter()
-            .map(|n| loc.data_dir().join(n))
+            .map(|n| loc.own_data_dir().join(n))
             .collect(),
     }
 }
 
 #[cfg(unix)]
-fn symlink(target: &Path, link: &Path) -> Result<()> {
+pub fn symlink(target: &Path, link: &Path) -> Result<()> {
     std::os::unix::fs::symlink(target, link)
         .with_context(|| format!("cannot link {}", link.display()))
 }
 #[cfg(not(unix))]
-fn symlink(target: &Path, link: &Path) -> Result<()> {
+pub fn symlink(target: &Path, link: &Path) -> Result<()> {
     fs::copy(target, link)
         .map(|_| ())
         .with_context(|| format!("cannot copy to {}", link.display()))
@@ -1001,10 +1002,17 @@ pub fn resolve(src: &mut SourceArgs) -> Result<Option<Location>> {
         rp: None,
         read_ahead: src.read_ahead * 1024 * 1024,
         origin: Some(origin),
+        view: None,
     }))
 }
 
 /// Delete the unpacked / linked files after a successful run (never the source).
+pub fn made(dir: &Path) {
+    if let Ok(mut g) = MADE.lock() {
+        g.insert(dir.to_path_buf());
+    }
+}
+
 pub fn cleanup() {
     let made = MADE.lock().map(|mut g| std::mem::take(&mut *g));
     for d in made.unwrap_or_default() {

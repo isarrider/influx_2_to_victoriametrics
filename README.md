@@ -132,12 +132,20 @@ i2vm looks **into** the files, not at their names. So a folder with leftovers, r
 
 If InfluxDB cannot open a TSM file when it starts, e.g. after a power failure or with too little memory, it renames it to `*.tsm.bad` and carries on **without that data**. There is only one line about it in its log, so it is usually noticed much later, as a gap of one or more weeks. Often the file itself is intact.
 
-i2vm finds such files in the shard folders of the bucket or database it reads, checks every block, and tells you about them:
+i2vm finds such files in the shard folders of the bucket or database it reads, checks every block, and **imports them together with the rest**. Nothing has to be set: the missing week becomes a chunk like any other, at its place in time, checked by InfluxDB's own exporter. Only what is missing in the other files is used, so nothing is stored twice.
 
-* **In the page** the list has a second entry *set aside* below the bucket, with the files, their time range and state. Tick it together with the bucket, or later.
-* **Without the page**: a normal run only names them in the log. Run again with `ASIDE=true` and everything else unchanged (above all the db label, `RENAME` and `EXCLUDE`), and only these are imported. Use another export folder for it.
+How you know it worked:
 
-Only what is missing in the other files is imported, so nothing is stored twice.
+* **At the start** the list in the page (and the log) names each file, its time range, and how many of its blocks are intact.
+* **At the end** the summary has one line per file, e.g. `360/000000004-000000002.tsm.bad (2021-05-03 … 2021-05-09): recovered completely: 12081 of 12081 blocks, 12069130 points in 2021-05-03_s360, all 26 series match`. If blocks are damaged or series differ, it says so instead.
+
+If the bucket was imported before, without these files:
+
+* **You still have its export folder**: start the same command again. Finished chunks are skipped, and only the missing weeks are imported.
+* **You do not**: choose *import only these* next to the files in the page, or run with `ASIDE=only`, with the same db label, `RENAME` and `EXCLUDE` as before.
+* If a file belongs *into* a chunk that is finished already (a shard with other files, or `CHUNK=month`), i2vm cannot add it there. It tells you, and `ASIDE=only` with another export folder is the way.
+
+InfluxDB's folder is only read. Its exporter needs a folder with normal names, so i2vm makes one out of links in `WORK_DIR` and deletes it at the end. `ASIDE=off` leaves the files out.
 
 ## InfluxDB 1.x
 
@@ -240,7 +248,7 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 | `DECODER` | `native` | `native`: i2vm's decoder streams to VM (no temp files). `influxd`: the 1.0 flow with `.lp.gz` files |
 | `READ_AHEAD` | `8` | MiB the decoder asks the kernel to read ahead: exactly the TSM blocks it needs next, read in the background while it decodes. Mainly for SD cards and HDDs. `0` = off |
 | `SOURCE` | `/source` | Any InfluxDB data: data folder, backup or single files of any name ([details](#backups-loose-files-or-any-data-folder-source)). Used if the folder exists |
-| `ASIDE` | `false` | Import only the files InfluxDB has set aside in the bucket or database ([`.tsm.bad`](#files-influxdb-has-set-aside-tsmbad)) |
+| `ASIDE` | `with` | Files InfluxDB has set aside ([`.tsm.bad`](#files-influxdb-has-set-aside-tsmbad)): `with` the rest, `only` these, or `off` |
 | `WORK_DIR` | `<EXPORT_DIR>/unpacked` | Where backups are unpacked and other files converted; deleted after a successful run |
 | `INFLUX_VERSION` | `auto` | `auto`: 2.x if `ENGINE_PATH/data` exists, else 1.x if `DATA_PATH` exists. Or `1` / `2` |
 | *2.x* | | |
@@ -644,6 +652,7 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 
 ## Upgrading from 2.5
 
+* Files InfluxDB has set aside (`.tsm.bad`) are imported with the rest. `ASIDE=off` is the behaviour of 2.5.
 * Files at `/source` are told by their content now. If you had other InfluxDB files lying next to your loose `.tsm` files, they are imported too: look at `inspect` first.
 * A chunk before a hole of a day or more ends with its data. The names of the chunks stay the same, so an export folder of 2.5 can be continued.
 * Loose files on both sides of data VictoriaMetrics already has (e.g. two missing weeks) can be imported in one run.
@@ -745,7 +754,7 @@ On every push:
 * **No WAL folder** (1.x): a copy of only `data/` must be migrated and checked by `influx_inspect`; a failing exporter must stop the run with its own message, and the next run must continue.
 * **`SOURCE`** (both end-to-end tests): real backups made by InfluxDB 1.11 (portable and legacy), 2.7 and 2 (gzip and uncompressed), and a flat folder of loose TSM files with tombstones. The export from each, with our decoder and with `influxd`, must hold **exactly the points of the live data**; complete migrations from them must match too.
 * **Files with any name**: all TSM files renamed to `.tsm.bad`, plus a second copy, a cut one and a note; the live data as gzipped line protocol; on 2.x also a real `influx query --raw`. Each must give **exactly the points of the live data**.
-* **Set aside**: with one TSM file of a data folder renamed to `.bad`, a normal run and one with `ASIDE=true` must together be exactly the live data.
+* **Set aside**: with one TSM file of a data folder renamed to `.bad`, the import must still give exactly the live data, with our decoder and with InfluxDB's exporter, and report the file as recovered; `ASIDE=off` and `ASIDE=only` must be its two parts.
 * **Choosing in the page**: started without a bucket, the list must have the right name (from `influxd.bolt`), time range and measurements; a start is refused without the page's header and for anything not in the list; stopped halfway, a new container must show the progress and resume; `BUCKET_ID` afterwards must not import anything again; unlabelled data must match next to labelled data.
 * **Choosing and renaming**: with special characters in names and labels, for one series, and continued by live data; checked by `influxd`, and the resulting series are compared exactly.
 * **Importing twice**: the same bucket without its folder must be refused, in the page and on the command line; with `ALLOW_EXISTING` the check must find the duplicates.

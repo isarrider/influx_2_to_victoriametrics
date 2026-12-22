@@ -282,6 +282,7 @@ impl Bucket {
     /// listing and opening (compaction, WAL snapshot).
     fn open_window(&self, lo: i64, hi: i64) -> Result<Opened> {
         'retry: for _ in 0..10 {
+            self.loc.sync()?;
             let (tsm, wal) = self.list()?;
             let mut opened = Opened {
                 tsm: Vec::new(),
@@ -303,6 +304,9 @@ impl Bucket {
                     Ok(f) => opened.wal.push((path, f)),
                     Err(_) => continue 'retry,
                 }
+            }
+            if self.loc.sync()? {
+                continue 'retry; // the links were older than the folder
             }
             return Ok(opened);
         }
@@ -886,6 +890,7 @@ mod tests {
             rp: None,
             read_ahead: 1 << 20,
             origin: None,
+            view: None,
         }
     }
 

@@ -91,6 +91,7 @@ mod timeutil;
 mod tsm;
 mod tsmdec;
 mod tsmenc;
+mod view;
 
 use std::process::ExitCode;
 

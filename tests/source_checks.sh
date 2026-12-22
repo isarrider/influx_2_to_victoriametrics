@@ -62,14 +62,18 @@ odd_files() {
   migrate_source lines "$WORK/lines"
 }
 
-# aside_files <data folder> <shard folder in it> [docker options]: one TSM file renamed to .bad:
-# named in a normal run, and with ASIDE exactly the missing points
+# aside_files <data folder> <shard folder in it> [docker options]: one TSM file renamed to .bad
+# must be imported with the rest, for our decoder and for InfluxDB's exporter; ASIDE=off and
+# ASIDE=only must be the two parts of it
 aside_files() {
   echo "== ASIDE: a file InfluxDB has set aside in the data folder"
   local dir=$1 shards=$2 bad part; shift 2
   bad=$(find "$dir/$shards" -name '*.tsm' | sort | head -1); mv "$bad" "$bad.bad"
+  same_as_live aside "$dir" "$@"
+  migrate_source aside "$dir" "$@"
+  grep -q "tsm.bad .*recovered completely.*series match" "$WORK/src-migrate-aside.log" || { echo "FAIL: the file is not reported as recovered"; tail -30 "$WORK/src-migrate-aside.log"; exit 1; }
   : > "$WORK/src-aside.txt"
-  for part in false true; do
+  for part in off only; do
     rm -rf "$WORK/src-export"; mkdir -p "$WORK/src-export"
     docker run --rm -v "$dir:/source:ro" -v "$WORK/src-export:/export" -e ASIDE=$part \
       -e START=2024-01-01T00:00:00Z -e END=2024-04-01T00:00:00Z "$@" "$IMAGE" export > "$WORK/src-aside-$part.log" 2>&1 \
@@ -82,5 +86,5 @@ aside_files() {
   grep -q "tsm.bad .* yes " "$WORK/src-aside-inspect.log" || { echo "FAIL: inspect does not name the file"; cat "$WORK/src-aside-inspect.log"; exit 1; }
   sort -u "$WORK/native.txt" > "$WORK/live-unique.txt"; sort -u "$WORK/src-aside.txt" > "$WORK/aside-unique.txt"
   cmp -s "$WORK/live-unique.txt" "$WORK/aside-unique.txt" || { echo "FAIL: both parts are not the whole"; diff "$WORK/live-unique.txt" "$WORK/aside-unique.txt" | head; exit 1; }
-  echo "aside: $(wc -l < "$WORK/src-aside-false.txt") + $(wc -l < "$WORK/src-aside-true.txt") lines = the live data"
+  echo "aside: $(wc -l < "$WORK/src-aside-off.txt") + $(wc -l < "$WORK/src-aside-only.txt") lines = the live data"
 }

@@ -77,6 +77,9 @@ pub struct State {
     /// What was left out or renamed: the same for all chunks (the resume point counts lines).
     #[serde(default, skip_serializing_if = "Rules::is_empty")]
     pub rules: Rules,
+    /// Files InfluxDB has set aside that are imported together with the others.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aside: Vec<String>,
     /// Chunk label -> progress. A BTreeMap keeps the labels sorted, i.e. in time order.
     #[serde(default)]
     pub chunks: BTreeMap<String, ChunkState>,

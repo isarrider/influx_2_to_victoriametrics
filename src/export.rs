@@ -197,7 +197,9 @@ pub fn run(
     win: &WindowArgs,
     st: &mut State,
 ) -> Result<()> {
-    let loc = location::resolve(src)?;
+    let (loc, aside) = crate::view::with_aside(location::resolve(src)?, src, st)?;
+    st.aside = aside.iter().map(|f| f.name.clone()).collect();
+    crate::view::report(&aside);
     st.set_location(&loc);
     let bucket = Bucket::open(&loc)?;
     let (start, end) = window(src, win, &bucket)?;

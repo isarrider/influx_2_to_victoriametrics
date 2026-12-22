@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::anysource::{self, Kind};
-use crate::cli::{CommonArgs, CompareArgs, InfluxVersion, SourceArgs, VmArgs, WindowArgs};
+use crate::cli::{Aside, CommonArgs, CompareArgs, InfluxVersion, SourceArgs, VmArgs, WindowArgs};
 use crate::files::{self, Found, What};
 use crate::mapping::Rules;
 use crate::native::{Bucket, Metric};
@@ -70,6 +70,9 @@ pub struct Job {
     pub start: String,
     #[serde(default)]
     pub end: String,
+    /// leave out the files InfluxDB has set aside ("only these" is an entry of its own)
+    #[serde(default)]
+    pub without_aside: bool,
     /// what to leave out and rename (see `mapping.rs`)
     #[serde(flatten)]
     pub rules: Rules,
@@ -125,7 +128,15 @@ struct Args {
 fn job_args(a: &Args, it: &Item, job: &Job) -> Result<Args> {
     let mut a = a.clone();
     a.cmp.report = None; // one report per run, in its folder
-    a.src.aside = it.aside;
+    if it.aside {
+        a.src.aside = Aside::Only;
+    } else if a.src.aside == Aside::Only || job.without_aside {
+        a.src.aside = if job.without_aside {
+            Aside::Off
+        } else {
+            Aside::With
+        };
+    }
     if it.version == 0 {
         // the files in SOURCE, no bucket or database
     } else if it.version == 2 {
@@ -148,12 +159,14 @@ fn job_args(a: &Args, it: &Item, job: &Job) -> Result<Args> {
 /// entries that were not started before (their folder knows what is there) and whose files can
 /// be read right away (a backup is unpacked first; the run itself then checks).
 fn existing_data(a: &Args, it: &Item, dir: &Path) -> Result<Option<existing::Found>> {
-    let started = state::State::load(dir).is_ok_and(|s| !s.chunks.is_empty());
+    let st = state::State::load(dir).unwrap_or_default();
+    let started = !st.chunks.is_empty();
     if it.keys.is_none() || started || a.win.force || a.win.allow_existing {
         return Ok(None);
     }
     let mut src = a.src.clone();
-    let bucket = Bucket::open(&location::resolve(&mut src)?)?;
+    let loc = crate::view::with_aside(location::resolve(&mut src)?, &src, &st)?.0;
+    let bucket = Bucket::open(&loc)?;
     let (start, end) = export::window(&src, &a.win, &bucket)?;
     let all = export::plan_chunks(start, end, a.win.chunk, &bucket)?;
     for (from, to) in export::periods(&all.iter().collect::<Vec<_>>()) {
@@ -182,8 +195,9 @@ pub fn wanted(src: &SourceArgs) -> Result<bool> {
         return Ok(false);
     }
     Ok(match anysource::detect(src)? {
-        // single files start directly; if it is not obvious what is used, show it first
-        Some(Kind::Loose(p)) => !anysource::odd_files(&p).is_empty(),
+        // InfluxDB's own files start directly, whatever they are called; if something has to be
+        // converted, show first what it is
+        Some(Kind::Loose(p)) => anysource::odd_files(&p).iter().any(|f| f.what != What::Tsm),
         Some(Kind::Backup(units)) => anysource::select(&units, src).is_err(),
         Some(_) => true,
         None => location::version(src).is_ok(),
@@ -315,11 +329,10 @@ fn analyse(src: &SourceArgs) -> Result<(String, Vec<Item>)> {
                             ..Default::default()
                         },
                     ));
-                    items.extend(aside_item(
-                        items.last().unwrap(),
-                        &[],
-                        &data.join(&items.last().unwrap().sub),
-                    ));
+                    let dirs = location::dir_names(&data.join(&items.last().unwrap().sub));
+                    let id = items.last().unwrap().sub.clone();
+                    let dirs = dirs.iter().map(|n| data.join(&id).join(n)).collect();
+                    add_aside(&mut items, dirs);
                     with(|q| q.items = items.clone()); // show them as they are found
                 }
             } else {
@@ -345,7 +358,7 @@ fn analyse(src: &SourceArgs) -> Result<(String, Vec<Item>)> {
                         ));
                         let it = items.last().unwrap().clone();
                         let dir = src.data_path.join(&it.name).join(&it.sub);
-                        items.extend(aside_item(&it, &[dir], Path::new("")));
+                        add_aside(&mut items, vec![dir]);
                         with(|q| q.items = items.clone());
                     }
                 }
@@ -356,37 +369,38 @@ fn analyse(src: &SourceArgs) -> Result<(String, Vec<Item>)> {
     Ok((label, items))
 }
 
-/// An entry of its own for the files InfluxDB has set aside in `it`, if there are any that can be
-/// used. They can be imported after the bucket, or years after it. `rps`: folders of the
-/// retention policies; if empty, all in `bucket` (2.x).
-fn aside_item(it: &Item, rps: &[PathBuf], bucket: &Path) -> Option<Item> {
-    let dirs = if rps.is_empty() {
-        location::dir_names(bucket)
-            .iter()
-            .map(|n| bucket.join(n))
-            .collect()
-    } else {
-        rps.to_vec()
-    };
+/// The files InfluxDB has set aside in the last entry (`dirs`: its retention policies). They belong
+/// to it, so it shows them and its size and time range include them. A second entry, which the
+/// page only uses for "only these", is for a bucket that was imported before without them.
+fn add_aside(items: &mut Vec<Item>, dirs: Vec<PathBuf>) {
     let found = files::set_aside(&dirs);
-    let used: Vec<&Found> = found.iter().filter(|f| f.used).collect();
-    if found.is_empty() {
-        return None;
+    let Some(it) = items.last_mut().filter(|_| !found.is_empty()) else {
+        return;
+    };
+    it.files = found;
+    let used: Vec<&Found> = it.files.iter().filter(|f| f.used).collect();
+    if used.is_empty() {
+        return;
     }
-    let t = |ns: Option<i64>| ns.map(|v| rfc3339(ns_to_time(v)));
-    Some(Item {
+    let first = used.iter().filter_map(|f| f.first.clone()).min();
+    let last = used.iter().filter_map(|f| f.last.clone()).max();
+    let bytes = used.iter().map(|f| f.bytes).sum();
+    let series = used.iter().map(|f| f.series).max();
+    let only = Item {
         key: format!("{}-aside", it.key),
-        bytes: used.iter().map(|f| f.bytes).sum(),
+        bytes,
         wal_bytes: 0,
-        keys: Some(used.iter().map(|f| f.series).max().unwrap_or(0)),
-        first: t(used.iter().filter_map(|f| f.range).map(|r| r.0).min()),
-        last: t(used.iter().filter_map(|f| f.range).map(|r| r.1).max()),
-        measurements: Vec::new(),
-        measurements_total: 0,
+        keys: series,
+        first: first.clone(),
+        last: last.clone(),
         aside: true,
-        files: found,
         ..it.clone()
-    })
+    };
+    it.bytes += bytes;
+    // (all are RFC 3339 in UTC, so they sort as text)
+    it.first = [it.first.take(), first].into_iter().flatten().min();
+    it.last = [it.last.take(), last].into_iter().flatten().max();
+    items.push(only);
 }
 
 /// The entry for a folder with single files of any kind.
@@ -581,11 +595,14 @@ pub fn start(body: &[u8]) -> Result<Started> {
         valid(q)?; // again: another request may have been faster
         for j in &req.items {
             let it = q.items.iter().find(|i| i.key == j.key).unwrap();
-            let name = if it.name.is_empty() {
+            let mut name = if it.name.is_empty() {
                 it.sub.clone()
             } else {
                 it.name.clone()
             };
+            if it.aside {
+                name += " (set-aside files)";
+            }
             q.runs.retain(|r| r.key != j.key); // started again: one tab per entry
             q.runs.push(Run {
                 key: j.key.clone(),
@@ -620,7 +637,9 @@ pub fn names(body: &[u8]) -> Result<Value> {
         None => {
             // without the lock: reads the index of every TSM file
             let mut src = a.src.clone();
-            let bucket = Bucket::open(&location::resolve(&mut src)?)?;
+            let loc =
+                crate::view::with_aside(location::resolve(&mut src)?, &src, &Default::default())?.0;
+            let bucket = Bucket::open(&loc)?;
             let m = Arc::new(bucket.inventory(&a.cmp)?);
             with(|q| q.inventory.insert(job.key.clone(), Arc::clone(&m)));
             m

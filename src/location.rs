@@ -38,6 +38,8 @@ pub struct Location {
     pub read_ahead: u64,
     /// backup or loose files: where the data really came from (`None`: InfluxDB's own folder)
     pub origin: Option<Origin>,
+    /// InfluxDB's folder plus files it has set aside: `data_root` and `wal_root` are made of links
+    pub view: Option<std::sync::Arc<crate::view::View>>,
 }
 
 /// The original source of an unpacked backup or of linked loose files.
@@ -72,6 +74,28 @@ impl Location {
     /// `<wal_root>/<db>`
     pub fn wal_dir(&self) -> PathBuf {
         self.wal_root.join(&self.db)
+    }
+
+    /// Like `data_dir`, but InfluxDB's own folder, also if we read it through links.
+    pub fn own_data_dir(&self) -> PathBuf {
+        self.view
+            .as_ref()
+            .map_or(&self.data_root, |v| &v.data)
+            .join(&self.db)
+    }
+
+    /// Like `wal_dir`, but InfluxDB's own folder.
+    pub fn own_wal_dir(&self) -> PathBuf {
+        self.view
+            .as_ref()
+            .map_or(&self.wal_root, |v| &v.wal)
+            .join(&self.db)
+    }
+
+    /// Bring the links up to date with InfluxDB's folder (it may be running). `true`: something
+    /// has changed.
+    pub fn sync(&self) -> Result<bool> {
+        self.view.as_ref().map_or(Ok(false), |v| v.sync(self))
     }
 
     /// The 2.x engine directory (parent of `data`), for `influxd inspect export-lp`.
@@ -132,9 +156,9 @@ pub fn version(src: &SourceArgs) -> Result<u8> {
 /// Resolve the source from the options (2.x: BUCKET_ID / BUCKET; 1.x: DATABASE / RETENTION_POLICY).
 pub fn resolve(src: &mut SourceArgs) -> Result<Location> {
     let loc = resolve_folder(src)?;
-    if src.aside {
+    if src.aside == crate::cli::Aside::Only {
         if loc.origin.is_some() {
-            bail!("ASIDE is for the data folder of an InfluxDB; loose files are looked at in any case");
+            bail!("ASIDE=only is for the data folder of an InfluxDB; loose files are looked at in any case");
         }
         return crate::anysource::aside(&loc, src);
     }
@@ -149,7 +173,7 @@ pub fn count_files(loc: &Location, lo: i64, hi: i64) -> u64 {
         crate::files::all_files(dir, &mut v);
         v.len() as u64
     };
-    let mut n = count(&loc.data_dir().join("_series"));
+    let mut n = count(&loc.own_data_dir().join("_series"));
     for rp in crate::anysource::rp_dirs(loc) {
         let name = rp.file_name().unwrap_or_default().to_owned();
         if name == "_series" {
@@ -166,37 +190,11 @@ pub fn count_files(loc: &Location, lo: i64, hi: i64) -> u64 {
                 .collect();
             // a shard without TSM files has its data in the WAL
             if ranges.is_empty() || ranges.iter().any(|r| r.min_ns < hi && r.max_ns >= lo) {
-                n += files.len() as u64 + count(&loc.wal_dir().join(&name).join(&shard));
+                n += files.len() as u64 + count(&loc.own_wal_dir().join(&name).join(&shard));
             }
         }
     }
     n
-}
-
-/// Tell the user about files of this bucket that InfluxDB does not read.
-pub fn note_aside(loc: &Location) {
-    // nobody should have to find out by a gap in a chart, years later
-    if loc.origin.is_none() {
-        let found = crate::files::set_aside(&crate::anysource::rp_dirs(loc));
-        for f in &found {
-            log!(
-                "NOTE: InfluxDB does not read {} ({}): {}",
-                f.name,
-                crate::inspect::human_bytes(f.bytes),
-                f.note
-            );
-        }
-        let n = found.iter().filter(|f| f.used).count();
-        if n > 0 {
-            let w = format!(
-                "InfluxDB has set aside {n} file(s) of {} with data that is missing in the others. They can be imported on \
-                 their own: choose them in the page, or run again with ASIDE=true.",
-                loc.describe()
-            );
-            log!("NOTE: {w}");
-            crate::status::warn(&w);
-        }
-    }
 }
 
 fn resolve_folder(src: &mut SourceArgs) -> Result<Location> {
@@ -213,6 +211,7 @@ fn resolve_folder(src: &mut SourceArgs) -> Result<Location> {
             rp: None,
             read_ahead: src.read_ahead * 1024 * 1024,
             origin: None,
+            view: None,
         });
     }
     let dbs = dir_names(&src.data_path);
@@ -257,5 +256,6 @@ fn resolve_folder(src: &mut SourceArgs) -> Result<Location> {
         rp: Some(rp),
         read_ahead: src.read_ahead * 1024 * 1024,
         origin: None,
+        view: None,
     })
 }

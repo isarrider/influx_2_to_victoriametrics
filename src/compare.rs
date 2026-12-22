@@ -994,7 +994,8 @@ pub fn run(
             if loc.is_none() {
                 loc = Some(
                     location::resolve(src)
-                        .context("no export file for the chunk, and the source is not known")?,
+                        .context("no export file for the chunk, and the source is not known")
+                        .and_then(|l| Ok(crate::view::with_aside(l, src, st)?.0))?,
                 );
             }
             let l = loc.as_ref().unwrap();

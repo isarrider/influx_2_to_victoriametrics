@@ -148,7 +148,7 @@ pub fn run(
     sample_hours: u64,
 ) -> Result<u8> {
     common.ensure_export_dir()?;
-    let loc = location::resolve(src)?;
+    let (loc, _) = crate::view::with_aside(location::resolve(src)?, src, &Default::default())?;
     let bucket = Bucket::open(&loc)?;
     let (start, end) = window(src, win, &bucket)?;
     let bucket_id = loc.describe();

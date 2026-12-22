@@ -143,7 +143,7 @@ pre.log .e { color: var(--bad-ink); font-weight: 600; } pre.log .w { color: var(
 #nmTable tr.off td { opacity: .5; } #nmTable tr.one td { background: var(--page); border-bottom-color: transparent; }
 #nmTable .pv { font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; } #nmTable .joins { color: var(--good-ink); font-weight: 600; }
 #nmTable .ex { font: 11px ui-monospace, monospace; padding: 1px 7px; margin: 3px 4px 0 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
-.chip.aside { background: var(--warn); color: #000; white-space: nowrap; display: inline-block; }
+.asel { display: block; margin-top: 4px; }
 .fl { margin: 3px 0; overflow-wrap: anywhere; } .fl.no { opacity: .65; }
 .meas details { min-width: 280px; }
 .meas { color: var(--ink2); font-size: 12px; max-width: 460px; }
@@ -467,10 +467,12 @@ function renderChoose(c) {
   const sig = JSON.stringify([c.state, c.error, c.items, busy]);
   if (sig !== chooseSig && !(document.activeElement && document.activeElement.closest && document.activeElement.closest("#chooseTable input[type=text]"))) {
     chooseSig = sig;
-    const rows = (c.items || []).map((i) => {
+    const rows = (c.items || []).filter((i) => !i.aside).map((i) => {
+      const only = (c.items || []).find((x) => x.aside && x.key === i.key + "-aside");
       const b = i.before, open = b && b.phase !== "finished";
       const f = form[i.key] ??= { on: false, vm_db: (b ? b.vm_db : c.defaults.vm_db) || "", start: (open && b.start) || c.defaults.start || "", end: (open && b.end) || c.defaults.end || "",
-        rules: (b && b.rules) || c.defaults.rules || {}, locked: !!open && (b.done > 0 || b.phase === "stopped"), db_label: c.defaults.db_label || "db", label: i.name || i.sub };
+        rules: (b && b.rules) || c.defaults.rules || {}, locked: !!open && (b.done > 0 || b.phase === "stopped"), aside: "with", has_aside: !!only, db_label: c.defaults.db_label || "db", label: i.name || i.sub };
+      busy[i.key] ??= busy[i.key + "-aside"];
       if (busy[i.key]) f.on = false;
       const before = busy[i.key] ? `<b>${busy[i.key] === "running" ? "running" : "waiting"}</b>`
         : !b ? `<span class="muted">–</span>`
@@ -481,11 +483,11 @@ function renderChoose(c) {
       const inp = (n, ph, list) => `<input type="text" data-key="${esc(i.key)}" data-f="${n}" value="${esc(f[n])}" placeholder="${ph}" aria-label="${n} for ${esc(i.name || i.sub)}"${list ? ' list="chDbs"' : ""} spellcheck="false">`;
       return `<tr class="${f.on ? "on" : ""} ${i.system ? "sys" : ""}" data-row="${esc(i.key)}">
         <td><input type="checkbox" data-key="${esc(i.key)}" ${f.on ? "checked" : ""} ${busy[i.key] || c.state !== "ready" ? "disabled" : ""} aria-label="select ${esc(i.name || i.sub)}"></td>
-        <td><span class="nm">${esc(i.name || "(name unknown)")}</span>${i.aside ? ' <span class="chip aside" title="InfluxDB does not read these files. They are imported on their own, only what is missing in the others.">set aside</span>' : ""}${i.system ? ' <span class="muted">InfluxDB internal</span>' : ""}<br><span class="mono muted">${esc(i.sub)}</span></td>
+        <td><span class="nm">${esc(i.name || "(name unknown)")}</span>${i.system ? ' <span class="muted">InfluxDB internal</span>' : ""}<br><span class="mono muted">${esc(i.sub)}</span></td>
         <td class="n">${fmtBytes(i.bytes)}${i.keys != null ? `<br><span class="muted">${fmtInt(i.keys)} series</span>` : ""}</td>
         <td class="mono" style="white-space:nowrap">${day(i.first)}<br>${day(i.last)}</td>
-        <td class="meas">${fileList(i)}${(i.files || []).length ? "" : (i.measurements || []).map(([m, n]) => `<span title="${fmtInt(n)} series">${esc(m)}</span>`).join(", ") || "–"}${more > 0 ? ` <i>and ${fmtInt(more)} more</i>` : ""}${i.keys != null ? `<br><button type="button" class="pt" data-names="${esc(i.key)}">choose &amp; rename…</button> ${rulesText(f)}` : ""}</td>
-        <td>${before}</td>
+        <td class="meas">${i.version ? "" : fileList(i)}${i.version === 0 ? "" : (i.measurements || []).map(([m, n]) => `<span title="${fmtInt(n)} series">${esc(m)}</span>`).join(", ") || "–"}${more > 0 ? ` <i>and ${fmtInt(more)} more</i>` : ""}${i.keys != null ? `<br><button type="button" class="pt" data-names="${esc(i.key)}">choose &amp; rename…</button> ${rulesText(f)}` : ""}${i.version ? fileList(i) : ""}${only ? `<label class="asel">set-aside files: <select data-key="${esc(i.key)}" data-f="aside">${[["with", "import with the rest"], ["only", "import only these"], ["off", "leave out"]].map(([v, t]) => `<option value="${v}" ${f.aside === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>` : ""}</td>
+        <td>${before}${only && only.before ? `<br><span class="muted">set-aside files: ${only.before.phase === "finished" ? "✓ done" : `${fmtInt(only.before.done)} of ${fmtInt(only.before.total)}`}</span>` : ""}</td>
         <td>${inp("vm_db", "none", true)}</td><td>${inp("start", "oldest point")}</td><td>${inp("end", "last point")}</td></tr>`;
     }).join("");
     $("chooseTable").innerHTML = c.state === "error" ? `<tr><td class="err">${esc(c.error)}</td></tr>`
@@ -498,7 +500,7 @@ function renderChoose(c) {
 function fileList(i) {
   const l = i.files || []; if (!l.length) return "";
   const used = l.filter((f) => f.used).length, day = (t) => t ? t.slice(0, 10) : "";
-  return `<details ${l.length < 9 ? "open" : ""}><summary>${fmtInt(l.length)} file${l.length > 1 ? "s" : ""}${i.aside ? " InfluxDB does not read" : " told by content"}, ${fmtInt(used)} used</summary>`
+  return `<details ${l.length < 9 ? "open" : ""}><summary>${fmtInt(l.length)} file${l.length > 1 ? "s" : ""}${i.version ? " InfluxDB has set aside" : " told by content"}, ${fmtInt(used)} ${i.version ? "with missing data" : "used"}</summary>`
     + l.map((f) => `<div class="fl ${f.used ? "" : "no"}"><b>${f.used ? "✓" : "–"}</b> <span class="mono">${esc(f.name)}</span> ${f.first ? `<b>${day(f.first)}${day(f.last) !== day(f.first) ? " … " + day(f.last) : ""}</b> ` : ""}${esc(f.note)}</div>`).join("") + "</details>";
 }
 function chooseButton() {
@@ -635,14 +637,14 @@ $("chStart").onclick = () => startChosen(false);
 $("chAnyway").onclick = () => startChosen(true);
 $("chCancel").onclick = () => $("chExists").classList.add("hidden");
 async function startChosen(anyway) {
-  const items = Object.entries(form).filter(([, f]) => f.on).map(([key, f]) => ({ key, vm_db: f.vm_db, start: f.start, end: f.end, ...rulesOf(f) }));
+  const items = Object.entries(form).filter(([, f]) => f.on).map(([key, f]) => ({ key: key + (f.aside === "only" ? "-aside" : ""), without_aside: f.aside === "off", vm_db: f.vm_db, start: f.start, end: f.end, ...rulesOf(f) }));
   $("chExists").classList.add("hidden");
   $("chStart").disabled = true; $("chMsg").innerHTML = '<span class="muted">checking whether VictoriaMetrics already has this data…</span>';
   try {
     const r = await fetch("api/start", { method: "POST", headers: { "Content-Type": "application/json", "X-I2VM": "1" }, body: JSON.stringify({ items, anyway }) });
     const j = await r.json();
     if (j.exists) {
-      $("chExistsList").innerHTML = j.exists.map(([n, t]) => `<li><b>${esc(n)}</b> ${esc(t)}</li>`).join("");
+      $("chExistsList").innerHTML = j.exists.map(([n, t]) => `<li><b>${esc(n)}</b> ${esc(t)}</li>`).join("") + (Object.values(form).some((f) => f.on && f.has_aside && f.aside === "with") ? "<li>Imported before without the set-aside files? Then choose <b>import only these</b> next to them.</li>" : "");
       $("chExists").classList.remove("hidden"); $("chMsg").textContent = "";
       chooseButton();
       return;

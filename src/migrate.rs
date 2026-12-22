@@ -46,6 +46,7 @@ use crate::state::State;
 use crate::status;
 use crate::stop;
 use crate::timeutil::{ns, rfc3339, ChunkSpan, Time};
+use crate::view;
 
 /// How often a progress line is written.
 const PROGRESS_EVERY: Duration = Duration::from_secs(15);
@@ -128,8 +129,9 @@ pub fn run(
     let run_t0 = Instant::now();
     let run_wall0 = now_wall();
     // InfluxDB 1.x (database/retention policy) or 2.x (bucket)
-    let loc = location::resolve(src)?;
-    location::note_aside(&loc);
+    let (loc, aside) = view::with_aside(location::resolve(src)?, src, st)?;
+    st.aside = aside.iter().map(|f| f.name.clone()).collect();
+    view::report(&aside);
     st.set_location(&loc);
     let t0 = Instant::now();
     let mut cmp = cmp.clone();
@@ -187,8 +189,8 @@ pub fn run(
         "source": {
             "influx_version": loc.version,
             "describe": bucket_id,
-            "data": loc.data_dir(),
-            "wal": loc.wal_dir(),
+            "data": loc.own_data_dir(),
+            "wal": loc.own_wal_dir(),
             "tsm_files": ntsm,
             "wal_segments": nwal,
             "read_ahead_mib": loc.read_ahead / (1024 * 1024),
@@ -787,6 +789,10 @@ pub fn run(
             .position(|r| r.0 == "Time")
             .unwrap_or(rows.len());
         rows.insert(at, ("Files compared".into(), f));
+    }
+    for f in &aside {
+        let text = view::outcome(f, st, cmp.check == Check::Off);
+        rows.push(("Set-aside file".into(), text));
     }
     if let Some(r) = &report {
         rows.push(("Gaps in InfluxDB".into(), r.gaps.summary()));

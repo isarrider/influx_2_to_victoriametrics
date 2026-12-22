@@ -85,6 +85,7 @@ fn wal_or_empty(wal: &Path) -> Result<PathBuf> {
 ///
 /// Both ends are inclusive, so the end is given as "1 ns before the next chunk".
 pub fn exporter(loc: &Location, start: Time, end: Time) -> Result<Command> {
+    loc.sync()?;
     let (s, e) = (rfc3339_nano(start, 0), rfc3339_nano(end, 1));
     if loc.version == 2 {
         let bin = find_influxd().context(

@@ -248,7 +248,7 @@ fn print_aside(dirs: &[std::path::PathBuf]) {
     print_found("Files InfluxDB does not read:", &found);
     if found.iter().any(|f| f.used) {
         println!();
-        println!("They have data that is missing in the others. ASIDE=true imports only these.");
+        println!("They have data that is missing in the others, and are imported with them (ASIDE=with, the default).");
     }
 }
 
