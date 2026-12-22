@@ -388,7 +388,7 @@ grep -q "lines imported in" "$WORK/again.log" && { echo "FAIL: imported although
 again -e ALLOW_EXISTING=true && { echo "FAIL: duplicates not found"; exit 1; }
 { grep -q "DIFF_COUNT" "$WORK/again.log" && grep -q "differing points listed" "$WORK/again.log"; } || { echo "FAIL: duplicates not reported"; tail -30 "$WORK/again.log"; exit 1; }
 
-echo "== Stop button: ends the run, not the program; continued from the list, without a volume"
+echo "== Pause and Stop button: ends the run, not the program; continued from the list, without a volume"
 docker run -d --name i2vm-choose --network "$NET" -p 127.0.0.1:18083:4444 -v i2vm-influx-data:/var/lib/influxdb2:ro \
   -e VM_URL=http://victoriametrics:8428 -e BATCH_BYTES=1500 -e PIPELINE=false "$IMAGE" >/dev/null
 api_stop() { curl -s -X POST -H 'X-I2VM: 1' http://127.0.0.1:18083/api/stop; }
@@ -412,9 +412,16 @@ for _ in $(seq 100); do
   python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(not (d.get('can_stop') and d['totals']['sent'] > 500))" "$WORK/stop.json" && break
   sleep 0.05
 done
+# the slider: paused means nothing moves, then it goes on
+api_speed() { curl -s -X POST -H 'X-I2VM: 1' -d "{\"percent\":$1}" http://127.0.0.1:18083/api/speed; }
+sent() { curl -fsS http://127.0.0.1:18083/api/status > "$WORK/speed.json"; python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['totals']['sent'])" "$WORK/speed.json"; }
+api_speed 0 >/dev/null; sleep 1; a=$(sent); sleep 2; b=$(sent)
+[ "$a" = "$b" ] || { echo "FAIL: not paused ($a -> $b)"; exit 1; }
+api_speed 20 | grep '"percent":20' || { echo "FAIL: speed"; exit 1; }
 grep -q stopping <<< "$(api_stop)" || { echo "FAIL: stop refused"; exit 1; }
 wait_for stopped
 [ "$(docker inspect -f '{{.State.Running}}' i2vm-choose)" = true ] || { echo "FAIL: the program ended"; exit 1; }
+api_speed 100 >/dev/null
 api_start "$BODY" >/dev/null
 wait_for finished
 docker logs i2vm-choose > "$WORK/stop.log" 2>&1
@@ -423,6 +430,28 @@ grep -E "stopped after|resuming" "$WORK/stop.log"
 docker stop -t 20 i2vm-choose >/dev/null
 [ "$(docker inspect -f '{{.State.ExitCode}}' i2vm-choose)" = 0 ] || { echo "FAIL: exit code"; exit 1; }
 docker rm i2vm-choose >/dev/null
+
+echo "== EXCLUDE and RENAME: special characters, one series, a series continued by live data"
+curl -fsS -X POST "http://127.0.0.1:18428/write?db=renamed" --data-binary \
+  ',src=pv\ power,note=a\,\ b\=c power=1 1717200000000000000'
+docker run --rm --network "$NET" -v i2vm-influx-data:/var/lib/influxdb2:ro -e "BUCKET_ID=$BUCKET_ID" \
+  -e VM_URL=http://victoriametrics:8428 -e VM_DB=renamed -e STATUS_KEEP=false -e EXCLUDE='*_str, state_*' \
+  -e RENAME='W_value => power{src="$entity_id",note="a, b=c"}; °C_value{domain="sensor",entity_id="wohnzimmer_temp"} => temp $domain; kWh_value => energy' \
+  "$IMAGE" > "$WORK/rename.log" 2>&1 || { echo "FAIL: rename"; tail -30 "$WORK/rename.log"; exit 1; }
+{ grep -q "all series match" "$WORK/rename.log" && grep -q "via influxd" "$WORK/rename.log"; } || { echo "FAIL: rename does not match"; exit 1; }
+curl -fsS -X POST http://127.0.0.1:18428/internal/force_flush
+curl -fsS -G "http://127.0.0.1:18428/api/v1/series?start=1" --data-urlencode 'match[]={db="renamed"}' > "$WORK/renamed.json"
+python3 - "$WORK/renamed.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))["data"]
+names = sorted(m["__name__"] for m in s)
+print(names)
+power = [m for m in s if m["__name__"] == "power"]
+assert power == [{"__name__": "power", "db": "renamed", "src": "pv power", "note": "a, b=c"}], power  # one series, old and live
+assert {"__name__": "temp sensor", "db": "renamed", "domain": "sensor", "entity_id": "wohnzimmer_temp"} in s, s
+assert {"__name__": "energy", "db": "renamed", "domain": "sensor", "entity_id": "house_meter"} in s, s
+assert not [n for n in names if n.endswith("_str") or n.startswith("state_") or n in ("W_value", "kWh_value")], names
+PY
 
 echo "== other data in VictoriaMetrics is not a difference (no db label, check of the own metrics only)"
 docker run --rm --network "$NET" -v i2vm-influx-data:/var/lib/influxdb2:ro -e "BUCKET_ID=$BUCKET_ID" \

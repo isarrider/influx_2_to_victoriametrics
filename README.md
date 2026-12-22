@@ -226,9 +226,12 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 | `RETENTION_POLICY` | the only one | Required when the database has several |
 | **Time window** | | |
 | `START` | oldest point | RFC3339. Empty = oldest point from the TSM files (offline); if those have no data yet, ask the InfluxDB API |
-| `END` | `now` | RFC3339, exclusive. Without it everything InfluxDB has is migrated, WAL included. Only needed if something already writes the same data to VictoriaMetrics: then set it to the moment that started (your cut-over time) |
+| `END` | last point | RFC3339, exclusive. Without it everything InfluxDB has is migrated, WAL included. Only needed if something already writes the same data to VictoriaMetrics: then set it to the moment that started (your cut-over time) |
 | `CHUNK` | `shard` | Unit of import, check and resume. `shard`: one chunk per InfluxDB shard (folder of TSM files; 7 days for buckets / retention policies with infinite retention), so every file is read by exactly one chunk and import and check read it together (see [Speed](#speed)). Or `year`, `month`, `week`, `day` (calendar). Keep the same value for an export folder: i2vm refuses a folder filled with another `CHUNK` |
 | `FORCE` | `false` | Redo chunks that `state.json` marks as done (re-importing creates duplicates, see below) |
+| `EXCLUDE` | – | Do not import these: names as in VictoriaMetrics, `*` = anything, separated by commas, e.g. `*_str, sun_*`. See [Choosing and renaming](#choosing-and-renaming-series) |
+| `RENAME` | – | Import under other names: `old => new`, separated by `;` or lines, e.g. `PV_power => W_value{entity_id="meter_$id"}` |
+| `SPEED` | `100` | Percent of the time i2vm works (1-100), to keep the machine usable. Can be changed in the page |
 | `ALLOW_EXISTING` | `false` | Import even if VictoriaMetrics already holds points of the same series in the time range. Without it, i2vm refuses, see [Importing twice](#importing-twice) |
 | **Destination** | | |
 | `VM_URL` | `http://victoriametrics:8428` | VictoriaMetrics single-node URL (or vmauth in front of a cluster) |
@@ -304,7 +307,7 @@ It updates itself every second (adjustable on the page; i2vm samples once a seco
 
 Details:
 
-* **What it can do**: show, download, start entries of the list when no bucket was set ([details](#choosing-in-the-page)), and **stop the current run** (■ stop, asks once more). Stopping works like Ctrl+C: the current batch is still sent and the exact position is noted, but i2vm and the page keep running. It cannot change a running migration. Only the files listed above are downloadable. Bind it to one interface with `STATUS_BIND` (e.g. `127.0.0.1` behind a reverse proxy; relative URLs, so a sub-path works), or switch it off with `STATUS_PORT=0`. There is no login: series names and paths are visible to whoever reaches the port.
+* **What it can do**: show, download, start entries of the list when no bucket was set ([details](#choosing-in-the-page)), and **stop the current run** (■ stop, asks once more). Stopping works like Ctrl+C: the current batch is still sent and the exact position is noted, but i2vm and the page keep running. The **speed slider** slows the run down while it is going, or pauses it ([details](#speed-slider)). Only the files listed above are downloadable. Bind it to one interface with `STATUS_BIND` (e.g. `127.0.0.1` behind a reverse proxy; relative URLs, so a sub-path works), or switch it off with `STATUS_PORT=0`. There is no login: series names and paths are visible to whoever reaches the port.
 * **The page stays after the run** (`STATUS_KEEP=true`, the default) until Ctrl+C / `docker stop`; the exit code is still that of the run (0 all OK, 1 differences or error, 130 stopped during the run). For scripts and cron jobs set `STATUS_KEEP=false`.
 * **Do I need the export volume?** Only to be able to resume, or to keep the files:
 
@@ -340,6 +343,37 @@ Without `BUCKET_ID`, `BUCKET` or `DATABASE`, `migrate` does not know what to do,
 * **Resume**: each bucket has its own folder in the export folder (`/export/<bucket id>`). Start the container again, and the list shows how far each one got, with the settings you used; Start continues exactly there. If you set `BUCKET_ID` later instead, i2vm finds that folder too.
 * **Who may start?** There is no login. Whoever can open the page can start what is in the list, but nothing else: the target (`VM_URL`) and all paths come only from the `docker run` command, so the data cannot be sent anywhere else. `STATUS_BIND=127.0.0.1` limits the page to the machine itself.
 * It needs a page that stays open: with `STATUS_KEEP=false` or `STATUS_PORT=0`, a missing bucket is an error as before. Loose files and backups with a single bucket start right away, because there is nothing to choose.
+
+### Choosing and renaming series
+
+*choose & rename…* next to a bucket lists everything in it by measurement and field, with size and number of series:
+
+* **Ticks** decide what is imported. Excluded data is not even read. Text values can be unticked with one click (VictoriaMetrics has no text, it stores them as 0).
+* **New name**: empty means the name VictoriaMetrics gives by itself (`measurement_field`). Below the field you see the exact result, and what VictoriaMetrics already has under that name; a click on such an example takes over its name and labels.
+* **✓ continues the series already there** appears when name and all labels are the same as those of an existing series, including the db label. Old and new data then form one line.
+
+| New name | Result |
+|---|---|
+| `W_value` | this name, the labels stay |
+| `W_value{entity_id="meter_b"}` | this name and exactly these labels |
+| `W_value{entity_id="meter_$id"}` | `$id` = old value of the label `id`, so one rule fits many series |
+
+*▸ n series* opens the single series, which can have rules of their own; they go before the rule for the name. If several series become one, the page and the log say so: fine if they follow each other in time (a replaced device), otherwise their points are mixed.
+
+Without the page: `EXCLUDE` and `RENAME`, with old names as VictoriaMetrics would call them, without the db label:
+
+```bash
+-e EXCLUDE='*_str, PV_debug' \
+-e RENAME='PV_power => W_value{entity_id="meter_$id"}; PV_power{id="b"} => W_value{entity_id="garage"}'
+```
+
+The settings are stored in `state.json`, and a run is always continued with those it was started with. The check knows them, too: the import rewrites the lines, while the check works out the expected series from the original line of InfluxDB's exporter, so a mistake would show up. They need `DECODER=native` (the default).
+
+### Speed slider
+
+While something is running, the top of the page has a slider and a pause button. The speed is a share of the time: at 50 % i2vm works half of the time and rests the other half, in very short turns. That slows down reading, decoding and uploading, and also the check with `influxd` / `influx_inspect`, which have to wait until i2vm reads on. A change takes effect at once, and the time left follows. Paused, everything stays open and continues with the next line; unlike after a stop, nothing has to be started again. `SPEED=30` sets the speed to start with.
+
+*freeze page* is something else: it only stops the refresh of the page.
 
 ### Gaps in the data
 
@@ -578,6 +612,11 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 * Points that exist in several TSM files (before InfluxDB compacted them) are emitted once per file. With `-dedup.minScrapeInterval=1ms`, VictoriaMetrics keeps one of them.
 * Delete entries that are still in the WAL are not applied. A delete is normally applied to the TSM files within minutes, so this only matters if you delete data and migrate right after.
 
+## Upgrading from 2.4
+
+* The window now ends at the last point of InfluxDB, even if `END` is later or not set. Live data after it no longer counts as `EXTRA_IN_VM`, and is no reason to refuse the import.
+* The button *pause* of the page, which stopped its refresh, is called *freeze page*. *pause* now pauses the migration.
+
 ## Upgrading from 2.2
 
 * i2vm refuses to import data VictoriaMetrics already holds ([Importing twice](#importing-twice)). If you import on top on purpose (e.g. with deduplication), set `ALLOW_EXISTING=true`.
@@ -670,6 +709,7 @@ On every push:
 * **No WAL folder** (1.x): a copy of only `data/` must be migrated and checked by `influx_inspect`; a failing exporter must stop the run with its own message, and the next run must continue.
 * **`SOURCE`** (both end-to-end tests): real backups made by InfluxDB 1.11 (portable and legacy), 2.7 and 2 (gzip and uncompressed), and a flat folder of loose TSM files with tombstones. The export from each, with our decoder and with `influxd`, must hold **exactly the points of the live data**; complete migrations from them must match too.
 * **Choosing in the page**: started without a bucket, the list must have the right name (from `influxd.bolt`), time range and measurements; a start is refused without the page's header and for anything not in the list; stopped halfway, a new container must show the progress and resume; `BUCKET_ID` afterwards must not import anything again; unlabelled data must match next to labelled data.
+* **Choosing and renaming**: with special characters in names and labels, for one series, and continued by live data; checked by `influxd`, and the resulting series are compared exactly.
 * **Importing twice**: the same bucket without its folder must be refused, in the page and on the command line; with `ALLOW_EXISTING` the check must find the duplicates.
 * **Stop button**: must end the run but not the program; started again from the list, the run must continue and match, without a volume.
 * **Image**: must not declare volumes.
