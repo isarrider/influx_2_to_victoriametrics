@@ -64,6 +64,38 @@ Suggested settings for the largest bucket:
 
 A compose example is in [`docker-compose.example.yml`](docker-compose.example.yml).
 
+## Backups, loose files, or any data folder: `SOURCE`
+
+Mount whatever you have at `/source`. i2vm looks inside and finds out what it is:
+
+```bash
+docker run --rm -v /path/to/it:/source:ro ghcr.io/isarrider/influx_2_victoriametrics:latest inspect
+```
+
+| At `/source` | What i2vm does | You have to set |
+|---|---|---|
+| 2.x data folder (with `engine/`) | reads it in place | `BUCKET_ID` |
+| 1.x data folder (with `data/`, `wal/`) | reads it in place | `DATABASE` |
+| Backup made with `influx backup` (2.x) | unpacks the bucket, then reads it | `BUCKET_ID` or `BUCKET` (the name, no API needed); nothing if there is only one |
+| Backup made with `influxd backup -portable` or `influxd backup` (1.x) | unpacks the database, then reads it | `DATABASE`, `RETENTION_POLICY`; nothing if there is only one |
+| Loose `.tsm` files, in any subfolders | links them, no copy | nothing |
+
+```bash
+docker run --rm -p 4444:4444 \
+  -v /path/to/backup:/source:ro -v i2vm-export:/export \
+  -e BUCKET=home_assistant \
+  -e VM_URL=http://victoriametrics:8428 \
+  ghcr.io/isarrider/influx_2_victoriametrics:latest
+```
+
+* **Everything else works as usual**: the check by InfluxDB's own exporter, one chunk per shard, stop and resume, the status page.
+* **Backups need space.** TSM files are read at random positions, which does not work inside a `.tar.gz`, so the chosen bucket is unpacked first: into `<EXPORT_DIR>/unpacked`, or into `WORK_DIR` if the disk there is too small. i2vm checks the free space before it starts, keeps finished shards if you stop, and deletes the folder after a successful run. The backup itself is only read.
+* **Several backups in one folder**: the newest one that has the bucket or database is used.
+* **Refused instead of guessed**: a backup with missing files, a damaged archive, and an *incremental* 1.x backup (`….00` and `….01` for the same shard), because its files hold points twice. Make a full one with `influxd backup -portable`.
+* **Loose files** all go into one migration, so put only files of one bucket or database there. If they are still in their shard folders, i2vm notices a mix and asks you to choose. `.tombstone` files (deleted data) next to the `.tsm` files are respected, `.wal` files are read too. Files whose times overlap become one chunk.
+* An old and a compacted version of the same data (`000000001-000000001.tsm` next to `000000004-000000002.tsm`, copied at different times) hold the same points twice. Copy the files of a stopped InfluxDB in one go.
+* `SOURCE` takes precedence over `ENGINE_PATH` and `DATA_PATH`, if `/source` exists. InfluxDB 3 is not supported.
+
 ## InfluxDB 1.x
 
 Mount the 1.x data directory (the one containing `data/`, `wal/` and `meta/`, usually `/var/lib/influxdb`) read-only at `/var/lib/influxdb` and name the database. i2vm detects the version from what is mounted (`INFLUX_VERSION=auto`):
@@ -162,6 +194,8 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 | **Source** | | |
 | `DECODER` | `native` | `native`: i2vm's decoder streams to VM (no temp files). `influxd`: the 1.0 flow with `.lp.gz` files |
 | `READ_AHEAD` | `8` | MiB the decoder asks the kernel to read ahead: exactly the TSM blocks it needs next, read in the background while it decodes. Mainly for SD cards and HDDs. `0` = off |
+| `SOURCE` | `/source` | Any InfluxDB data: data folder, backup or loose `.tsm` files ([details](#backups-loose-files-or-any-data-folder-source)). Used if the folder exists |
+| `WORK_DIR` | `<EXPORT_DIR>/unpacked` | Where backups are unpacked; deleted after a successful run |
 | `INFLUX_VERSION` | `auto` | `auto`: 2.x if `ENGINE_PATH/data` exists, else 1.x if `DATA_PATH` exists. Or `1` / `2` |
 | *2.x* | | |
 | `ENGINE_PATH` | `/var/lib/influxdb2/engine` | InfluxDB 2 engine directory |
@@ -464,6 +498,11 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 * Points that exist in several TSM files (before InfluxDB compacted them) are emitted once per file. With `-dedup.minScrapeInterval=1ms`, VictoriaMetrics keeps one of them.
 * Delete entries that are still in the WAL are not applied. A delete is normally applied to the TSM files within minutes, so this only matters if you delete data and migrate right after.
 
+## Upgrading from 1.9
+
+* **Fixed: 1.8 and 1.9 could stop after the first chunk and still say "all series match".** It happened when the first chunk had no data, which with `CHUNK=shard` is the case for almost every bucket (START is midnight, the oldest point is later that day), and with calendar chunks for a month without data. If your report shows `0 / 0` series and `1 of … chunks done`, nothing is broken in your data: run it again.
+* New: `SOURCE` for backups, loose `.tsm` files and any data folder.
+
 ## Upgrading from 1.8
 
 * **New name**: the repository is now `influx_2_victoriametrics` (it was `influx_2_to_victoriametrics`), and the image is `ghcr.io/isarrider/influx_2_victoriametrics`. GitHub redirects the old links, but Docker does not: the old image stays at its last version, so change the image name in your commands and compose files. Volumes and export folders are not affected.
@@ -530,6 +569,8 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 
 On every push:
 
+* **`SOURCE`** (both end-to-end tests): real backups made by InfluxDB 1.11 (portable and legacy), 2.7 and 2 (gzip and uncompressed), and a flat folder of loose TSM files with tombstones. The export from each, with our decoder and with `influxd`, must hold **exactly the points of the live data**; complete migrations from them must match too.
+* **Gaps**: START before the oldest point and months without data must not stop a run.
 * **Rust job**: `cargo fmt --check`, `cargo clippy -D warnings` and the unit tests (the check's fast path against the full parse on 200 000 random lines (escapes, strings, several fields, comments, CRLF), shard chunk boundaries and labels, upload with and without the sender thread against a mock VM incl. an upload error mid-run with an exact confirmed count, read-ahead range merging and window, status web server incl. refused paths and methods, /proc parsing, history downsampling, all TSM codecs incl. CRC check, tombstone versions, WAL incl. a partial last entry, Go float formatting, line-protocol parser and escaping, chunk boundaries, TSM index reader incl. truncated files, compare naming and statuses, state.json compatibility with 0.x, report formatting).
 * **End-to-end**: [`tests/integration.sh`](tests/integration.sh) builds the Docker image and runs it against InfluxDB `2.7-alpine` and `2-alpine`:
 
