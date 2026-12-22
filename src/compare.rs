@@ -84,6 +84,65 @@ pub struct LpAgg<'a> {
     pub aggs: HashMap<String, Agg>,
     /// unparsable lines
     pub bad: u64,
+    /// Fast path: InfluxDB's exporters (and our decoder) write all points of one series and
+    /// field one after another, so most lines start exactly like the previous one. Then only
+    /// value and timestamp are new: `prefix` is the previous line up to and including the `=`
+    /// of its (single) field, `key` the VictoriaMetrics series key computed for it.
+    last: Option<(Vec<u8>, String)>,
+    /// false = always the full parse (tests compare both)
+    fast: bool,
+}
+
+/// Split a single-field line into (prefix up to and including the field's `=`, value,
+/// timestamp). `None` for anything else (several fields, missing parts, extra spaces):
+/// those lines take the full parse, so the fast path never decides anything on its own.
+fn split_single_field(b: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    // measurement+tags end at the first unescaped space
+    let mut i = 0;
+    while i < b.len() && b[i] != b' ' {
+        i += if b[i] == b'\\' { 2 } else { 1 };
+    }
+    // field key ends at the first unescaped '='
+    let mut j = i + 1;
+    while j < b.len() && b[j] != b'=' {
+        if b[j] == b' ' || b[j] == b',' {
+            return None;
+        }
+        j += if b[j] == b'\\' { 2 } else { 1 };
+    }
+    if j >= b.len() {
+        return None;
+    }
+    let v0 = j + 1;
+    let v1 = if b.get(v0) == Some(&b'"') {
+        // string value: to the closing unescaped quote
+        let mut k = v0 + 1;
+        loop {
+            match b.get(k)? {
+                b'\\' => k += 2,
+                b'"' => break k + 1,
+                _ => k += 1,
+            }
+        }
+    } else {
+        let mut k = v0;
+        while k < b.len() && b[k] != b' ' {
+            if b[k] == b',' || b[k] == b'"' || b[k] == b'\\' {
+                return None; // several fields, or something unusual
+            }
+            k += 1;
+        }
+        k
+    };
+    // exactly one space, then the timestamp and nothing else
+    if b.get(v1) != Some(&b' ') {
+        return None;
+    }
+    let ts = &b[v1 + 1..];
+    if ts.is_empty() || !ts.iter().all(|c| c.is_ascii_digit() || *c == b'-') {
+        return None;
+    }
+    Some((&b[..v0], &b[v0..v1], ts))
 }
 
 impl<'a> LpAgg<'a> {
@@ -95,11 +154,67 @@ impl<'a> LpAgg<'a> {
             hi_ms,
             aggs: HashMap::new(),
             bad: 0,
+            last: None,
+            fast: true,
         }
     }
 
     /// Add one line (with or without trailing newline).
     pub fn add(&mut self, raw: &[u8]) {
+        if self.fast && self.add_fast(raw) {
+            return;
+        }
+        self.add_full(raw);
+    }
+
+    /// The fast path (see [`LpAgg::last`]): only when the line has one field and starts byte
+    /// for byte like the previous line. Returns false to let the full parse handle the line.
+    fn add_fast(&mut self, raw: &[u8]) -> bool {
+        let Some((prefix, key)) = self.last.as_ref() else {
+            return false;
+        };
+        let line = raw.strip_suffix(b"\n").unwrap_or(raw);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if !line.starts_with(prefix) {
+            return false;
+        }
+        let Some((p, value, ts)) = split_single_field(line) else {
+            return false;
+        };
+        if p.len() != prefix.len() {
+            return false;
+        }
+        let (Ok(value), Some(ts_ns)) = (
+            std::str::from_utf8(value),
+            std::str::from_utf8(ts)
+                .ok()
+                .and_then(|t| t.parse::<i64>().ok()),
+        ) else {
+            return false;
+        };
+        // from here on exactly what the full parse does for this line
+        let ts_ms = ts_ns.div_euclid(1_000_000);
+        if ts_ms < self.lo_ms || ts_ms > self.hi_ms {
+            return true;
+        }
+        let v = match lineproto::field_value(value) {
+            FieldValue::Num(v) => v,
+            FieldValue::Str if self.cmp.string_fields == StringFields::Zero => 0.0,
+            FieldValue::Str | FieldValue::Invalid => return true,
+        };
+        match self.aggs.get_mut(key) {
+            Some(a) => a.add(Some(v), ts_ms),
+            None => self
+                .aggs
+                .entry(key.clone())
+                .or_default()
+                .add(Some(v), ts_ms),
+        }
+        true
+    }
+
+    /// The full parse of one line (and the cache for the fast path).
+    fn add_full(&mut self, raw: &[u8]) {
         let text = String::from_utf8_lossy(raw);
         let line = text.trim_end_matches(['\n', '\r']);
         if line.is_empty() || line.starts_with('#') {
@@ -128,6 +243,18 @@ impl<'a> LpAgg<'a> {
             }
         }
         let nfields = p.fields.len();
+        // a single-field line: remember prefix and series key for the following lines
+        self.last = None;
+        if nfields == 1 {
+            let bytes = line.as_bytes();
+            if let Some((prefix, _, _)) = split_single_field(bytes) {
+                let key = series_key(
+                    &metric_name(self.cmp, &p.measurement, &p.fields[0].0, 1),
+                    &mut labels.clone(),
+                );
+                self.last = Some((prefix.to_vec(), key));
+            }
+        }
         for (field, val) in &p.fields {
             let v = match val {
                 FieldValue::Num(v) => *v,
@@ -628,6 +755,159 @@ mod tests {
         let mut argv = vec!["t"];
         argv.extend_from_slice(extra);
         T::parse_from(argv).c
+    }
+
+    /// Deterministic pseudo-random lines like an exporter writes them: runs of the same series
+    /// and field, plus everything the fast path must hand to the full parse.
+    fn random_lines(n: usize, seed: u64) -> Vec<Vec<u8>> {
+        let mut x = seed;
+        let mut rnd = move |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        let series = [
+            r"°C,domain=sensor,entity_id=wz_temp",
+            r"W,domain=sensor,entity_id=pv\ power,zone=a\,b",
+            r"my\ measurement,entity_id=x",
+            r"state,entity_id=pump",
+            r"m,t=a\=b,empty=",
+            r"m",
+        ];
+        let fields = [r"value", r"esc\ field", r"comma\,f", r"on", r"starts"];
+        let values = [
+            "1.5",
+            "-2",
+            "1e+21",
+            "1.5e-07",
+            "42i",
+            "-7i",
+            "7u",
+            "true",
+            "f",
+            "T",
+            "FALSE",
+            "nan",
+            "abc",
+            r#""text""#,
+            r#""with, comma and = and space""#,
+            r#""say \"hi\" \\ back""#,
+            r#""""#,
+        ];
+        let mut out = Vec::new();
+        let (mut s, mut f, mut v) = (0usize, 0usize, 0usize);
+        let mut ts: i64 = 1_704_067_200_000_000_000;
+        for _ in 0..n {
+            // mostly runs of the same series+field, sometimes a switch
+            if rnd(20) == 0 {
+                s = rnd(series.len() as u64) as usize;
+                f = rnd(fields.len() as u64) as usize;
+                v = rnd(values.len() as u64) as usize;
+            }
+            ts += 1_000_000 * (1 + rnd(90_000) as i64);
+            let val = if rnd(10) == 0 {
+                values[rnd(values.len() as u64) as usize]
+            } else {
+                values[v]
+            };
+            let line = match rnd(40) {
+                0 => format!("{} {}={},other=2i {}", series[s], fields[f], val, ts), // two fields
+                1 => format!("{} {}={}  {}", series[s], fields[f], val, ts),         // double space
+                2 => format!("{} {}={} {}", series[s], fields[f], val, -ts), // before the window
+                3 => "# comment".to_string(),
+                4 => String::new(),
+                5 => format!("{} {}={}", series[s], fields[f], val), // no timestamp
+                6 => format!("{} {}={} {}\r\n", series[s], fields[f], val, ts),
+                _ => format!("{} {}={} {}\n", series[s], fields[f], val, ts),
+            };
+            out.push(line.into_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn fast_path_gives_exactly_the_full_parse_result() {
+        for (seed, extra) in [
+            (1u64, vec![]),
+            (2, vec!["--string-fields", "skip"]),
+            (3, vec!["--skip-single-field"]),
+            (4, vec![]),
+        ] {
+            let cmp = cmp_args(&extra);
+            let lines = random_lines(200_000, seed);
+            let lo = 1_704_067_200_000;
+            let hi = lo + 400 * 86_400_000;
+            let mut fast = LpAgg::new(&cmp, Some("home"), lo, hi);
+            let mut full = LpAgg::new(&cmp, Some("home"), lo, hi);
+            full.fast = false;
+            for l in &lines {
+                fast.add(l);
+                full.add(l);
+            }
+            assert_eq!(fast.bad, full.bad, "seed {seed}");
+            assert_eq!(fast.aggs.len(), full.aggs.len(), "seed {seed}");
+            for (k, a) in &full.aggs {
+                // same additions in the same order: bit-identical sums
+                let b = fast
+                    .aggs
+                    .get(k)
+                    .unwrap_or_else(|| panic!("seed {seed}: {k} missing"));
+                assert_eq!(
+                    (a.count, a.sum.to_bits(), a.first, a.last),
+                    (b.count, b.sum.to_bits(), b.first, b.last),
+                    "seed {seed}: {k}"
+                );
+            }
+            assert!(full.aggs.values().map(|a| a.count).sum::<u64>() > 100_000);
+        }
+    }
+
+    #[test]
+    fn split_single_field_cases() {
+        let ok = |l: &str| {
+            split_single_field(l.as_bytes()).map(|(p, v, t)| {
+                (
+                    String::from_utf8_lossy(p).into_owned(),
+                    String::from_utf8_lossy(v).into_owned(),
+                    String::from_utf8_lossy(t).into_owned(),
+                )
+            })
+        };
+        assert_eq!(
+            ok(r"m,a=b\ c f=1.5 123"),
+            Some((r"m,a=b\ c f=".into(), "1.5".into(), "123".into()))
+        );
+        assert_eq!(
+            ok(r#"m s="a, b=c \"d\"" 5"#),
+            Some(("m s=".into(), r#""a, b=c \"d\"""#.into(), "5".into()))
+        );
+        assert_eq!(ok("m f=1,g=2 5"), None); // two fields
+        assert_eq!(ok(r#"m s="x",g=2 5"#), None); // a string and another field
+        assert_eq!(ok("m f=1  5"), None); // double space
+        assert_eq!(ok("m f=1"), None); // no timestamp
+        assert_eq!(ok("m f=1 5 6"), None); // extra part
+    }
+
+    /// `cargo test --release -- --ignored --nocapture bench_check` : lines per second.
+    #[test]
+    #[ignore]
+    fn bench_check_aggregation() {
+        let cmp = cmp_args(&[]);
+        let lines = random_lines(2_000_000, 7);
+        for fast in [false, true] {
+            let mut a = LpAgg::new(&cmp, Some("home"), 0, i64::MAX);
+            a.fast = fast;
+            let t = std::time::Instant::now();
+            for l in &lines {
+                a.add(l);
+            }
+            let s = t.elapsed().as_secs_f64();
+            println!(
+                "fast={fast}: {:.0} k lines/s",
+                lines.len() as f64 / s / 1000.0
+            );
+        }
     }
 
     #[test]

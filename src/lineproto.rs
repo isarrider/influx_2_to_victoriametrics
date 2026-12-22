@@ -99,7 +99,7 @@ fn split_first(s: &str, sep: char, respect_quotes: bool) -> Option<(String, Stri
 }
 
 /// Parse a field value.
-fn field_value(v: &str) -> FieldValue {
+pub(crate) fn field_value(v: &str) -> FieldValue {
     if v.is_empty() {
         return FieldValue::Invalid;
     }
