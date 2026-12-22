@@ -251,6 +251,7 @@ fn run(mut command: Command) -> anyhow::Result<u8> {
                            win: cli::WindowArgs,
                            vm: cli::VmArgs,
                            mut cmp: cli::CompareArgs| {
+                let _run = stop::RunGuard::begin();
                 common.ensure_export_dir()?;
                 status::init("migrate", Some(&common.export_dir));
                 ramdir::announce();
@@ -277,18 +278,22 @@ fn run(mut command: Command) -> anyhow::Result<u8> {
             }
             let res = one(common, src, win, vm, cmp);
             // after a stop request the page ends too
-            if status.status_keep && page.is_some() && !stop::requested() {
+            if status.status_keep && page.is_some() && !stop::exit_requested() {
                 // log the error now, not only after the page was closed (exit code 1 either way)
                 let res = match res {
                     Err(e) if e.downcast_ref::<stop::Stopped>().is_none() => {
                         log!("ERROR: {e:#}");
                         Ok(1)
                     }
+                    Err(e) => {
+                        log!("stopped - {}", ramdir::resume_hint());
+                        Err(e)
+                    }
                     other => other,
                 };
                 if let Some(url) = page {
                     log!("run ended - the status page stays at {url} until Ctrl+C / docker stop (STATUS_KEEP)");
-                    while !stop::requested() {
+                    while !stop::exit_requested() {
                         std::thread::sleep(std::time::Duration::from_millis(300));
                     }
                 }
@@ -383,7 +388,7 @@ fn serve(common: &cli::CommonArgs, args: &cli::StatusArgs) -> anyhow::Result<u8>
         common.export_dir.display(),
         args.status_port
     );
-    while !stop::requested() {
+    while !stop::exit_requested() {
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
     Ok(0)

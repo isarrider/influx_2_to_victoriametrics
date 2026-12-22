@@ -2,8 +2,9 @@
 //!
 //! Started by `migrate` (port `STATUS_PORT`, default 4444, `0` = off) and by `i2vm serve`.
 //! Plain HTTP/1.1 on std's `TcpListener`, one short-lived thread per request, no dependencies.
-//! Only GET and HEAD, with one exception: `POST /api/start` starts entries of the list that
-//! `migrate` offers when no bucket was set (see `chooser.rs`).
+//! Only GET and HEAD, with two exceptions: `POST /api/start` starts entries of the list that
+//! `migrate` offers when no bucket was set (see `chooser.rs`), and `POST /api/stop` stops the
+//! current run cleanly (see `stop.rs`).
 //!
 //! | path | content |
 //! |------|---------|
@@ -152,7 +153,7 @@ fn handle(stream: &TcpStream, ctx: &Ctx) -> std::io::Result<()> {
     let mut rd = BufReader::new(stream.take(128 * 1024)); // the whole request, bounded
     let mut line = String::new();
     rd.read_line(&mut line)?;
-    // of the headers, only two matter, and only for the start request
+    // of the headers, only two matter, and only for the POST requests
     let (mut body_len, mut ours) = (0usize, false);
     let mut h = String::new();
     while rd.read_line(&mut h)? > 2 {
@@ -173,8 +174,8 @@ fn handle(stream: &TcpStream, ctx: &Ctx) -> std::io::Result<()> {
         );
     };
     let head = req.method == "HEAD";
-    if req.method == "POST" && req.path == "/api/start" {
-        return start_request(stream, &mut rd, body_len, ours);
+    if req.method == "POST" && matches!(req.path.as_str(), "/api/start" | "/api/stop") {
+        return post_request(stream, &req.path, &mut rd, body_len, ours);
     }
     if req.method != "GET" && !head {
         return respond(
@@ -274,12 +275,13 @@ fn handle(stream: &TcpStream, ctx: &Ctx) -> std::io::Result<()> {
     }
 }
 
-/// `POST /api/start`: start the entries chosen in the page.
+/// `POST /api/start`: start the entries chosen in the page. `POST /api/stop`: stop the run.
 ///
 /// The `X-I2VM` header is not a secret: a browser only lets the page itself send it, so another
-/// web site open in the same browser cannot start anything.
-fn start_request(
+/// web site open in the same browser cannot start or stop anything.
+fn post_request(
     stream: &TcpStream,
+    path: &str,
     rd: &mut dyn Read,
     len: usize,
     ours: bool,
@@ -305,6 +307,19 @@ fn start_request(
     }
     let mut body = vec![0u8; len];
     rd.read_exact(&mut body)?;
+    if path == "/api/stop" {
+        return if crate::stop::stop_run() {
+            respond(stream, "200 OK", json, br#"{"stopping":true}"#, false)
+        } else {
+            respond(
+                stream,
+                "409 Conflict",
+                json,
+                br#"{"error":"nothing is running"}"#,
+                false,
+            )
+        };
+    }
     match crate::chooser::start(&body) {
         Ok(n) => respond(
             stream,
@@ -505,6 +520,10 @@ fn content_type(name: &str) -> &'static str {
 fn status_json(ctx: &Ctx, choosing: bool) -> Value {
     let mut v = run_json(ctx);
     v["choosing"] = choosing.into();
+    // the Stop button: only for the run going on in this process
+    let live = matches!(ctx.mode, Mode::Live) && crate::stop::running();
+    v["can_stop"] = live.into();
+    v["stopping"] = (live && crate::stop::requested()).into();
     v["runs"] = if choosing {
         crate::chooser::runs()
     } else {

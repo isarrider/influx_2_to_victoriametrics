@@ -14,10 +14,19 @@
 //! The check of the chunk then confirms the result.
 //!
 //! A second Ctrl+C ends the program immediately.
+//!
+//! The **Stop button** of the status page ([`stop_run`]) does the same for the current run only:
+//! the program and its page go on, so the results stay visible and a run chosen in the page can
+//! be started again.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+/// The program is to end (signal).
 static REQUESTED: AtomicBool = AtomicBool::new(false);
+/// The current run is to end (Stop button).
+static STOP_RUN: AtomicBool = AtomicBool::new(false);
+/// A run is going on that can be stopped.
+static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Test-only: request a stop after this many imported lines (0 = off). Set via the
 /// environment variable `I2VM_TEST_STOP_AFTER_LINES`; used by the CI test of stop/resume.
@@ -56,9 +65,48 @@ pub fn install() {
     }
 }
 
-/// True once a stop was requested.
+/// True once the current run is to stop, for whatever reason.
 pub fn requested() -> bool {
+    exit_requested() || STOP_RUN.load(Ordering::Relaxed)
+}
+
+/// True once the whole program is to end (Ctrl+C / `docker stop`).
+pub fn exit_requested() -> bool {
     REQUESTED.load(Ordering::Relaxed)
+}
+
+/// Marks a run as stoppable while it exists; an old Stop request does not affect it.
+pub struct RunGuard;
+
+impl RunGuard {
+    pub fn begin() -> RunGuard {
+        STOP_RUN.store(false, Ordering::SeqCst);
+        RUNNING.store(true, Ordering::SeqCst);
+        RunGuard
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::SeqCst);
+        STOP_RUN.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Is there a run the Stop button can stop?
+pub fn running() -> bool {
+    RUNNING.load(Ordering::Relaxed)
+}
+
+/// Stop the current run (Stop button). False if none is running.
+pub fn stop_run() -> bool {
+    if !running() {
+        return false;
+    }
+    if !STOP_RUN.swap(true, Ordering::SeqCst) {
+        log!("stop requested in the page - ending this run cleanly");
+    }
+    true
 }
 
 /// Test hook: called with the number of lines imported so far in this run.

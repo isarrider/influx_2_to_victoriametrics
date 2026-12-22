@@ -129,6 +129,8 @@ pre.log .e { color: var(--bad-ink); font-weight: 600; } pre.log .w { color: var(
 .meas { color: var(--ink2); font-size: 12px; max-width: 300px; }
 .primary { background: var(--s1); color: #fff; border-color: transparent; font-weight: 650; padding: 8px 18px; font-size: 14px; }
 .primary:disabled { opacity: .45; cursor: default; }
+#stop { color: var(--bad-ink); border-color: currentColor; font-weight: 600; }
+#stop.sure { background: var(--critical); color: #fff; border-color: transparent; }
 .err { color: var(--bad-ink); font-weight: 600; }
 footer { color: var(--ink2); font-size: 12px; margin-top: 16px; }
 .hidden { display: none !important; }
@@ -144,7 +146,8 @@ footer { color: var(--ink2); font-size: 12px; margin-top: 16px; }
     <span class="live" id="live">connecting…</span>
     <span class="controls">
       <label>refresh <select id="interval"><option value="1">1 s</option><option value="2">2 s</option><option value="5">5 s</option><option value="10">10 s</option><option value="30">30 s</option></select></label>
-      <button id="pause" type="button">pause</button>
+      <button id="pause" type="button" title="pause the refresh of this page, not the migration">pause</button>
+      <button id="stop" type="button" class="hidden">■ stop</button>
       <a id="dlAll" href="download/i2vm-export.tar.gz" download title="reports, state.json, status.json, i2vm.log in one archive">⬇ download all</a>
       <select id="theme" aria-label="theme"><option value="auto">auto</option><option value="light">light</option><option value="dark">dark</option></select>
     </span>
@@ -154,7 +157,7 @@ footer { color: var(--ink2); font-size: 12px; margin-top: 16px; }
 
   <!-- choose what to migrate (only when no bucket was set, see chooser.rs) -->
   <div id="chooseView" class="hidden">
-    <div class="banner hidden" id="chVol"><b>note</b>No volume is mounted: a run that is stopped halfway cannot be resumed. If you want that, restart the container with <span class="mono">-v &lt;name&gt;:/export</span>.</div>
+    <div class="banner hidden" id="chVol"><b>note</b>No volume is mounted: a run that is stopped halfway can only be continued as long as this container runs. If you want more, restart the container with <span class="mono">-v &lt;name&gt;:/export</span>.</div>
     <section>
       <h2>Choose what to migrate <span class="hint" id="chSource"></span></h2>
       <p class="muted" id="chTarget" style="margin:0 0 10px"></p>
@@ -461,6 +464,26 @@ $("chStart").onclick = async () => {
   }
 };
 
+// ------------------------------------------------------------------ stop
+// asks once more on the button itself; the second click must come within 5 s
+let stopSure = 0;
+function renderStop(d) {
+  const b = $("stop"), waiting = (d.runs || []).filter((r) => r.phase === "queued").length;
+  b.classList.toggle("hidden", !d.can_stop);
+  b.disabled = !!d.stopping;
+  const sure = !d.stopping && Date.now() < stopSure;
+  b.classList.toggle("sure", sure);
+  b.textContent = d.stopping ? "stopping…" : sure ? `really stop?${d.choosing && waiting ? ` (${waiting} waiting too)` : ""}` : "■ stop";
+  b.title = d.choosing ? "Ends this run cleanly after the current batch and removes the waiting ones. Start it again in the list to continue exactly there."
+    : "Ends this run cleanly after the current batch. The page stays open. With a volume, starting the container again continues exactly there.";
+}
+$("stop").onclick = async () => {
+  if (Date.now() >= stopSure) { stopSure = Date.now() + 5000; renderStop(last || {}); setTimeout(() => renderStop(last || {}), 5050); return; }
+  stopSure = 0; $("stop").disabled = true;
+  try { await fetch("api/stop", { method: "POST", headers: { "X-I2VM": "1" } }); } catch (e) { /* the next refresh shows the state */ }
+  schedule(200);
+};
+
 // ------------------------------------------------------------------ rendering
 function kv(el, rows) {
   el.innerHTML = rows.filter((r) => r).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("");
@@ -471,6 +494,7 @@ function render(d) {
   if (!d) return;
   liveText();
   renderTabs(d);
+  renderStop(d);
   const ch = showChoose();
   $("chooseView").classList.toggle("hidden", !ch);
   $("runView").classList.toggle("hidden", ch);

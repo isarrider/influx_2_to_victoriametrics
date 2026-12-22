@@ -6,7 +6,7 @@
 //! size, time range and measurements; the user ticks some and starts them.
 //!
 //! * They run one after the other ([`run`]), in the order of the list; more can be added while
-//!   one is running.
+//!   one is running. The Stop button stops the current one and removes the waiting ones.
 //! * Each has its own folder below the export folder (`<EXPORT_DIR>/<bucket id>`), with its
 //!   own state.json, report and status.json - so each can be resumed and viewed by itself.
 //! * A start request can only name entries of the list. The target (VM_URL) and all paths
@@ -453,7 +453,7 @@ pub fn run(
 ) -> Result<u8> {
     let mut worst = 0u8;
     loop {
-        if stop::requested() {
+        if stop::exit_requested() {
             return Ok(worst);
         }
         let next = with(|q| {
@@ -514,7 +514,18 @@ pub fn run(
         };
         with(|q| set_phase(q, &job.key, phase));
         if code == 130 {
-            return res;
+            if stop::exit_requested() {
+                return res;
+            }
+            // Stop button: nothing else may start by itself either. Everything stays in the
+            // list and can be started again; this one then continues where it stopped.
+            with(|q| {
+                q.queue.clear();
+                q.runs.retain(|r| r.phase != "queued");
+            });
+            log!("stopped in the page - start it again there to continue");
+            worst = worst.max(1);
+            continue;
         }
         // the others do not depend on this one: go on with them
         worst = worst.max(code);

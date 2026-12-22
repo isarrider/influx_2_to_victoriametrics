@@ -59,7 +59,10 @@ pub fn no_volume() -> bool {
 
 /// What to tell the user after a stop.
 pub fn resume_hint() -> &'static str {
-    if no_volume() {
+    if !crate::stop::exit_requested() && !crate::chooser::runs().is_null() {
+        // the program goes on and has everything it needs, volume or not
+        "start it again in the list of the page to continue exactly there"
+    } else if no_volume() {
         "no volume is mounted, so a new container cannot resume: start again with an empty VictoriaMetrics \
          (and with -v <name>:/export to be able to resume next time)"
     } else {
