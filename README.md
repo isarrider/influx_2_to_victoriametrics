@@ -227,6 +227,7 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 | `END` | `now` | RFC3339, exclusive. Without it everything InfluxDB has is migrated, WAL included. Only needed if something already writes the same data to VictoriaMetrics: then set it to the moment that started (your cut-over time) |
 | `CHUNK` | `shard` | Unit of import, check and resume. `shard`: one chunk per InfluxDB shard (folder of TSM files; 7 days for buckets / retention policies with infinite retention), so every file is read by exactly one chunk and import and check read it together (see [Speed](#speed)). Or `year`, `month`, `week`, `day` (calendar). Keep the same value for an export folder: i2vm refuses a folder filled with another `CHUNK` |
 | `FORCE` | `false` | Redo chunks that `state.json` marks as done (re-importing creates duplicates, see below) |
+| `ALLOW_EXISTING` | `false` | Import even if VictoriaMetrics already holds points of the same series in the time range. Without it, i2vm refuses, see [Importing twice](#importing-twice) |
 | **Destination** | | |
 | `VM_URL` | `http://victoriametrics:8428` | VictoriaMetrics single-node URL (or vmauth in front of a cluster) |
 | `VM_DB` | – | Sent as `/write?db=…` and becomes the `db` label. Empty = no label |
@@ -275,7 +276,7 @@ The estimated TSM bytes of a chunk are each file's size times the share of its t
 
 ### Status page
 
-`migrate` serves a **read-only status page** on port 4444 (`STATUS_PORT`). Publish the port and open it in a browser:
+`migrate` serves a **status page** on port 4444 (`STATUS_PORT`). Publish the port and open it in a browser:
 
 ```bash
 docker run --rm -it -p 4444:4444 ... ghcr.io/isarrider/influx_2_victoriametrics:latest
@@ -287,11 +288,11 @@ It updates itself every second (adjustable on the page; i2vm samples once a seco
 | Section | Content |
 |---|---|
 | Header | source → target, phase (running / finished / differences / stopped / failed), host, version, start, elapsed |
-| Overview | overall progress (by estimated TSM bytes) with ETA and finish time; chunks done / skipped / total; points imported; import and check rate now; TSM data read; **how much came from disk vs. the page cache**; upload size and compression ratio; **what VictoriaMetrics holds in total** (size, points, free disk space; now and at the start) and how much it grew; **how much smaller than InfluxDB** (updated after every chunk); time spent on import and check |
+| Overview | overall progress (by estimated TSM bytes) with ETA and finish time; chunks done / skipped / total; points imported; import and check rate now; TSM data read; **how much came from disk vs. the page cache**; upload size and compression ratio; **what VictoriaMetrics holds in total** (size, points, free disk space; now and at the start) and how much it grew; **free space on the target** with a bar for what the run still needs (orange above 60 %, red above 90 % of the free space); **how much smaller than InfluxDB** (updated after every chunk); time spent on import and check |
 | Current chunk | step (importing with the check in parallel, waiting for the check, comparing), import and check progress bars, lines read / sent / checked, bytes read vs. estimate, rates, resume point after a stop |
 | Over time | charts with hover values and a data table each: lines/s (import, check), reads/s (all reads vs. from disk: the page-cache effect), CPU of i2vm and the exporter, their memory, system memory and page cache, upload bytes/s |
 | Chunks | a strip with one cell per chunk, and a table: state (OK / DIFF / running / imported, unchecked / partial / pending), estimated TSM size, lines, resume point, import and check time, rate, series OK, points expected vs. in VM, what it was checked against, start and end |
-| Check results | totals per status, and the series that did not match (first 500, filterable; the CSV report has all) |
+| Check results | totals per status, and the series that did not match (first 500, filterable; the CSV report has all). *show … points* lists **exactly the points that differ**, with the value in InfluxDB and in VictoriaMetrics |
 | Summary | the end-of-run summary (see below) |
 | Resources | i2vm and the exporter it started (CPU, RSS, threads, bytes read from disk / in total), load, memory, page cache, swap |
 | Configuration | every setting of the run - never passwords or tokens |
@@ -300,14 +301,14 @@ It updates itself every second (adjustable on the page; i2vm samples once a seco
 
 Details:
 
-* **What it can do**: show, download, and start entries of the list when no bucket was set ([details](#choosing-in-the-page)). It cannot stop or change a running migration. Only the files listed above are downloadable. Bind it to one interface with `STATUS_BIND` (e.g. `127.0.0.1` behind a reverse proxy; relative URLs, so a sub-path works), or switch it off with `STATUS_PORT=0`. There is no login: series names and paths are visible to whoever reaches the port.
+* **What it can do**: show, download, start entries of the list when no bucket was set ([details](#choosing-in-the-page)), and **stop the current run** (■ stop, asks once more). Stopping works like Ctrl+C: the current batch is still sent and the exact position is noted, but i2vm and the page keep running. It cannot change a running migration. Only the files listed above are downloadable. Bind it to one interface with `STATUS_BIND` (e.g. `127.0.0.1` behind a reverse proxy; relative URLs, so a sub-path works), or switch it off with `STATUS_PORT=0`. There is no login: series names and paths are visible to whoever reaches the port.
 * **The page stays after the run** (`STATUS_KEEP=true`, the default) until Ctrl+C / `docker stop`; the exit code is still that of the run (0 all OK, 1 differences or error, 130 stopped during the run). For scripts and cron jobs set `STATUS_KEEP=false`.
 * **Do I need the export volume?** Only to be able to resume, or to keep the files:
 
   | You start with | Files are kept | Resume after a stop | Reports and log |
   |---|---|---|---|
   | `-v <name>:/export` | in the volume | 🟢 yes, same command again | stay in the volume, `serve` works later |
-  | no volume | in RAM (`/dev/shm`), nothing on the SD card except a tiny marker file | 🔴 no: start over with an empty VictoriaMetrics | ⬇ download from the page before stopping |
+  | no volume | in RAM (`/dev/shm`), nothing on the SD card except a tiny marker file | 🟡 from the list in the page, as long as this container runs; 🔴 not in a new one: start over with an empty VictoriaMetrics | ⬇ download from the page before stopping |
   | no volume, `STATUS_KEEP=false` or `STATUS_PORT=0` | in the container (there is no page to download from) | 🔴 no | `docker cp`, if you did not use `--rm` |
 
   i2vm detects this by itself and says so at the start (log and page). If the RAM disk gets tight (Docker gives a container 64 MB), the files move to the container's folder between two chunks. A container *without* a volume that already imported something and is started again (`docker start`, a restart policy) refuses to run: its state is gone, and importing again would store every point twice. `export` and `DECODER=influxd` write the full data as files and never use RAM. For long runs, use the volume: a power cut then costs one chunk, not everything.
@@ -330,11 +331,24 @@ Details:
 Without `BUCKET_ID`, `BUCKET` or `DATABASE`, `migrate` does not know what to do, so it opens the page with a list and waits:
 
 * **Names without a token**: bucket names are read from `influxd.bolt`, InfluxDB's metadata file, which is in the same volume. If it is missing, the measurements usually tell which bucket is which.
-* **Several at once**: the ticked ones run one after the other, and you can add more while one is running. Each gets a tab. If one fails or has differences, the others still run.
+* **Several at once**: the ticked ones run one after the other, and you can add more while one is running. Each gets a tab. If one fails or has differences, the others still run. ■ stop ends the current one and removes the waiting ones; Start continues it later.
+* **Already there?** Start first checks whether VictoriaMetrics has this data already, and asks before importing it twice ([details](#importing-twice)).
 * **db label, from, to** are set per bucket. `VM_DB`, `START` and `END` from the command line are the defaults. The page shows which db labels VictoriaMetrics already has.
 * **Resume**: each bucket has its own folder in the export folder (`/export/<bucket id>`). Start the container again, and the list shows how far each one got, with the settings you used; Start continues exactly there. If you set `BUCKET_ID` later instead, i2vm finds that folder too.
 * **Who may start?** There is no login. Whoever can open the page can start what is in the list, but nothing else: the target (`VM_URL`) and all paths come only from the `docker run` command, so the data cannot be sent anywhere else. `STATUS_BIND=127.0.0.1` limits the page to the machine itself.
 * It needs a page that stays open: with `STATUS_KEEP=false` or `STATUS_PORT=0`, a missing bucket is an error as before. Loose files and backups with a single bucket start right away, because there is nothing to choose.
+
+### Importing twice
+
+VictoriaMetrics stores a point that is sent twice twice. `state.json` prevents that for a repeated run, but a run with a new volume, or without one, knows nothing about the earlier one. So before importing anything, i2vm asks VictoriaMetrics:
+
+1. It predicts the bucket's series from the TSM index, with the same names and labels the check uses.
+2. It looks up which of them VictoriaMetrics has (`/api/v1/series`, an index lookup).
+3. For those, it looks for a point inside the time range that is to be imported (at most 300 series, spread over all).
+
+If there is one, nothing is imported: the page asks (*import anyway* is possible), and a run with `BUCKET_ID` / `DATABASE` ends with exit code 1. `ALLOW_EXISTING=true` skips the question.
+
+No reason to refuse: live data that starts exactly at `END` or later, other series that share a metric name, the same series with another db label, and chunks the export folder already knows. If VictoriaMetrics does not answer `/api/v1/series` (e.g. a proxy blocks it), a note is logged and the import starts; duplicates then show up in the check of the first chunk.
 
 ### Log file
 
@@ -360,6 +374,8 @@ At the end, a **summary** goes to the log and to the top of the HTML report:
 `compare_report.html` gives the overview: verdict, number of series per status, one row per chunk, and the differing series (up to 1000 rows). Open it in any browser; it is a plain file, no server involved.
 
 `compare_report.csv` has everything, one row per chunk and series: `chunk, status, series, export_count, vm_count, count_delta, export_sum, vm_sum, export_first, vm_first, export_last, vm_last, differs_in`. `differs_in` is the first hour (UTC) that differs, and how many more there are.
+
+`compare_points.csv` is written when something differs: the exact points, with time and the value on each side (`chunk, series, time, influxdb, victoriametrics`; empty = not there, several values at one timestamp separated by `;`). For that, the first differing hour is read again from both sides, for at most 20 series and 3 different hours per chunk, and 3 chunks per run.
 
 | Status | Meaning | Usual cause | Fix |
 |---|---|---|---|
@@ -547,6 +563,12 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 * Points that exist in several TSM files (before InfluxDB compacted them) are emitted once per file. With `-dedup.minScrapeInterval=1ms`, VictoriaMetrics keeps one of them.
 * Delete entries that are still in the WAL are not applied. A delete is normally applied to the TSM files within minutes, so this only matters if you delete data and migrate right after.
 
+## Upgrading from 2.2
+
+* i2vm refuses to import data VictoriaMetrics already holds ([Importing twice](#importing-twice)). If you import on top on purpose (e.g. with deduplication), set `ALLOW_EXISTING=true`.
+* The image is based on plain Alpine and declares no volumes. If you used other tools of the InfluxDB image in it (`influx`), use the official image for that.
+* Volumes with random names left behind by older versions: `docker volume ls -qf dangling=true` lists all volumes no container uses. Look at that list before you delete anything, it may include volumes you still need.
+
 ## Upgrading from 2.1
 
 * The check is stricter: every hour is compared by fingerprints, and the tolerance went from 1e-9 to 1.1e-12. If you set `REL_TOL` yourself, consider removing it.
@@ -632,6 +654,9 @@ On every push:
 
 * **`SOURCE`** (both end-to-end tests): real backups made by InfluxDB 1.11 (portable and legacy), 2.7 and 2 (gzip and uncompressed), and a flat folder of loose TSM files with tombstones. The export from each, with our decoder and with `influxd`, must hold **exactly the points of the live data**; complete migrations from them must match too.
 * **Choosing in the page**: started without a bucket, the list must have the right name (from `influxd.bolt`), time range and measurements; a start is refused without the page's header and for anything not in the list; stopped halfway, a new container must show the progress and resume; `BUCKET_ID` afterwards must not import anything again; unlabelled data must match next to labelled data.
+* **Importing twice**: the same bucket without its folder must be refused, in the page and on the command line; with `ALLOW_EXISTING` the check must find the duplicates.
+* **Stop button**: must end the run but not the program; started again from the list, the run must continue and match, without a volume.
+* **Image**: must not declare volumes.
 * **Gaps**: START before the oldest point and months without data must not stop a run.
 * **Rust job**: `cargo fmt --check`, `cargo clippy -D warnings` and the unit tests (the check's fast path against the full parse on 200 000 random lines (escapes, strings, several fields, comments, CRLF), shard chunk boundaries and labels, upload with and without the sender thread against a mock VM incl. an upload error mid-run with an exact confirmed count, read-ahead range merging and window, status web server incl. refused paths and methods, /proc parsing, history downsampling, all TSM codecs incl. CRC check, tombstone versions, WAL incl. a partial last entry, Go float formatting, line-protocol parser and escaping, chunk boundaries, TSM index reader incl. truncated files, compare naming and statuses, state.json compatibility with 0.x, report formatting).
 * **End-to-end**: [`tests/integration.sh`](tests/integration.sh) builds the Docker image and runs it against InfluxDB `2.7-alpine` and `2-alpine`:
@@ -647,7 +672,7 @@ On every push:
   * **offline**: InfluxDB stopped, only the data directory, no API, no START, all defaults (`CHUNK=shard`, zstd) → START detected from the TSM files, one chunk per shard, every series `OK`, no zstd fallback, HTML report written
   * **guard**: `CHUNK=month` on that shard-filled folder must be refused
   * negative test: after one series is deleted in VM, `compare` must fail and report `MISSING_IN_VM`
-  * **manipulated points**: a series is deleted and written back unchanged (must be `OK`), with two values swapped (`DIFF_VALUE`), and with one timestamp moved by 1 ms (`DIFF_TIME`) - count, sum, first and last are the same each time
+  * **manipulated points**: a series is deleted and written back unchanged (must be `OK`), with two values swapped (`DIFF_VALUE`), and with one timestamp moved by 1 ms (`DIFF_TIME`) - count, sum, first and last are the same each time; `compare_points.csv` must list exactly the manipulated points
 
 * **End-to-end InfluxDB 1.x**: [`tests/integration_v1.sh`](tests/integration_v1.sh) runs the same image against InfluxDB `1.11-alpine`:
 
