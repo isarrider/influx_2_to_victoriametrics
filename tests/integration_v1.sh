@@ -17,7 +17,7 @@ WORK=${WORK:-$(mktemp -d)}
 mkdir -p "$WORK/export" "$WORK/export-offline"
 
 cleanup() {
-  docker rm -f i2vm-influx1 i2vm-vm1 i2vm-status i2vm-serve >/dev/null 2>&1 || true
+  docker rm -f i2vm-influx1 i2vm-vm1 i2vm-status i2vm-serve i2vm-ram >/dev/null 2>&1 || true
   docker volume rm i2vm-influx1-data >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
 }
@@ -226,5 +226,49 @@ assert d["phase"] == "finished", d["phase"]
 assert any("all series match" in l for l in d["log"]), "log tail"
 print("serve OK")'
 docker rm -f i2vm-serve >/dev/null
+
+echo "== no volume: files in RAM, downloadable; a restarted container must not import twice"
+docker run -d --name i2vm-ram --network "$NET" -p 127.0.0.1:18082:4444 \
+  -v i2vm-influx1-data:/var/lib/influxdb:ro \
+  -e DATABASE=home -e RETENTION_POLICY=autogen -e END=2024-04-01T00:00:00Z \
+  -e VM_URL=http://victoriametrics:8428 -e VM_DB=ram -e CHECK=native "$IMAGE" migrate >/dev/null
+for _ in $(seq 60); do
+  curl -fsS http://127.0.0.1:18082/api/status > "$WORK/ram.json" 2>/dev/null && grep -q '"phase":"finished"' "$WORK/ram.json" && break
+  sleep 1
+done
+python3 - "$WORK/ram.json" <<'PY'
+import json, re, sys
+d = json.load(open(sys.argv[1]))
+assert d["phase"] == "finished", d["phase"]
+assert d["config"]["export_dir"].startswith("in RAM"), d["config"]["export_dir"]
+assert any("No volume is mounted" in w for _, w in d["warnings"]), d["warnings"]
+t = d["chunks"][0]["detail"]["started"]
+assert re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[+-]\d\d:\d\d", t), t
+PY
+curl -fsS http://127.0.0.1:18082/download/i2vm-export.tar.gz | tar tz | grep -qx i2vm-export/state.json || { echo "FAIL: bundle from RAM"; exit 1; }
+left=$(docker exec i2vm-ram ls -A /export)
+[ "$left" = .i2vm-imported-without-volume ] || { echo "FAIL: files in the container folder: $left"; exit 1; }
+docker stop -t 20 i2vm-ram >/dev/null
+docker start i2vm-ram >/dev/null
+rc=$(docker wait i2vm-ram)
+[ "$rc" = 1 ] || { echo "FAIL: restarted container was not refused (exit $rc)"; exit 1; }
+docker logs i2vm-ram 2>&1 | tail -1 | grep -q "already imported data and was restarted" || { echo "FAIL: no restart message"; exit 1; }
+docker rm -f i2vm-ram >/dev/null
+
+echo "== no volume and a full RAM disk: the files move to the container's folder between two chunks"
+docker run -d --name i2vm-ram --network "$NET" -p 127.0.0.1:18082:4444 \
+  -v i2vm-influx1-data:/var/lib/influxdb:ro -e I2VM_TEST_RAM_RELOCATE=1 \
+  -e DATABASE=home -e RETENTION_POLICY=autogen -e END=2024-04-01T00:00:00Z \
+  -e VM_URL=http://victoriametrics:8428 -e VM_DB=ram2 -e CHECK=native "$IMAGE" migrate >/dev/null
+for _ in $(seq 60); do
+  curl -fsS http://127.0.0.1:18082/api/status 2>/dev/null | grep -q '"phase":"finished"' && break
+  sleep 1
+done
+docker exec i2vm-ram ls -A /export | tee "$WORK/moved.txt"
+grep -qx state.json "$WORK/moved.txt" || { echo "FAIL: state.json did not move"; exit 1; }
+# every chunk's rows are in the one report, from before and after the move
+rows=$(docker exec i2vm-ram sh -c "cut -d, -f1 /export/compare_report.csv | sort -u | grep -c _s")
+[ "$rows" -ge 12 ] || { echo "FAIL: report has only $rows chunks after the move"; exit 1; }
+docker rm -f i2vm-ram >/dev/null
 
 echo "== all InfluxDB 1.x integration tests passed"
