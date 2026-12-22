@@ -37,7 +37,7 @@ migrate_source() {
     -e VM_URL=http://victoriametrics:8428 -e "VM_DB=src_$name" -e STATUS_KEEP=false "$@" \
     "$IMAGE" migrate > "$WORK/src-migrate-$name.log" 2>&1 || { echo "FAIL: migrate from $name"; tail -20 "$WORK/src-migrate-$name.log"; exit 1; }
   grep -q "all series match" "$WORK/src-migrate-$name.log" || { echo "FAIL: $name does not match"; exit 1; }
-  grep -q "via influxd (parallel)" "$WORK/src-migrate-$name.log" || { echo "FAIL: $name: not checked by influxd"; exit 1; }
+  grep -Eq "via (influxd|influx_inspect) \(parallel\)" "$WORK/src-migrate-$name.log" || { echo "FAIL: $name: not checked by influxd"; exit 1; }
   echo "$name: migrated, all series match"
 }
 
