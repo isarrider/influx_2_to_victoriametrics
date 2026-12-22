@@ -29,7 +29,7 @@ use anyhow::{bail, Result};
 use clap::ValueEnum;
 use serde_json::json;
 
-use crate::cli::{Check, CommonArgs, CompareArgs, SourceArgs, VmArgs, WindowArgs};
+use crate::cli::{Aside, Check, CommonArgs, CompareArgs, SourceArgs, VmArgs, WindowArgs};
 use crate::compare::{self, Report, Truth};
 use crate::existing;
 use crate::export::window;
@@ -796,6 +796,12 @@ pub fn run(
     }
     if let Some(r) = &report {
         rows.push(("Gaps in InfluxDB".into(), r.gaps.summary()));
+    }
+    if stopped_at.is_none() && src.aside != Aside::Only {
+        status::set_activity("looking at the files that were not used");
+        if let Some(t) = crate::leftover::report(&loc, src, &aside) {
+            rows.push(("Files in the folder".into(), t));
+        }
     }
     status::set_summary(&rows);
     log!("");

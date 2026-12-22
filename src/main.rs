@@ -69,6 +69,7 @@ mod http;
 mod import;
 mod influx;
 mod inspect;
+mod leftover;
 mod lineproto;
 mod live;
 mod location;

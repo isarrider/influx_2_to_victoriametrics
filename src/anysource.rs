@@ -689,6 +689,23 @@ pub fn covered_by(plain: &[PathBuf], odd: &[Found]) -> Covered {
     c
 }
 
+/// The files a run with single files has used, or the set-aside ones of ASIDE=only.
+pub fn loose_read(root: &Path, src: &SourceArgs) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    if src.aside == crate::cli::Aside::Only {
+        return v;
+    }
+    for f in plain_files(root) {
+        v.extend(tombstone(&f));
+        v.push(f);
+    }
+    for f in odd_files(root).into_iter().filter(|f| f.used) {
+        v.extend(tombstone(&f.path));
+        v.push(f.path);
+    }
+    v
+}
+
 /// The loose files of `p` by time span (= chunk).
 pub fn loose_groups(p: &Path) -> Result<Vec<Group>> {
     groups_of(plain_files(p), p)

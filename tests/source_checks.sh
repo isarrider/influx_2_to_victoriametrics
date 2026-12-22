@@ -72,6 +72,12 @@ aside_files() {
   same_as_live aside "$dir" "$@"
   migrate_source aside "$dir" "$@"
   grep -q "tsm.bad .*recovered completely.*series match" "$WORK/src-migrate-aside.log" || { echo "FAIL: the file is not reported as recovered"; tail -30 "$WORK/src-migrate-aside.log"; exit 1; }
+  mkdir "$dir/by hand"; cp "$bad.bad" "$dir/by hand/copy.tsm"
+  printf 'left,room=x behind=1 1704067200000000000\n' > "$dir/by hand/export.lp"
+  migrate_source aside "$dir" -e VM_DB=src_aside2 "$@"
+  grep "Files in the folder" "$WORK/src-migrate-aside.log" | tee "$WORK/left.txt"
+  grep -q " 1 copies of .*NOT USED, but with data: by hand/export.lp" "$WORK/left.txt" || { echo "FAIL: the files next to the data are not named"; exit 1; }
+  rm -r "$dir/by hand"
   : > "$WORK/src-aside.txt"
   for part in off only; do
     rm -rf "$WORK/src-export"; mkdir -p "$WORK/src-export"
