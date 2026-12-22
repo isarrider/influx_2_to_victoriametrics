@@ -1,4 +1,4 @@
-# influx_2_to_victoriametrics
+# influx_2_victoriametrics
 
 Migrate historical data from **InfluxDB 2.x or 1.x** to **VictoriaMetrics**, and **verify it series by series** afterwards.
 
@@ -29,7 +29,7 @@ docker run --rm --network <your-docker-network> \
   -e VM_URL=http://victoriametrics:8428 \
   -e VM_DB=home_assistant \
   -p 4444:4444 \
-  ghcr.io/isarrider/influx_2_to_victoriametrics:latest
+  ghcr.io/isarrider/influx_2_victoriametrics:latest
 ```
 
 * Open `http://<host>:4444/` for the live [status page](#status-page). It stays up after the run until you press Ctrl+C (or `docker stop`), so you can read and download the results.
@@ -43,7 +43,7 @@ A copy of the InfluxDB 2 data directory (the folder containing `engine/`) is eno
 
 ```bash
 docker run --rm -v /path/to/influxdb2:/var/lib/influxdb2:ro \
-  ghcr.io/isarrider/influx_2_to_victoriametrics:latest inspect
+  ghcr.io/isarrider/influx_2_victoriametrics:latest inspect
 ```
 
 ```
@@ -70,7 +70,7 @@ Mount the 1.x data directory (the one containing `data/`, `wal/` and `meta/`, us
 
 ```bash
 docker run --rm -v influxdb-data:/var/lib/influxdb:ro \
-  ghcr.io/isarrider/influx_2_to_victoriametrics:latest inspect
+  ghcr.io/isarrider/influx_2_victoriametrics:latest inspect
 ```
 
 ```
@@ -94,7 +94,7 @@ docker run --rm --network <your-docker-network> \
   -e END=2026-11-01T00:00:00Z \
   -e VM_URL=http://victoriametrics:8428 \
   -e VM_DB=home \
-  ghcr.io/isarrider/influx_2_to_victoriametrics:latest
+  ghcr.io/isarrider/influx_2_victoriametrics:latest
 ```
 
 * No API, no credentials: in 1.x the database and retention-policy names are the folder names, so everything works offline.
@@ -111,7 +111,7 @@ If VictoriaMetrics already holds live data from the same sources, run `plan` bef
 docker run --rm -v influxdb2-data:/var/lib/influxdb2:ro -v "$PWD/export:/export" \
   -e BUCKET_ID=<id> -e START=2026-01-01T00:00:00Z -e END=2026-07-01T00:00:00Z \
   -e VM_URL=http://victoriametrics:8428 \
-  ghcr.io/isarrider/influx_2_to_victoriametrics:latest plan
+  ghcr.io/isarrider/influx_2_victoriametrics:latest plan
 ```
 
 It decodes a sample (the newest `SAMPLE_HOURS` of data in the window, default 24), predicts the series the migration would create, looks them up in VictoriaMetrics (from `START`, or the last 90 days if that reaches further back, so both live data and earlier backfills are found) and prints:
@@ -228,7 +228,7 @@ The estimated TSM bytes of a chunk are each file's size times the share of its t
 `migrate` serves a **read-only status page** on port 4444 (`STATUS_PORT`). Publish the port and open it in a browser:
 
 ```bash
-docker run --rm -it -p 4444:4444 ... ghcr.io/isarrider/influx_2_to_victoriametrics:latest
+docker run --rm -it -p 4444:4444 ... ghcr.io/isarrider/influx_2_victoriametrics:latest
 # open http://<host>:4444/
 ```
 
@@ -265,7 +265,7 @@ Details:
 
   ```bash
   docker run --rm -p 4444:4444 -v i2vm-vbus-all:/export:ro \
-    ghcr.io/isarrider/influx_2_to_victoriametrics:latest serve
+    ghcr.io/isarrider/influx_2_victoriametrics:latest serve
   ```
 
   For export folders from before 1.5 (no `status.json`) it shows the chunk table from `state.json`.
@@ -466,6 +466,7 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 
 ## Upgrading from 1.8
 
+* **New name**: the repository is now `influx_2_victoriametrics` (it was `influx_2_to_victoriametrics`), and the image is `ghcr.io/isarrider/influx_2_victoriametrics`. GitHub redirects the old links, but Docker does not: the old image stays at its last version, so change the image name in your commands and compose files. Volumes and export folders are not affected.
 * The check is several times faster (see [Speed](#speed)); nothing to set.
 * **Without a volume, `migrate` keeps its files in RAM** and a restarted container refuses to import a second time. With `-v <name>:/export` nothing changes.
 * Timestamps in the log and `state.json` now carry their UTC offset; the status page shows browser time. `-e TZ=…` and the `/etc/localtime` mount are no longer needed.
@@ -517,7 +518,7 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 
 ## Image
 
-* `ghcr.io/isarrider/influx_2_to_victoriametrics:latest` is built from `main` for `linux/amd64` and `linux/arm64` (Raspberry Pi 4/5, Rock 5).
+* `ghcr.io/isarrider/influx_2_victoriametrics:latest` is built from `main` for `linux/amd64` and `linux/arm64` (Raspberry Pi 4/5, Rock 5).
 * Version tags `vX.Y.Z` publish `X.Y.Z` and `X.Y`.
 * Build it yourself, optionally matching your InfluxDB version (the export tool should be the same version as, or newer than, the InfluxDB that wrote the data):
 

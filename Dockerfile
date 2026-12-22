@@ -57,9 +57,9 @@ RUN mkdir -p /export && i2vm --version && influx_inspect help >/dev/null
 ENV EXPORT_DIR=/export \
     ENGINE_PATH=/var/lib/influxdb2/engine
 
-LABEL org.opencontainers.image.title="influx_2_to_victoriametrics" \
+LABEL org.opencontainers.image.title="influx_2_victoriametrics" \
       org.opencontainers.image.description="Migrate InfluxDB 1.x / 2.x data to VictoriaMetrics with a per-series check" \
-      org.opencontainers.image.source="https://github.com/isarrider/influx_2_to_victoriametrics" \
+      org.opencontainers.image.source="https://github.com/isarrider/influx_2_victoriametrics" \
       org.opencontainers.image.licenses="MIT"
 
 # No VOLUME for /export: mount one yourself (-v name:/export) to be able to resume, or to keep

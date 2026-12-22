@@ -9,7 +9,7 @@
 # stop InfluxDB first (docker stop influxdb) - see README.
 services:
   i2vm:
-    image: ghcr.io/isarrider/influx_2_to_victoriametrics:latest
+    image: ghcr.io/isarrider/influx_2_victoriametrics:latest
     volumes:
       - influxdb2-data:/var/lib/influxdb2:ro   # InfluxDB's data volume, read-only
       - ./export:/export                        # state.json, status.json, reports, i2vm.log
