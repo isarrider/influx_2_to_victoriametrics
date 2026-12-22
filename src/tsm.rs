@@ -80,8 +80,12 @@ pub fn read_index_from(
     file.seek(SeekFrom::Start(size - 8))?;
     file.read_exact(&mut b8)?;
     let index_start = u64::from_be_bytes(b8);
-    if index_start < 5 || index_start >= size - 8 {
-        return Ok(false);
+    if index_start == size - 8 {
+        return Ok(false); // complete, but empty
+    }
+    if index_start < 5 || index_start > size - 8 {
+        // the last 8 bytes are not a position in the file. Never pass over that in silence
+        bail!("no index at its end: the file was cut off or is damaged");
     }
     file.seek(SeekFrom::Start(index_start))?;
     let mut rd = std::io::BufReader::with_capacity(1 << 16, file.take(size - 8 - index_start));
