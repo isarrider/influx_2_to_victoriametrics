@@ -281,6 +281,19 @@ if [ "$(wc -l < "$WORK/tamper.csv")" != 2 ] ||
   [ "$(grep -c ',DIFF_TIME,' "$WORK/tamper.csv")" != 1 ]; then
   echo "FAIL: expected one DIFF_VALUE and one DIFF_TIME"; cat "$WORK/tamper.tsv" "$WORK/tamper.log"; exit 1
 fi
+# ... and exactly the manipulated points: two swapped values, one old and one new timestamp
+cat "$WORK/export/compare_points.csv"
+python3 - "$WORK/export/compare_points.csv" <<'PY'
+import collections, csv, sys
+by = collections.defaultdict(list)
+for r in csv.DictReader(open(sys.argv[1])):
+    by[r["series"]].append((r["influxdb"], r["victoriametrics"]))
+kinds = sorted(sorted((bool(a), bool(b)) for a, b in v) for v in by.values())
+assert kinds == [[(False, True), (True, False)], [(True, True), (True, True)]], by
+swapped = next(v for v in by.values() if all(a and b for a, b in v))
+assert swapped[0] == swapped[1][::-1], swapped
+print("points OK")
+PY
 
 echo "== SOURCE: a real 'influx backup' and loose .tsm files must hold exactly the live data"
 . "$HERE/source_checks.sh"
@@ -353,6 +366,60 @@ docker run --rm --network "$NET" -v i2vm-influx-data:/var/lib/influxdb2:ro -v "$
   -e END=2024-04-01T00:00:00Z -e VM_URL=http://victoriametrics:8428 -e VM_DB=chosen -e STATUS_KEEP=false "$IMAGE" > "$WORK/later.log" 2>&1
 grep -q "migrated from the page before" "$WORK/later.log" || { echo "FAIL: folder of the page not used"; exit 1; }
 grep -q "lines imported in" "$WORK/later.log" && { echo "FAIL: imported twice"; exit 1; }
+
+echo "== the same data again without the folder: refused, in the page and on the command line"
+mv "$WORK/export-choose" "$WORK/export-choose-old"; mkdir "$WORK/export-choose"
+choose_up
+api_start "{\"items\":[{\"key\":\"$BUCKET_ID\",\"vm_db\":\"chosen\"}]}" > "$WORK/exists.json"
+grep -q '"exists":.*home_assistant.*already holds data' "$WORK/exists.json" || { echo "FAIL: the page does not ask"; cat "$WORK/exists.json"; exit 1; }
+grep -q '"runs":\[\]' <<< "$(curl -fsS http://127.0.0.1:18083/api/status)" || { echo "FAIL: something was started"; exit 1; }
+docker rm -f i2vm-choose >/dev/null
+again() {
+  docker run --rm --network "$NET" -v i2vm-influx-data:/var/lib/influxdb2:ro -e "BUCKET_ID=$BUCKET_ID" \
+    -e END=2024-04-01T00:00:00Z -e VM_URL=http://victoriametrics:8428 -e VM_DB=chosen -e STATUS_KEEP=false "$@" "$IMAGE" > "$WORK/again.log" 2>&1
+}
+again && { echo "FAIL: imported twice"; exit 1; }
+grep -q "already holds data of this bucket" "$WORK/again.log" || { echo "FAIL: no reason given"; cat "$WORK/again.log"; exit 1; }
+grep -q "lines imported in" "$WORK/again.log" && { echo "FAIL: imported although refused"; exit 1; }
+# on request it does it, and the check finds the duplicates, with the points
+again -e ALLOW_EXISTING=true && { echo "FAIL: duplicates not found"; exit 1; }
+{ grep -q "DIFF_COUNT" "$WORK/again.log" && grep -q "differing points listed" "$WORK/again.log"; } || { echo "FAIL: duplicates not reported"; tail -30 "$WORK/again.log"; exit 1; }
+
+echo "== Stop button: ends the run, not the program; continued from the list, without a volume"
+docker run -d --name i2vm-choose --network "$NET" -p 127.0.0.1:18083:4444 -v i2vm-influx-data:/var/lib/influxdb2:ro \
+  -e VM_URL=http://victoriametrics:8428 -e BATCH_BYTES=1500 -e PIPELINE=false "$IMAGE" >/dev/null
+api_stop() { curl -s -X POST -H 'X-I2VM: 1' http://127.0.0.1:18083/api/stop; }
+wait_for() {  # wait_for <phase>
+  for _ in $(seq 600); do
+    curl -fsS "http://127.0.0.1:18083/api/status?run=$BUCKET_ID" > "$WORK/stop.json" 2>/dev/null && grep -q "\"phase\":\"$1\"" "$WORK/stop.json" && return 0
+    sleep 0.2
+  done
+  echo "FAIL: never $1"; docker logs i2vm-choose | tail -30; exit 1
+}
+for _ in $(seq 60); do
+  curl -fsS http://127.0.0.1:18083/api/choose > "$WORK/choose.json" 2>/dev/null && grep -q '"state":"ready"' "$WORK/choose.json" && break
+  sleep 1
+done
+api_stop > "$WORK/stop-idle.json"; grep -q 'nothing is running' "$WORK/stop-idle.json" || { echo "FAIL: stop while idle"; exit 1; }
+[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18083/api/stop)" = 403 ] || { echo "FAIL: stop without the header"; exit 1; }
+BODY="{\"items\":[{\"key\":\"$BUCKET_ID\",\"vm_db\":\"stopped\",\"end\":\"2024-04-01T00:00:00Z\"}]}"
+api_start "$BODY" >/dev/null
+for _ in $(seq 100); do
+  curl -fsS http://127.0.0.1:18083/api/status > "$WORK/stop.json"
+  python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(not (d.get('can_stop') and d['totals']['sent'] > 500))" "$WORK/stop.json" && break
+  sleep 0.05
+done
+grep -q stopping <<< "$(api_stop)" || { echo "FAIL: stop refused"; exit 1; }
+wait_for stopped
+[ "$(docker inspect -f '{{.State.Running}}' i2vm-choose)" = true ] || { echo "FAIL: the program ended"; exit 1; }
+api_start "$BODY" >/dev/null
+wait_for finished
+docker logs i2vm-choose > "$WORK/stop.log" 2>&1
+{ grep -q "stopped in the page" "$WORK/stop.log" && grep -q "all series match" "$WORK/stop.log"; } || { echo "FAIL: stop and continue"; tail -30 "$WORK/stop.log"; exit 1; }
+grep -E "stopped after|resuming" "$WORK/stop.log"
+docker stop -t 20 i2vm-choose >/dev/null
+[ "$(docker inspect -f '{{.State.ExitCode}}' i2vm-choose)" = 0 ] || { echo "FAIL: exit code"; exit 1; }
+docker rm i2vm-choose >/dev/null
 
 echo "== other data in VictoriaMetrics is not a difference (no db label, check of the own metrics only)"
 docker run --rm --network "$NET" -v i2vm-influx-data:/var/lib/influxdb2:ro -e "BUCKET_ID=$BUCKET_ID" \
