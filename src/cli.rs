@@ -173,7 +173,7 @@ pub struct StatusArgs {
 // paths
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 #[command(next_help_heading = "Paths")]
 pub struct CommonArgs {
     /// Where chunk files, state.json and the reports go
@@ -223,9 +223,18 @@ pub enum InfluxVersion {
     V2,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 #[command(next_help_heading = "InfluxDB source (1.x or 2.x)")]
 pub struct SourceArgs {
+    /// One mount for any InfluxDB data: a 1.x or 2.x data folder, a backup (influx backup,
+    /// influxd backup) or loose .tsm files; i2vm finds out which. Used if the folder exists,
+    /// before ENGINE_PATH / DATA_PATH
+    #[arg(long, env = "SOURCE", default_value = DEFAULT_SOURCE)]
+    pub source: PathBuf,
+    /// Where backups are unpacked (needs their full size; deleted after a successful run)
+    /// [default: <EXPORT_DIR>/unpacked]
+    #[arg(long, env = "WORK_DIR")]
+    pub work_dir: Option<PathBuf>,
     /// How the data is read
     #[arg(long, env = "DECODER", value_enum, default_value = "native")]
     pub decoder: Decoder,
@@ -267,6 +276,9 @@ pub struct SourceArgs {
     #[arg(long, env = "INFLUX_ORG")]
     pub influx_org: Option<String>,
 }
+
+/// Default of SOURCE; ignored if it does not exist.
+pub const DEFAULT_SOURCE: &str = "/source";
 
 impl SourceArgs {
     pub fn database(&self) -> Option<&str> {

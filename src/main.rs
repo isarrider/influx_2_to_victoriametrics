@@ -31,6 +31,7 @@
 //! * [`progress`]   - durations, rates and ETAs for the log
 //! * [`logfile`]    - copy of the log in `<export dir>/i2vm.log`
 //! * [`live`]       - live status page `<export dir>/progress.html`
+//! * [`anysource`]  - SOURCE: data folder, backup or loose files - finds out and prepares it
 //! * [`location`]   - where the data lives: InfluxDB 1.x or 2.x layout
 //! * [`stop`]       - clean stop on Ctrl+C / docker stop
 //! * [`status`]     - live status of a migrate run (snapshot, samples from /proc, status.json)
@@ -54,6 +55,7 @@ macro_rules! log {
     }};
 }
 
+mod anysource;
 mod cli;
 mod compare;
 mod export;
@@ -130,6 +132,18 @@ fn run(mut command: Command) -> anyhow::Result<u8> {
             win.force,
         )?;
     }
+    // backups are unpacked below the export folder (on disk, even if the reports are in RAM)
+    if let Command::Migrate { common, src, .. }
+    | Command::Plan { common, src, .. }
+    | Command::Export { common, src, .. }
+    | Command::Compare { common, src, .. } = &mut command
+    {
+        src.work_dir = src
+            .work_dir
+            .take()
+            .filter(|w| !w.as_os_str().is_empty())
+            .or_else(|| Some(ramdir::disk_dir(&common.export_dir).join("unpacked")));
+    }
     // `serve` only reads the folder: it does not append to its log file
     let writes_log = !matches!(command, Command::Serve { .. });
     if let Some(common) = command.common().filter(|_| writes_log) {
@@ -160,6 +174,7 @@ fn run(mut command: Command) -> anyhow::Result<u8> {
             common.ensure_export_dir()?;
             let mut st = state::State::load(&common.export_dir)?;
             export::run(&common, &mut src, &win, &mut st)?;
+            anysource::cleanup();
             Ok(0)
         }
         Command::Import { common, vm, win } => {
@@ -177,7 +192,11 @@ fn run(mut command: Command) -> anyhow::Result<u8> {
         } => {
             common.ensure_export_dir()?;
             let mut st = state::State::load(&common.export_dir)?;
-            compare::run(&common, &mut src, &vm, &cmp, &mut st)
+            let res = compare::run(&common, &mut src, &vm, &cmp, &mut st);
+            if matches!(res, Ok(0)) {
+                anysource::cleanup();
+            }
+            res
         }
         Command::Serve { common, status } => serve(&common, &status),
         Command::Migrate {
@@ -197,6 +216,9 @@ fn run(mut command: Command) -> anyhow::Result<u8> {
             let vm2 = vm.clone();
             status::start_sampler(Some(Box::new(move || import::vm_storage_bytes(&vm2))));
             let res = migrate_steps(&common, &mut src, &win, &vm, &mut cmp, no_compare);
+            if matches!(res, Ok(0)) {
+                anysource::cleanup(); // unpacked backup; kept after a stop or error, to resume
+            }
             finish_status(&res);
             // after a stop request the page ends too
             if status.status_keep && page.is_some() && !stop::requested() {

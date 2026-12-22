@@ -696,6 +696,7 @@ mod tests {
             db: "b1".into(),
             rp: None,
             read_ahead: 1 << 20,
+            origin: None,
         }
     }
 

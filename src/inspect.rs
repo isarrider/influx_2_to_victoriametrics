@@ -13,6 +13,7 @@
 
 use anyhow::{bail, Result};
 
+use crate::anysource::{self, Kind};
 use crate::cli::SourceArgs;
 use crate::influx;
 use crate::location;
@@ -58,6 +59,15 @@ fn fmt_ns(ns: Option<i64>) -> String {
 }
 
 pub fn run(src: &SourceArgs) -> Result<u8> {
+    let mut src = src.clone();
+    match anysource::detect(&src)? {
+        Some(Kind::Backup(units)) => return run_backup(&src, &units),
+        Some(Kind::Loose(p)) => return run_loose(&p),
+        // a data folder: resolve() sets the paths, then as usual
+        Some(_) => drop(anysource::resolve(&mut src)?),
+        None => {}
+    }
+    let src = &src;
     if location::version(src)? == 1 {
         return run_v1(src);
     }
@@ -127,6 +137,102 @@ pub fn run(src: &SourceArgs) -> Result<u8> {
             rfc3339(floor_day(ns_to_time(b.min_ns.unwrap_or_default())))
         );
     }
+    Ok(0)
+}
+
+/// A backup: one row per bucket or database / retention policy, from the manifest - nothing is
+/// unpacked for this.
+fn run_backup(src: &SourceArgs, units: &[anysource::Unit]) -> Result<u8> {
+    let v2 = units.iter().any(|u| u.version == 2);
+    let head = if v2 {
+        ["BUCKET_ID", "NAME", "ORG"]
+    } else {
+        ["DATABASE", "RETENTION_POLICY", ""]
+    };
+    let mut units: Vec<&anysource::Unit> = units.iter().collect();
+    units.sort_by_key(|u| std::cmp::Reverse(u.archive_bytes()));
+    let mut rows = vec![Vec::from(
+        [
+            "BACKUP", head[0], head[1], head[2], "SHARDS", "ARCHIVES", "FROM", "TO",
+        ]
+        .map(String::from),
+    )];
+    for u in &units {
+        let (from, to) = anysource::unit_range(u);
+        let [a, b, c] = if u.version == 2 {
+            [u.id.clone(), u.name.clone(), u.sub.clone()]
+        } else {
+            [u.name.clone(), u.sub.clone(), String::new()]
+        };
+        rows.push(vec![
+            u.set.clone(),
+            a,
+            b,
+            c,
+            u.shards.len().to_string(),
+            human_bytes(u.archive_bytes()),
+            from,
+            to,
+        ]);
+    }
+    println!(
+        "InfluxDB {}.x backup: {}",
+        if v2 { 2 } else { 1 },
+        src.source.display()
+    );
+    println!();
+    print_table(&rows);
+    println!();
+    println!(
+        "migrate unpacks the chosen one first (into WORK_DIR, by default in the export folder)."
+    );
+    if let Some(u) = units
+        .iter()
+        .find(|u| !u.name.starts_with('_') && !u.shards.is_empty())
+    {
+        println!();
+        println!("Suggested settings for the largest one:");
+        if u.version == 2 {
+            println!(
+                "  BUCKET_ID={}   (or BUCKET={}, no API needed)",
+                u.id, u.name
+            );
+        } else {
+            println!("  DATABASE={}", u.name);
+            println!(
+                "  RETENTION_POLICY={}   (only needed if the database has several)",
+                u.sub
+            );
+        }
+    }
+    Ok(0)
+}
+
+/// Loose TSM files: one row per time span (= chunk).
+fn run_loose(p: &std::path::Path) -> Result<u8> {
+    let groups = anysource::loose_groups(p)?;
+    let mut rows = vec![Vec::from(
+        ["FILES", "SIZE", "FIRST", "LAST"].map(String::from),
+    )];
+    for g in &groups {
+        let size = g
+            .files
+            .iter()
+            .filter_map(|f| f.metadata().ok())
+            .map(|m| m.len())
+            .sum();
+        rows.push(vec![
+            g.files.len().to_string(),
+            human_bytes(size),
+            fmt_ns(Some(g.min)),
+            fmt_ns(Some(g.max)),
+        ]);
+    }
+    println!("Loose TSM files: {}", p.display());
+    println!();
+    print_table(&rows);
+    println!();
+    println!("Each row becomes one chunk. No bucket or database has to be set.");
     Ok(0)
 }
 

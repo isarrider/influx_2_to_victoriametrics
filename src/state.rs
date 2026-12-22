@@ -106,6 +106,15 @@ impl State {
 
     /// Remember where the data came from (so `compare` can find it again without options).
     pub fn set_location(&mut self, loc: &crate::location::Location) {
+        // a backup: record what was selected in it, not the made-up folder name
+        if let Some(o) = &loc.origin {
+            self.bucket_id = o.bucket.then(|| loc.db.clone());
+            if let Some((db, rp)) = &o.database {
+                self.database = Some(db.clone());
+                self.retention_policy = Some(rp.clone());
+            }
+            return;
+        }
         if loc.version == 2 {
             self.bucket_id = Some(loc.db.clone());
         } else {

@@ -83,7 +83,7 @@ fn in_container() -> bool {
 }
 
 /// Free bytes on the file system of `path` (0 if unknown).
-fn free_bytes(path: &Path) -> u64 {
+pub fn free_bytes(path: &Path) -> u64 {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -178,6 +178,16 @@ pub fn describe(export_dir: &Path) -> String {
         "in RAM (no volume mounted)".into()
     } else {
         export_dir.display().to_string()
+    }
+}
+
+/// The export folder on disk, also while the files are in RAM - for large files.
+pub fn disk_dir(export_dir: &Path) -> PathBuf {
+    match RAM.lock() {
+        Ok(g) => g
+            .as_ref()
+            .map_or(export_dir.to_path_buf(), |r| r.disk.clone()),
+        Err(_) => export_dir.to_path_buf(),
     }
 }
 

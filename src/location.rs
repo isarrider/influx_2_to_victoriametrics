@@ -8,6 +8,9 @@
 //! | 2.x     | `<ENGINE_PATH>/data/<bucket-id>/autogen/<shard>`  | `<ENGINE_PATH>/wal/<bucket-id>/...`  | bucket          |
 //! | 1.x     | `<DATA_PATH>/<database>/<retention-policy>/<shard>` | `<WAL_PATH>/<database>/<rp>/...`   | database + RP   |
 //!
+//! `SOURCE` (see `anysource`) comes first: it also covers backups and loose TSM files, which are
+//! turned into a 2.x layout.
+//!
 //! `INFLUX_VERSION=auto` (default) picks 2.x if `<ENGINE_PATH>/data` exists, else 1.x if
 //! `DATA_PATH` exists.
 
@@ -33,11 +36,27 @@ pub struct Location {
     pub rp: Option<String>,
     /// read-ahead window of the native decoder in bytes (READ_AHEAD, 0 = off)
     pub read_ahead: u64,
+    /// backup or loose files: where the data really came from (`None`: InfluxDB's own folder)
+    pub origin: Option<Origin>,
+}
+
+/// The original source of an unpacked backup or of linked loose files.
+#[derive(Clone, Debug)]
+pub struct Origin {
+    /// for the log and the status page
+    pub label: String,
+    /// the folder name is a real bucket ID (2.x backup)
+    pub bucket: bool,
+    /// database and retention policy (1.x backup)
+    pub database: Option<(String, String)>,
 }
 
 impl Location {
     /// For the log, e.g. `bucket 6613aae8b26feb5a` or `database ha, retention policy autogen`.
     pub fn describe(&self) -> String {
+        if let Some(o) = &self.origin {
+            return o.label.clone();
+        }
         match (self.version, &self.rp) {
             (2, _) => format!("bucket {}", self.db),
             (_, Some(rp)) => format!("database {}, retention policy {rp}", self.db),
@@ -99,8 +118,9 @@ pub fn version(src: &SourceArgs) -> Result<u8> {
             } else {
                 bail!(
                     "no InfluxDB data found: neither {}/data (2.x, ENGINE_PATH) nor {} (1.x, DATA_PATH). \
-                     Mount the data read-only, e.g. -v influxdb2-data:/var/lib/influxdb2:ro (2.x) or \
-                     -v influxdb-data:/var/lib/influxdb:ro (1.x)",
+                     Mount the data read-only, e.g. -v influxdb2-data:/var/lib/influxdb2:ro (2.x), \
+                     -v influxdb-data:/var/lib/influxdb:ro (1.x), or anything (data folder, backup, \
+                     .tsm files) with -v /path:/source:ro",
                     src.engine_path.display(),
                     src.data_path.display()
                 )
@@ -111,6 +131,9 @@ pub fn version(src: &SourceArgs) -> Result<u8> {
 
 /// Resolve the source from the options (2.x: BUCKET_ID / BUCKET; 1.x: DATABASE / RETENTION_POLICY).
 pub fn resolve(src: &mut SourceArgs) -> Result<Location> {
+    if let Some(loc) = crate::anysource::resolve(src)? {
+        return Ok(loc);
+    }
     if version(src)? == 2 {
         let id = influx::resolve_bucket(src)?;
         return Ok(Location {
@@ -120,6 +143,7 @@ pub fn resolve(src: &mut SourceArgs) -> Result<Location> {
             db: id,
             rp: None,
             read_ahead: src.read_ahead * 1024 * 1024,
+            origin: None,
         });
     }
     let dbs = dir_names(&src.data_path);
@@ -163,5 +187,6 @@ pub fn resolve(src: &mut SourceArgs) -> Result<Location> {
         db,
         rp: Some(rp),
         read_ahead: src.read_ahead * 1024 * 1024,
+        origin: None,
     })
 }
