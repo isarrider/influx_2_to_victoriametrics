@@ -249,9 +249,16 @@ pub fn run(
             .map_or(true, |s| !s.imported && s.partial_lines.is_none())
     };
     let new: Vec<&ChunkSpan> = all.iter().filter(untouched).collect();
-    if let (Some(a), Some(b), false) = (new.first(), new.last(), win.force || win.allow_existing) {
+    if !new.is_empty() && !win.force && !win.allow_existing {
         status::set_activity("looking for this data in VictoriaMetrics");
-        match existing::find(vm, cmp, &bucket, a.start, b.end) {
+        let mut found = Ok(None);
+        for (from, to) in crate::export::periods(&new) {
+            found = existing::find(vm, cmp, &bucket, from, to);
+            if !matches!(found, Ok(None)) {
+                break;
+            }
+        }
+        match found {
             Ok(None) => log!("VictoriaMetrics has no data of this bucket in this time range yet"),
             Ok(Some(f)) => bail!(
                 "{} Nothing was imported. Empty VictoriaMetrics, or set END to where its data starts, or \

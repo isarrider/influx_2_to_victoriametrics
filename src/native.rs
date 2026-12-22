@@ -52,6 +52,8 @@ pub struct Bucket {
     counts: Mutex<(usize, usize)>,
     /// TSM block bytes read so far (for progress and the summary)
     read_bytes: AtomicU64,
+    /// path -> (size, time range) of the WAL segments
+    wal_ranges: Mutex<HashMap<PathBuf, WalRange>>,
     /// what the user chose (`None` = everything), see [`Bucket::choose`]
     chosen: Option<Chosen>,
 }
@@ -86,6 +88,8 @@ pub struct Metric {
 
 /// Cached per TSM file: size, modification time, time range (None = empty file).
 type CachedRange = (u64, SystemTime, Option<(i64, i64)>);
+
+type WalRange = (u64, Option<(i64, i64)>);
 
 /// Current TSM files (with time range) and WAL segments.
 type Listing = (Vec<(PathBuf, Option<(i64, i64)>)>, Vec<PathBuf>);
@@ -146,6 +150,7 @@ impl Bucket {
             ranges: Mutex::new(HashMap::new()),
             counts: Mutex::new((0, 0)),
             read_bytes: AtomicU64::new(0),
+            wal_ranges: Mutex::new(HashMap::new()),
             chosen: None,
         };
         b.list()?; // fills the range cache and the counts
@@ -381,30 +386,34 @@ impl Bucket {
         *self.counts.lock().unwrap()
     }
 
-    /// The last point in `[lo, hi]`, WAL included (ns). Not exact for TSM files (deleted points
-    /// count), but never too early.
+    /// The last point in `[lo, hi]`, WAL included (ns). From the time ranges of the files, so it
+    /// may be later than the last point really is (deleted points, a file that goes beyond
+    /// `hi`), but never earlier.
     pub fn last_point(&self, lo: i64, hi: i64) -> Result<Option<i64>> {
         let (tsm, wal) = self.list()?;
-        let mut last = tsm
-            .iter()
-            .filter_map(|(_, r)| *r)
-            .filter(|(a, b)| *b >= lo && *a <= hi)
-            .map(|(_, b)| b.min(hi))
-            .max();
-        let mut line = Vec::new();
+        let mut ranges: Vec<(i64, i64)> = tsm.iter().filter_map(|(_, r)| *r).collect();
         for path in wal {
-            let Ok(f) = File::open(&path) else { continue };
-            stream_wal(f, lo, hi, &mut line, &mut |l| {
-                // the timestamp is what follows the last space
-                let l = l.trim_ascii_end();
-                let ts = l.rsplit(|c| *c == b' ').next().unwrap_or(b"");
-                let ts = std::str::from_utf8(ts).ok().and_then(|t| t.parse().ok());
-                last = last.max(ts);
-                Ok(())
-            })
-            .with_context(|| format!("reading {}", path.display()))?;
+            ranges.extend(self.wal_range(&path)?);
         }
-        Ok(last)
+        let inside = ranges.iter().filter(|(a, b)| *b >= lo && *a <= hi);
+        Ok(inside.map(|(_, b)| *b.min(&hi)).max())
+    }
+
+    /// Time range of a WAL segment; read once per size.
+    fn wal_range(&self, path: &Path) -> Result<Option<(i64, i64)>> {
+        let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let mut known = self.wal_ranges.lock().unwrap();
+        if let Some((l, r)) = known.get(path) {
+            if *l == len {
+                return Ok(*r);
+            }
+        }
+        let Ok(f) = File::open(path) else {
+            return Ok(None); // written to a TSM file meanwhile
+        };
+        let r = wal_file_range(f).with_context(|| format!("reading {}", path.display()))?;
+        known.insert(path.to_path_buf(), (len, r));
+        Ok(r)
     }
 
     /// One line per series and field with data in `[lo, hi]` (value 0, timestamp 1 ms), from the
@@ -765,7 +774,23 @@ fn read_tombstones(path: &Path) -> Result<Tombstones> {
 //
 // The segment InfluxDB is currently writing may end with a partial entry: reading stops there.
 
-fn stream_wal(
+/// First and last point of a WAL segment.
+pub fn wal_file_range(f: File) -> Result<Option<(i64, i64)>> {
+    let mut r: Option<(i64, i64)> = None;
+    let mut line = Vec::new();
+    stream_wal(f, i64::MIN, i64::MAX, &mut line, &mut |l| {
+        // the timestamp is what follows the last space
+        let ts = l.trim_ascii_end().rsplit(|c| *c == b' ').next();
+        let ts = ts.and_then(|t| std::str::from_utf8(t).ok()?.parse().ok());
+        if let Some(t) = ts {
+            r = Some(r.map_or((t, t), |(a, b)| (a.min(t), b.max(t))));
+        }
+        Ok(())
+    })?;
+    Ok(r)
+}
+
+pub fn stream_wal(
     file: File,
     lo: i64,
     hi: i64,

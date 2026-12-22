@@ -90,7 +90,7 @@ pub fn plan_chunks(
     chunk: crate::cli::Chunk,
     bucket: &Bucket,
 ) -> Result<Vec<timeutil::ChunkSpan>> {
-    Ok(match chunk {
+    let mut all = match chunk {
         crate::cli::Chunk::Shard => {
             let shards: Vec<(Time, String)> = bucket
                 .shard_starts()?
@@ -100,7 +100,31 @@ pub fn plan_chunks(
             timeutil::shard_chunks(start, end, &shards)
         }
         c => chunks(start, end, c),
-    })
+    };
+    // A chunk before a hole of a day or more ends with its data, not with the start of the next
+    // chunk: what VictoriaMetrics has in the hole is from somebody else, e.g. a run that filled
+    // it before, or the database around two weeks that are added later.
+    for c in all.iter_mut() {
+        if let Some(last) = bucket.last_point(ns(c.start), ns(c.end) - 1)? {
+            let after = ns_to_time(last) + chrono::Duration::seconds(1);
+            if c.end - after >= chrono::Duration::days(1) {
+                c.end = after;
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// The chunks as periods without a hole of a day or more, for questions about all of them.
+pub fn periods(chunks: &[&timeutil::ChunkSpan]) -> Vec<(Time, Time)> {
+    let mut out: Vec<(Time, Time)> = Vec::new();
+    for c in chunks {
+        match out.last_mut() {
+            Some((_, end)) if c.start - *end < chrono::Duration::days(1) => *end = c.end,
+            _ => out.push((c.start, c.end)),
+        }
+    }
+    out
 }
 
 /// Refuse an export folder that was filled with another `CHUNK`: its chunks have other labels,

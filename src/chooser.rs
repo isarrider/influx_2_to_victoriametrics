@@ -147,7 +147,13 @@ fn existing_data(a: &Args, it: &Item, dir: &Path) -> Result<Option<existing::Fou
     let mut src = a.src.clone();
     let bucket = Bucket::open(&location::resolve(&mut src)?)?;
     let (start, end) = export::window(&src, &a.win, &bucket)?;
-    existing::find(&a.vm, &a.cmp, &bucket, start, end)
+    let all = export::plan_chunks(start, end, a.win.chunk, &bucket)?;
+    for (from, to) in export::periods(&all.iter().collect::<Vec<_>>()) {
+        if let Some(f) = existing::find(&a.vm, &a.cmp, &bucket, from, to)? {
+            return Ok(Some(f));
+        }
+    }
+    Ok(None)
 }
 
 static Q: Mutex<Option<Inner>> = Mutex::new(None);
