@@ -72,6 +72,7 @@ mod lineproto;
 mod live;
 mod location;
 mod logfile;
+mod mapping;
 mod migrate;
 mod native;
 mod plan;
@@ -193,9 +194,10 @@ fn run(mut command: Command) -> anyhow::Result<u8> {
             common,
             mut src,
             vm,
-            cmp,
+            mut cmp,
             win: _,
         } => {
+            cmp.read_rules()?;
             common.ensure_export_dir()?;
             let mut st = state::State::load(&common.export_dir)?;
             let res = compare::run(&common, &mut src, &vm, &cmp, &mut st);
@@ -214,6 +216,7 @@ fn run(mut command: Command) -> anyhow::Result<u8> {
             no_compare,
             status,
         } => {
+            cmp.read_rules()?;
             common.ensure_export_dir()?;
             let keep = status.status_keep && status.status_port != 0;
             // (0 only in the page: without it nobody could go on)
@@ -421,6 +424,9 @@ fn migrate_steps(
         }
         // the 1.0 flow: export all chunks to files, import them, compare
         cli::Decoder::Influxd => {
+            if cmp.map.is_some() {
+                anyhow::bail!("EXCLUDE and RENAME need DECODER=native (the default)");
+            }
             export::run(common, src, win, &mut st)?;
             import::run(common, vm, win, &mut st)?;
             if no_compare {

@@ -37,6 +37,7 @@ use crate::import::{self, Batcher};
 use crate::inspect::human_bytes;
 use crate::live::{self, Page};
 use crate::location;
+use crate::mapping::Rewriter;
 use crate::native::Bucket;
 use crate::progress::{count, dur, eta, now_wall, opt_dur, Throttle};
 use crate::ramdir;
@@ -130,7 +131,23 @@ pub fn run(
     let loc = location::resolve(src)?;
     st.set_location(&loc);
     let t0 = Instant::now();
-    let bucket = Bucket::open(&loc)?;
+    let mut cmp = cmp.clone();
+    st.agree_on_rules(&mut cmp)?;
+    let cmp = &cmp;
+    let mut bucket = Bucket::open(&loc)?;
+    bucket.choose(cmp)?;
+    for (k, v) in crate::mapping::describe(&cmp.rules()) {
+        log!("{k}: {v}");
+    }
+    if let Some(m) = cmp.map.as_ref().filter(|m| !m.rules.rename.is_empty()) {
+        for (new, old) in crate::mapping::merged(m, &bucket.inventory(cmp)?) {
+            let w = format!("{} series become one, {new}: {}", old.len(), old.join(", "));
+            log!("NOTE: {w}");
+            status::warn(&format!(
+                "{w}. Fine if they follow each other in time, otherwise their points are mixed."
+            ));
+        }
+    }
     let (start, end) = window(src, win, &bucket)?;
     let bucket_id = loc.describe();
     let (ntsm, nwal) = bucket.counts();
@@ -200,6 +217,7 @@ pub fn run(
             "rel_tol": cmp.rel_tol,
             "match": cmp.match_selector(),
         },
+        "names": crate::mapping::describe(&cmp.rules()),
         "export_dir": ramdir::describe(&common.export_dir),
     }));
     status::set_phase("running", "planning the chunks");
@@ -394,7 +412,16 @@ pub fn run(
                 let mut thr = Throttle::new(PROGRESS_EVERY);
                 pace.begin();
                 let mut n = 0u64; // lines of the chunk seen (incl. skipped ones)
+                let mut rewrite = cmp.map.as_ref().map(|m| Rewriter::new(m, cmp));
                 let res = bucket.stream(ns(c.start), ns(c.end) - 1, &mut |l| {
+                    // left out or renamed; only lines that are sent count (resume point)
+                    let l = match rewrite.as_mut() {
+                        None => l,
+                        Some(r) => match r.line(l)? {
+                            Some(l) => l,
+                            None => return Ok(()),
+                        },
+                    };
                     n += 1;
                     if n <= skip {
                         return Ok(());

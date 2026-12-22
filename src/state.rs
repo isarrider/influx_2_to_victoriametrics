@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use crate::mapping::Rules;
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Progress of one chunk (e.g. `2024-01`).
@@ -73,6 +74,9 @@ pub struct State {
     pub database: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_policy: Option<String>,
+    /// What was left out or renamed: the same for all chunks (the resume point counts lines).
+    #[serde(default, skip_serializing_if = "Rules::is_empty")]
+    pub rules: Rules,
     /// Chunk label -> progress. A BTreeMap keeps the labels sorted, i.e. in time order.
     #[serde(default)]
     pub chunks: BTreeMap<String, ChunkState>,
@@ -130,6 +134,31 @@ impl State {
     }
 
     /// Fill missing source options from what this export folder was made from.
+    /// The rules of this folder go before those given now: a run is continued as it was started.
+    /// Different ones are an error, unless nothing was imported yet.
+    pub fn agree_on_rules(&mut self, cmp: &mut crate::cli::CompareArgs) -> Result<()> {
+        let given = cmp.rules();
+        let started = self
+            .chunks
+            .values()
+            .any(|c| c.imported || c.partial_lines.is_some());
+        if !started {
+            self.rules = given;
+            return Ok(());
+        }
+        if self.rules == given {
+            return Ok(());
+        }
+        if !given.is_empty() {
+            bail!(
+                "this export folder was started with other EXCLUDE / RENAME settings. To change them, empty \
+                 VictoriaMetrics and use a new export folder; to continue, leave them out"
+            );
+        }
+        log!("continuing with the EXCLUDE / RENAME settings this folder was started with");
+        cmp.set_rules(self.rules.clone())
+    }
+
     pub fn fill_source(&self, src: &mut crate::cli::SourceArgs) {
         // the recorded ID wins over a bucket *name*: resolving a name needs the InfluxDB API,
         // which may be gone by now (InfluxDB stopped after the migration)

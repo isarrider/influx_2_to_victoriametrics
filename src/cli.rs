@@ -472,6 +472,17 @@ pub struct CompareArgs {
     /// Series selector for the VM side [default: the metric names of the chunk, with the db label]
     #[arg(long, env = "MATCH")]
     pub r#match: Option<String>,
+    /// Do not import these, separated by commas: names as in VictoriaMetrics, * = anything,
+    /// e.g. "*_str, sun_*"
+    #[arg(long, env = "EXCLUDE")]
+    pub exclude: Option<String>,
+    /// Import under other names: "old => new", separated by ; or lines. old: PV_power or
+    /// PV_power{id="b"}, new: W_value (labels stay) or W_value{entity_id="meter_$id"}
+    #[arg(long, env = "RENAME")]
+    pub rename: Option<String>,
+    /// EXCLUDE and RENAME, or what was entered in the page
+    #[arg(skip)]
+    pub map: Option<std::sync::Arc<crate::mapping::Mapping>>,
     /// Relative tolerance per value. VictoriaMetrics keeps 12 significant digits, so the default
     /// is just above that; raise it if VictoriaMetrics runs with -precisionBits below 64
     #[arg(long, env = "REL_TOL", default_value_t = 1.1e-12)]
@@ -482,6 +493,31 @@ pub struct CompareArgs {
 }
 
 impl CompareArgs {
+    /// Read EXCLUDE and RENAME into `map`.
+    pub fn read_rules(&mut self) -> anyhow::Result<()> {
+        let text = |v: &Option<String>| v.clone().unwrap_or_default();
+        self.set_rules(crate::mapping::Rules::parse(
+            &text(&self.exclude),
+            &text(&self.rename),
+        )?)
+    }
+
+    pub fn set_rules(&mut self, r: crate::mapping::Rules) -> anyhow::Result<()> {
+        self.map = if r.is_empty() {
+            None
+        } else {
+            Some(std::sync::Arc::new(crate::mapping::Mapping::new(r)?))
+        };
+        Ok(())
+    }
+
+    pub fn rules(&self) -> crate::mapping::Rules {
+        self.map
+            .as_ref()
+            .map(|m| m.rules.clone())
+            .unwrap_or_default()
+    }
+
     pub fn match_selector(&self) -> Option<&str> {
         nonempty(&self.r#match)
     }

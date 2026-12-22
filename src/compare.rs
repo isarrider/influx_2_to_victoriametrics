@@ -29,6 +29,7 @@ use crate::http::{self, Req};
 use crate::import;
 use crate::lineproto::{self, FieldValue};
 use crate::location::{self, Location};
+use crate::mapping::Decision;
 use crate::native;
 use crate::report::{self, ChunkSummary};
 use crate::source;
@@ -56,6 +57,15 @@ pub(crate) fn metric_name(cmp: &CompareArgs, meas: &str, field: &str, nfields: u
     }
 }
 
+/// A series as VictoriaMetrics will have it.
+struct Series {
+    key: String,
+    /// metric name
+    name: String,
+    /// it has a db label of its own (then the one from VM_DB is not added)
+    own_db: bool,
+}
+
 /// Aggregates line-protocol lines (from any source) per predicted VictoriaMetrics series,
 /// over the window `[lo_ms, hi_ms]`.
 pub struct LpAgg<'a> {
@@ -75,8 +85,8 @@ pub struct LpAgg<'a> {
     /// field one after another, so most lines start exactly like the previous one. Then only
     /// value and timestamp are new: `prefix` is the previous line up to and including the `=`
     /// of its (single) field, `key` the VictoriaMetrics series key computed for it.
-    /// The last part is the metric name.
-    last: Option<(Vec<u8>, String, String)>,
+    /// `None`: the series is excluded.
+    last: Option<(Vec<u8>, Option<Series>)>,
     /// false = always the full parse (tests compare both)
     fast: bool,
     /// keep the points of these series (to show which ones differ)
@@ -98,7 +108,7 @@ fn new_agg(grid: Grid, keep: &HashSet<String>, key: &str) -> Agg {
 /// Split a single-field line into (prefix up to and including the field's `=`, value,
 /// timestamp). `None` for anything else (several fields, missing parts, extra spaces):
 /// those lines take the full parse, so the fast path never decides anything on its own.
-fn split_single_field(b: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+pub(crate) fn split_single_field(b: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     // measurement+tags end at the first unescaped space
     let mut i = 0;
     while i < b.len() && b[i] != b' ' {
@@ -177,7 +187,7 @@ impl<'a> LpAgg<'a> {
     /// The fast path (see [`LpAgg::last`]): only when the line has one field and starts byte
     /// for byte like the previous line. Returns false to let the full parse handle the line.
     fn add_fast(&mut self, raw: &[u8]) -> bool {
-        let Some((prefix, key, name)) = self.last.as_ref() else {
+        let Some((prefix, series)) = self.last.as_ref() else {
             return false;
         };
         let line = raw.strip_suffix(b"\n").unwrap_or(raw);
@@ -198,6 +208,9 @@ impl<'a> LpAgg<'a> {
                 .and_then(|t| t.parse::<i64>().ok()),
         ) else {
             return false;
+        };
+        let Some(Series { key, name, .. }) = series else {
+            return true; // excluded
         };
         // from here on exactly what the full parse does for this line
         let ts_ms = ts_ns.div_euclid(1_000_000);
@@ -228,6 +241,34 @@ impl<'a> LpAgg<'a> {
         true
     }
 
+    /// The series VictoriaMetrics will have for this measurement, field and tags, after the
+    /// user's rules (see `mapping.rs`). `None`: excluded.
+    fn series(
+        &self,
+        measurement: &str,
+        field: &str,
+        nfields: usize,
+        tags: &[(String, String)],
+    ) -> Option<Series> {
+        let mut name = metric_name(self.cmp, measurement, field, nfields);
+        let mut labels = tags.to_vec();
+        match self.cmp.map.as_ref().map(|m| m.decide(&name, tags)) {
+            None | Some(Decision::Keep) => {}
+            Some(Decision::Exclude) => return None,
+            Some(Decision::As(n, l)) => (name, labels) = (n, l),
+        }
+        // VM adds the db label from /write?db=... unless the line already has such a tag
+        let own_db = labels.iter().any(|(k, _)| *k == self.cmp.db_label);
+        if let (false, Some(db)) = (own_db, self.vm_db) {
+            labels.push((self.cmp.db_label.clone(), db.to_owned()));
+        }
+        Some(Series {
+            key: series_key(&name, &mut labels),
+            name,
+            own_db,
+        })
+    }
+
     /// The full parse of one line (and the cache for the fast path).
     fn add_full(&mut self, raw: &[u8]) {
         let text = String::from_utf8_lossy(raw);
@@ -250,22 +291,14 @@ impl<'a> LpAgg<'a> {
         if ts_ms < self.lo_ms || ts_ms > self.hi_ms {
             return;
         }
-        // VM adds the db label from /write?db=... unless the line already has such a tag
-        let mut labels = p.tags.clone();
-        if labels.iter().any(|(k, _)| *k == self.cmp.db_label) {
-            self.own_db = true;
-        } else if let Some(db) = self.vm_db {
-            labels.push((self.cmp.db_label.clone(), db.to_owned()));
-        }
         let nfields = p.fields.len();
-        // a single-field line: remember prefix and series key for the following lines
+        // a single-field line: remember prefix and series for the following lines
         self.last = None;
         if nfields == 1 {
             let bytes = line.as_bytes();
             if let Some((prefix, _, _)) = split_single_field(bytes) {
-                let name = metric_name(self.cmp, &p.measurement, &p.fields[0].0, 1);
-                let key = series_key(&name, &mut labels.clone());
-                self.last = Some((prefix.to_vec(), key, name));
+                let s = self.series(&p.measurement, &p.fields[0].0, 1, &p.tags);
+                self.last = Some((prefix.to_vec(), s));
             }
         }
         for (field, val) in &p.fields {
@@ -275,11 +308,15 @@ impl<'a> LpAgg<'a> {
                 FieldValue::Str if self.cmp.string_fields == StringFields::Zero => 0.0,
                 FieldValue::Str | FieldValue::Invalid => continue,
             };
+            let Some(Series { key, name, own_db }) =
+                self.series(&p.measurement, field, nfields, &p.tags)
+            else {
+                continue; // excluded
+            };
+            self.own_db |= own_db;
             if let Some(m) = self.minutes.as_mut() {
                 m.mark(ts_ms);
             }
-            let name = metric_name(self.cmp, &p.measurement, field, nfields);
-            let key = series_key(&name, &mut labels.clone());
             if !self.names.contains(&name) {
                 self.names.insert(name);
             }
@@ -918,6 +955,9 @@ pub fn run(
     cmp: &CompareArgs,
     st: &mut State,
 ) -> Result<u8> {
+    let mut cmp = cmp.clone();
+    st.agree_on_rules(&mut cmp)?;
+    let cmp = &cmp;
     let labels = st.known_labels();
     if labels.is_empty() {
         bail!(

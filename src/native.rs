@@ -24,13 +24,17 @@ use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use anyhow::{bail, ensure, Context, Result};
 use flate2::read::MultiGzDecoder;
 
+use crate::cli::CompareArgs;
+use crate::compare::metric_name;
+use crate::lineproto;
 use crate::location::Location;
+use crate::mapping::{Decision, Mapping};
 use crate::tsm::{self, BlockEntry};
 use crate::tsmdec::{self, BlockDecoder, Value};
 
@@ -48,6 +52,36 @@ pub struct Bucket {
     counts: Mutex<(usize, usize)>,
     /// TSM block bytes read so far (for progress and the summary)
     read_bytes: AtomicU64,
+    /// what the user chose (`None` = everything), see [`Bucket::choose`]
+    chosen: Option<Chosen>,
+}
+
+struct Chosen {
+    cmp: CompareArgs,
+    map: Arc<Mapping>,
+    /// share of the block bytes that are read, per file
+    shares: HashMap<PathBuf, f64>,
+}
+
+impl Chosen {
+    fn wants(&self, key: &[u8]) -> bool {
+        let (series, field) = tsmdec::split_key(key);
+        self.map.of_key(&self.cmp, series, field) != Decision::Exclude
+    }
+}
+
+/// One metric name of a bucket (see [`Bucket::inventory`]).
+#[derive(Debug, Clone)]
+pub struct Metric {
+    /// as VictoriaMetrics would call it
+    pub name: String,
+    pub measurement: String,
+    pub field: String,
+    /// text values
+    pub text: bool,
+    pub bytes: u64,
+    /// the labels of each series
+    pub series: Vec<Vec<(String, String)>>,
 }
 
 /// Cached per TSM file: size, modification time, time range (None = empty file).
@@ -112,9 +146,76 @@ impl Bucket {
             ranges: Mutex::new(HashMap::new()),
             counts: Mutex::new((0, 0)),
             read_bytes: AtomicU64::new(0),
+            chosen: None,
         };
         b.list()?; // fills the range cache and the counts
         Ok(b)
+    }
+
+    /// Leave out what `cmp.map` excludes: its blocks are not even read. (Lines from the WAL may
+    /// still contain it, so whoever reads the lines has to look, too.)
+    pub fn choose(&mut self, cmp: &CompareArgs) -> Result<()> {
+        let Some(map) = cmp.map.clone().filter(|m| !m.rules.exclude.is_empty()) else {
+            return Ok(());
+        };
+        let mut c = Chosen {
+            cmp: cmp.clone(),
+            map,
+            shares: HashMap::new(),
+        };
+        // for the size estimates (progress, ETA)
+        for (path, _) in self.list()?.0 {
+            let (mut wanted, mut all) = (0u64, 0u64);
+            tsm::read_index(&path, |key, _, blocks| {
+                let n: u64 = blocks.iter().map(|b| b.size as u64).sum();
+                all += n;
+                if c.wants(key) {
+                    wanted += n;
+                }
+                Ok(())
+            })?;
+            c.shares.insert(path, wanted as f64 / all.max(1) as f64);
+        }
+        self.chosen = Some(c);
+        Ok(())
+    }
+
+    /// Everything in the TSM files by name in VictoriaMetrics: series, fields and size. For
+    /// choosing in the page.
+    pub fn inventory(&self, cmp: &CompareArgs) -> Result<Vec<Metric>> {
+        let mut found: std::collections::BTreeMap<String, Metric> = Default::default();
+        let mut keys: HashMap<Vec<u8>, String> = HashMap::new();
+        for (path, _) in self.list()?.0 {
+            tsm::read_index(&path, |key, typ, blocks| {
+                if !keys.contains_key(key) {
+                    let (series, field) = tsmdec::split_key(key);
+                    let mut line = Vec::new();
+                    tsmdec::write_line(&mut line, series, field, &tsmdec::Value::Bool(true), 0);
+                    let Some(p) = lineproto::parse_line(&String::from_utf8_lossy(&line)) else {
+                        return Ok(());
+                    };
+                    let Some((field, _)) = p.fields.first() else {
+                        return Ok(());
+                    };
+                    let name = metric_name(cmp, &p.measurement, field, 1);
+                    let m = found.entry(name.clone()).or_insert_with(|| Metric {
+                        name: name.clone(),
+                        measurement: p.measurement.clone(),
+                        field: field.clone(),
+                        text: typ == 3,
+                        bytes: 0,
+                        series: Vec::new(),
+                    });
+                    m.series.push(p.tags);
+                    keys.insert(key.to_vec(), name);
+                }
+                if let Some(m) = keys.get(key).and_then(|n| found.get_mut(n)) {
+                    m.bytes += blocks.iter().map(|b| b.size as u64).sum::<u64>();
+                }
+                Ok(())
+            })?;
+        }
+        Ok(found.into_values().collect())
     }
 
     /// Retention-policy folders to read below `dir`: the chosen one (1.x) or all (2.x).
@@ -251,14 +352,15 @@ impl Bucket {
     pub fn estimate_bytes(&self, lo: i64, hi: i64) -> u64 {
         let ranges = self.ranges.lock().unwrap();
         let mut total = 0f64;
-        for (len, _, range) in ranges.values() {
+        for (path, (len, _, range)) in ranges.iter() {
             let Some((min, max)) = range else { continue };
             if *max < lo || *min > hi {
                 continue;
             }
             let span = (*max as f64 - *min as f64).max(1.0);
             let overlap = (hi.min(*max) as f64 - lo.max(*min) as f64).max(0.0) + 1.0;
-            total += *len as f64 * (overlap / span).min(1.0);
+            let share = self.chosen.as_ref().and_then(|c| c.shares.get(path));
+            total += *len as f64 * (overlap / span).min(1.0) * share.unwrap_or(&1.0);
         }
         total as u64
     }
@@ -351,6 +453,7 @@ impl Bucket {
                 blocks,
                 self.loc.read_ahead,
                 &tomb,
+                self.chosen.as_ref(),
                 lo,
                 hi,
                 count.then_some(&self.read_bytes),
@@ -486,6 +589,7 @@ fn stream_tsm(
     mut file: File,
     read_ahead: u64,
     tombstones: &Tombstones,
+    chosen: Option<&Chosen>,
     lo: i64,
     hi: i64,
     read_bytes: Option<&AtomicU64>,
@@ -508,7 +612,7 @@ fn stream_tsm(
             .filter(|b| b.max >= lo && b.min <= hi)
             .copied()
             .collect();
-        if !bl.is_empty() {
+        if !bl.is_empty() && chosen.map_or(true, |c| c.wants(key)) {
             needed.push((key.to_vec(), bl));
         }
         Ok(())
