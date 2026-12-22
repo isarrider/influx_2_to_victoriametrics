@@ -68,7 +68,7 @@ run_i2vm() {
     -e BUCKET=home_assistant -e INFLUX_URL=http://influxdb:8086 -e INFLUX_TOKEN="$TOKEN" -e INFLUX_ORG=test \
     -e END=2024-04-01T00:00:00Z \
     -e VM_URL=http://victoriametrics:8428 -e VM_DB=home_assistant -e UPLOAD_COMPRESSION=zstd \
-    -e STATUS_KEEP=false \
+    -e STATUS_KEEP=false -e CHUNK=month \
     "$IMAGE" "$@"
 }
 
@@ -167,7 +167,7 @@ run_offline() {
     -v i2vm-influx-data:/var/lib/influxdb2:ro \
     -v "$WORK/export-offline:/export" \
     -e BUCKET_ID="$BUCKET_ID" -e END=2024-04-01T00:00:00Z \
-    -e VM_URL=http://victoriametrics:8428 -e VM_DB=offline -e UPLOAD_COMPRESSION=none \
+    -e VM_URL=http://victoriametrics:8428 -e VM_DB=offline \
     -e STATUS_KEEP=false \
     "$IMAGE" "$@"
 }
@@ -177,6 +177,17 @@ run_offline migrate 2>&1 | tee "$WORK/offline.log"
 grep -q "oldest point in TSM files: 2024-01-01T00:00:00Z" "$WORK/offline.log" \
   || { echo "FAIL: START not detected from TSM files"; exit 1; }
 grep -q "all series match" "$WORK/offline.log" || { echo "FAIL: offline migration does not match"; exit 1; }
+grep -q " per shard;" "$WORK/offline.log" || { echo "FAIL: CHUNK=shard is not the default"; exit 1; }
+grep -Eq "OK   2024-0[1-3]-[0-9]{2}_s[0-9]+:" "$WORK/offline.log" || { echo "FAIL: no shard chunk labels"; exit 1; }
+grep -q "does not accept zstd" "$WORK/offline.log" && { echo "FAIL: a current VM rejected zstd"; exit 1; }
+
+echo "== guard: the shard-filled folder must refuse CHUNK=month (would import twice)"
+if docker run --rm --network "$NET" -v i2vm-influx-data:/var/lib/influxdb2:ro -v "$WORK/export-offline:/export" \
+     -e BUCKET_ID="$BUCKET_ID" -e END=2024-04-01T00:00:00Z -e VM_URL=http://victoriametrics:8428 -e VM_DB=offline \
+     -e CHUNK=month -e STATUS_KEEP=false "$IMAGE" migrate > "$WORK/guard.log" 2>&1; then
+  echo "FAIL: CHUNK=month on a shard folder was accepted"; exit 1
+fi
+grep -q "another CHUNK setting" "$WORK/guard.log" || { echo "FAIL: no CHUNK guard message"; cat "$WORK/guard.log"; exit 1; }
 test -s "$WORK/export-offline/compare_report.html" || { echo "FAIL: no HTML report"; exit 1; }
 
 echo "== negative test: delete one series in VM, compare must fail"

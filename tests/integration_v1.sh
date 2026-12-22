@@ -86,7 +86,7 @@ run_i2vm() {
     -v "$WORK/export:/export" \
     -e DATABASE=home -e RETENTION_POLICY=autogen -e END=2024-04-01T00:00:00Z \
     -e VM_URL=http://victoriametrics:8428 -e VM_DB=home -e UPLOAD_COMPRESSION=zstd \
-    -e STATUS_KEEP=false \
+    -e STATUS_KEEP=false -e CHUNK=month \
     "$@" "$IMAGE" "$cmd"
 }
 
@@ -188,7 +188,9 @@ def need(cond, msg):
     if not cond:
         print("FAIL:", msg); sys.exit(1)
 need(d["source"] == "live", "not served live")
-need(len(d["chunks"]) == 3 and all(c["state"] == "ok" for c in d["chunks"]), f"chunks: {[c['state'] for c in d['chunks']]}")
+# defaults: one chunk per weekly shard (13 for Jan-Mar 2024)
+need(len(d["chunks"]) >= 12 and all(c["state"] == "ok" for c in d["chunks"]), f"chunks: {[c['state'] for c in d['chunks']]}")
+need(all("_s" in c["label"] for c in d["chunks"]), f"labels: {[c['label'] for c in d['chunks']]}")
 need(d["check"]["total"].get("OK", 0) > 0 and len(d["check"]["total"]) == 1, f"check totals: {d['check']['total']}")
 need(d["totals"]["sent"] > 70000, f"sent: {d['totals']['sent']}")
 need(d["progress"]["fraction"] == 1.0, f"fraction: {d['progress']['fraction']}")
