@@ -215,6 +215,8 @@ loose_copy i2vm-influx "/var/lib/influxdb2/engine/data/$BUCKET_ID/autogen"
 same_as_live loose2 "$WORK/loose"
 migrate_source loose2 "$WORK/loose"
 echo "== SOURCE: the whole 2.x data folder"
-docker run --rm -v i2vm-influx-data:/source:ro "$IMAGE" inspect | grep -q "^$BUCKET_ID " || { echo "FAIL: 2.x folder as SOURCE"; exit 1; }
+# (to a file first: grep -q closes a pipe early, which pipefail counts as an error)
+docker run --rm -v i2vm-influx-data:/source:ro "$IMAGE" inspect > "$WORK/src-folder.log"
+grep -q "^$BUCKET_ID " "$WORK/src-folder.log" || { echo "FAIL: 2.x folder as SOURCE"; exit 1; }
 
 echo "== all integration tests passed"

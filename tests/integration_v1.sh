@@ -245,7 +245,8 @@ assert any("No volume is mounted" in w for _, w in d["warnings"]), d["warnings"]
 t = d["chunks"][0]["detail"]["started"]
 assert re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[+-]\d\d:\d\d", t), t
 PY
-curl -fsS http://127.0.0.1:18082/download/i2vm-export.tar.gz | tar tz | grep -qx i2vm-export/state.json || { echo "FAIL: bundle from RAM"; exit 1; }
+curl -fsS http://127.0.0.1:18082/download/i2vm-export.tar.gz | tar tz > "$WORK/ram-bundle.txt"
+grep -qx i2vm-export/state.json "$WORK/ram-bundle.txt" || { echo "FAIL: bundle from RAM"; exit 1; }
 left=$(docker exec i2vm-ram ls -A /export)
 [ "$left" = .i2vm-imported-without-volume ] || { echo "FAIL: files in the container folder: $left"; exit 1; }
 docker stop -t 20 i2vm-ram >/dev/null
@@ -287,7 +288,8 @@ migrate_source portable "$WORK/bk" -e DATABASE=home -e RETENTION_POLICY=autogen
 loose_copy i2vm-influx1 /var/lib/influxdb/data/home/autogen
 same_as_live loose1 "$WORK/loose"
 echo "== SOURCE: the whole 1.x data folder"
-docker run --rm -v i2vm-influx1-data:/source:ro "$IMAGE" inspect | grep -Eq "^home +autogen" || { echo "FAIL: 1.x folder as SOURCE"; exit 1; }
+docker run --rm -v i2vm-influx1-data:/source:ro "$IMAGE" inspect > "$WORK/src-folder.log"
+grep -Eq "^home +autogen" "$WORK/src-folder.log" || { echo "FAIL: 1.x folder as SOURCE"; exit 1; }
 
 echo "== gaps: START before the oldest point (not at midnight) and months without data must not stop the run"
 for chunk in shard month; do
