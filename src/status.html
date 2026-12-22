@@ -91,6 +91,8 @@ section > h2 .hint { font-weight: 400; color: var(--ink2); font-size: 12px; }
 svg text { fill: var(--ink2); font-size: 11px; font-variant-numeric: tabular-nums; }
 .tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--ring); border-radius: 6px; padding: 6px 8px; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.15); white-space: nowrap; display: none; z-index: 5; }
 .tip .sw { display: inline-block; width: 10px; height: 3px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+button.pt { font-size: 12px; padding: 1px 8px; margin-top: 3px; }
+tr.pts > td { background: var(--page); } tr.pts table { width: auto; min-width: 60%; }
 details.data { font-size: 12px; margin-top: 4px; color: var(--ink2); }
 table { border-collapse: collapse; width: 100%; font-size: 13px; }
 th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
@@ -732,6 +734,20 @@ function renderChunks(d) {
 }
 $("chunkFilter").onchange = () => renderChunks(last || {});
 
+// the exact points of a series that differ; which ones are open survives the refresh
+const openPts = new Set();
+function pointRows(p) {
+  const what = ([, a, b]) => !b ? "missing in VictoriaMetrics" : !a ? "only in VictoriaMetrics"
+    : a.split(";").length !== b.split(";").length ? "stored more than once" : "other value";
+  return `<tr class="pts"><td></td><td colspan="9"><table><tr><th>time (UTC)</th><th class="n">InfluxDB</th><th class="n">VictoriaMetrics</th><th></th></tr>`
+    + p.points.map((x) => `<tr><td class="mono">${esc(x[0])}</td><td class="n mono">${esc(x[1]) || "–"}</td><td class="n mono">${esc(x[2]) || "–"}</td><td class="muted">${what(x)}</td></tr>`).join("")
+    + `</table>${p.points_total > p.points.length ? `<span class="muted">${fmtInt(p.points_total - p.points.length)} more of this hour in <a href="files/compare_points.csv${runQuery()}" target="_blank" rel="noopener">compare_points.csv</a></span>` : ""}</td></tr>`;
+}
+$("problemTable").addEventListener("click", (e) => {
+  const k = e.target.dataset && e.target.dataset.pt; if (!k) return;
+  openPts.has(k) ? openPts.delete(k) : openPts.add(k);
+  renderCheck(last || {});
+});
 function renderCheck(d) {
   const c = d.check || {}, tot = c.total || {};
   const n = Object.values(tot).reduce((a, b) => a + b, 0);
@@ -743,7 +759,7 @@ function renderCheck(d) {
   const rows = probs.filter((p) => !q || `${p.series} ${p.status} ${p.chunk}`.toLowerCase().includes(q)).map((p) =>
     `<tr><td class="mono">${esc(p.chunk)}</td><td><b style="color:var(--bad-ink)">${esc(p.status)}</b></td><td class="mono">${esc(p.series)}</td>
      <td class="n">${esc(p.count_expected)}</td><td class="n">${esc(p.count_vm)}</td><td class="n">${esc(p.sum_expected)}</td><td class="n">${esc(p.sum_vm)}</td>
-     <td class="mono muted">${esc(p.first_expected)} / ${esc(p.first_vm)}</td><td class="mono muted">${esc(p.last_expected)} / ${esc(p.last_vm)}</td><td class="mono muted">${esc(p.differs_in)}</td></tr>`).join("");
+     <td class="mono muted">${esc(p.first_expected)} / ${esc(p.first_vm)}</td><td class="mono muted">${esc(p.last_expected)} / ${esc(p.last_vm)}</td><td class="mono muted">${esc(p.differs_in)}${p.points_total ? `<br><button type="button" class="pt" data-pt="${esc(p.chunk + "|" + p.series)}">${openPts.has(p.chunk + "|" + p.series) ? "hide" : "show"} ${fmtInt(p.points_total)} point${p.points_total > 1 ? "s" : ""}</button>` : ""}</td></tr>${p.points_total && openPts.has(p.chunk + "|" + p.series) ? pointRows(p) : ""}`).join("");
   $("problemTable").innerHTML = probs.length ? `<tr><th>chunk</th><th>status</th><th>series</th><th class="n">count exp.</th><th class="n">count VM</th><th class="n">sum exp.</th><th class="n">sum VM</th><th>first exp. / VM</th><th>last exp. / VM</th><th>differs in (UTC)</th></tr>` + rows : "";
 }
 $("problemFilter").oninput = () => renderCheck(last || {});

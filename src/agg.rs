@@ -93,6 +93,8 @@ pub struct Agg {
     groups: Vec<Group>,
     /// position of the group used last: points arrive in time order, so it nearly always fits
     cur: usize,
+    /// the points themselves; only when a difference is looked at closely ([`Agg::keep_points`])
+    points: Option<Vec<(i64, f64)>>,
 }
 
 impl Agg {
@@ -107,7 +109,19 @@ impl Agg {
             max: 0.0,
             groups: Vec::new(),
             cur: 0,
+            points: None,
         }
+    }
+
+    /// Also keep every point (for one hour of a few series, see `Report::points`).
+    pub fn keep_points(mut self) -> Agg {
+        self.points = Some(Vec::new());
+        self
+    }
+
+    /// Largest `|value|`.
+    pub fn max(&self) -> f64 {
+        self.max
     }
 
     /// Add one point. `None` / non-finite values count as a point but not into the sum; their
@@ -116,6 +130,9 @@ impl Agg {
         self.count += 1;
         self.first = Some(self.first.map_or(ts_ms, |f| f.min(ts_ms)));
         self.last = Some(self.last.map_or(ts_ms, |l| l.max(ts_ms)));
+        if let Some(p) = self.points.as_mut() {
+            p.push((ts_ms, v.unwrap_or(f64::NAN)));
+        }
         let h = mix(ts_ms);
         let g = self.group(ts_ms);
         g.count += 1;
@@ -258,6 +275,47 @@ pub fn verdict(cmp: &CompareArgs, a: Option<&Agg>, b: Option<&Agg>) -> Verdict {
             (from, to, bad.len())
         }),
     }
+}
+
+/// A timestamp at which the two sides differ, with the values each side has there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointDiff {
+    pub ts_ms: i64,
+    pub influx: Vec<f64>,
+    pub vm: Vec<f64>,
+}
+
+/// The exact points that differ between two aggregates that kept their points. `max`: largest
+/// value of the series in the whole chunk (for the tolerance, as in [`verdict`]).
+pub fn diff_points(
+    cmp: &CompareArgs,
+    a: Option<&Agg>,
+    b: Option<&Agg>,
+    max: f64,
+) -> Vec<PointDiff> {
+    let mut at: std::collections::BTreeMap<i64, (Vec<f64>, Vec<f64>)> = Default::default();
+    for (t, v) in a.and_then(|a| a.points.as_ref()).into_iter().flatten() {
+        at.entry(*t).or_default().0.push(*v);
+    }
+    for (t, v) in b.and_then(|b| b.points.as_ref()).into_iter().flatten() {
+        at.entry(*t).or_default().1.push(*v);
+    }
+    at.into_iter()
+        .filter_map(|(ts_ms, (mut x, mut y))| {
+            x.sort_by(f64::total_cmp);
+            y.sort_by(f64::total_cmp);
+            let same = x.len() == y.len()
+                && x.iter().zip(&y).all(|(p, q)| {
+                    let tol = tolerance(cmp, 1, p.abs().max(q.abs()), max);
+                    p == q || (p.is_nan() && q.is_nan()) || (p - q).abs() <= tol
+                });
+            (!same).then_some(PointDiff {
+                ts_ms,
+                influx: x,
+                vm: y,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -428,6 +486,29 @@ mod tests {
             st(&[(LO, 1e308), (LO + 1, 1e308)], &[(LO, 1.0), (LO + 1, 1.0)]),
             "OK"
         );
+    }
+
+    #[test]
+    fn names_the_exact_points() {
+        let keep = |p: &[(i64, f64)]| {
+            let mut a = Agg::new(Grid::new(LO, LO + WEEK - 1)).keep_points();
+            p.iter().for_each(|(t, v)| a.add(Some(*v), *t));
+            a
+        };
+        let d: Vec<(i64, f64)> = (0..100).map(|i| (LO + i * 1000, 20.0 + i as f64)).collect();
+        let mut x = d.clone();
+        x[10].0 += 1; // moved: one gone, one new
+        (x[20].1, x[30].1) = (x[30].1, x[20].1); // swapped
+        x[40] = x[41]; // lost and doubled
+        x[50].1 *= 1.0 + 1e-13; // rounded by VictoriaMetrics: no difference
+        let r = diff_points(&cmp(), Some(&keep(&d)), Some(&keep(&x)), 120.0);
+        let at: Vec<i64> = r.iter().map(|p| p.ts_ms - LO).collect();
+        assert_eq!(at, [10_000, 10_001, 20_000, 30_000, 40_000, 41_000]);
+        assert_eq!((r[0].influx.as_slice(), r[0].vm.len()), (&[30.0][..], 0));
+        assert_eq!((r[2].influx[0], r[2].vm[0]), (40.0, 50.0));
+        assert_eq!((r[5].influx.len(), r[5].vm.len()), (1, 2));
+        // a series that is missing completely on one side
+        assert_eq!(diff_points(&cmp(), Some(&keep(&d)), None, 120.0).len(), 100);
     }
 
     #[test]

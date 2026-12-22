@@ -15,14 +15,14 @@
 //! aggregate is kept, so memory does not grow with the number of points in a chunk - apart from
 //! the arrays of the one series currently being parsed (16 bytes per point).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::BufReader;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-use crate::agg::{verdict, Agg, Grid};
+use crate::agg::{diff_points, verdict, Agg, Grid};
 use crate::cli::{Check, CommonArgs, CompareArgs, SourceArgs, StringFields, VmArgs};
 use crate::http::{self, Req};
 use crate::import;
@@ -77,6 +77,18 @@ pub struct LpAgg<'a> {
     last: Option<(Vec<u8>, String, String)>,
     /// false = always the full parse (tests compare both)
     fast: bool,
+    /// keep the points of these series (to show which ones differ)
+    keep: HashSet<String>,
+}
+
+/// A new aggregate for `key`; with its points if the series is in `keep`.
+fn new_agg(grid: Grid, keep: &HashSet<String>, key: &str) -> Agg {
+    let a = Agg::new(grid);
+    if keep.contains(key) {
+        a.keep_points()
+    } else {
+        a
+    }
 }
 
 /// Split a single-field line into (prefix up to and including the field's `=`, value,
@@ -145,6 +157,7 @@ impl<'a> LpAgg<'a> {
             own_db: false,
             last: None,
             fast: true,
+            keep: HashSet::new(),
         }
     }
 
@@ -196,7 +209,7 @@ impl<'a> LpAgg<'a> {
             None => {
                 // the line that filled the cache had no usable value, so its series is new
                 self.names.insert(name.clone());
-                let mut a = Agg::new(self.grid);
+                let mut a = new_agg(self.grid, &self.keep, key);
                 a.add(Some(v), ts_ms);
                 self.aggs.insert(key.clone(), a);
             }
@@ -256,11 +269,15 @@ impl<'a> LpAgg<'a> {
             if !self.names.contains(&name) {
                 self.names.insert(name);
             }
-            let grid = self.grid;
-            self.aggs
-                .entry(key)
-                .or_insert_with(|| Agg::new(grid))
-                .add(Some(v), ts_ms);
+            // (not entry(): the key is needed for a new aggregate, too)
+            match self.aggs.get_mut(&key) {
+                Some(a) => a.add(Some(v), ts_ms),
+                None => {
+                    let mut a = new_agg(self.grid, &self.keep, &key);
+                    a.add(Some(v), ts_ms);
+                    self.aggs.insert(key, a);
+                }
+            }
         }
     }
 }
@@ -403,10 +420,11 @@ fn aggregate_vm(
     own_db: bool,
     lo_ms: i64,
     hi_ms: i64,
+    keep: &HashSet<String>,
 ) -> Result<HashMap<String, Agg>> {
     let mut aggs = HashMap::new();
     for batch in selectors(vm, cmp, names, own_db) {
-        aggregate_vm_batch(vm, &batch, lo_ms, hi_ms, &mut aggs)?;
+        aggregate_vm_batch(vm, &batch, lo_ms, hi_ms, keep, &mut aggs)?;
     }
     Ok(aggs)
 }
@@ -416,6 +434,7 @@ fn aggregate_vm_batch(
     matchers: &[String],
     lo_ms: i64,
     hi_ms: i64,
+    keep: &HashSet<String>,
     aggs: &mut HashMap<String, Agg>,
 ) -> Result<()> {
     let (start, end) = (
@@ -446,9 +465,9 @@ fn aggregate_vm_batch(
         let mut metric = line.metric;
         let name = metric.remove("__name__").unwrap_or_default();
         let mut labels: Vec<(String, String)> = metric.into_iter().collect();
-        let agg = aggs
-            .entry(series_key(&name, &mut labels))
-            .or_insert_with(|| Agg::new(grid));
+        let key = series_key(&name, &mut labels);
+        let new = || new_agg(grid, keep, &key);
+        let agg = aggs.entry(key.clone()).or_insert_with(new);
         for (v, ts) in line.values.into_iter().zip(line.timestamps) {
             if (lo_ms..=hi_ms).contains(&ts) {
                 agg.add(v, ts);
@@ -492,7 +511,31 @@ pub struct Report {
     tot_lp: u64,
     tot_vm: u64,
     failed: Vec<String>,
+    /// of the chunk compared last: series whose points can be looked at ([`Report::points`])
+    bad: Vec<BadSeries>,
+    names: BTreeSet<String>,
+    own_db: bool,
+    /// chunks whose points were looked at
+    looked: usize,
 }
+
+/// A series that differs in `[from, to)`; `max`: its largest value.
+struct BadSeries {
+    key: String,
+    from: i64,
+    to: i64,
+    max: f64,
+}
+
+/// The exact points that differ, next to the report.
+pub const POINTS_CSV: &str = "compare_points.csv";
+/// Limits: series per chunk, different hours per chunk, chunks per run (each hour is read again
+/// from both sides), points per series in the CSV and in the page.
+const POINT_SERIES: usize = 20;
+const POINT_HOURS: usize = 3;
+const POINT_CHUNKS: usize = 3;
+const POINTS_FILE: usize = 1000;
+const POINTS_PAGE: usize = 50;
 
 impl Report {
     pub fn create(common: &CommonArgs, cmp: &CompareArgs) -> Result<Report> {
@@ -504,6 +547,8 @@ impl Report {
         let mut w = csv::Writer::from_path(&csv_path)
             .with_context(|| format!("cannot write {}", csv_path.display()))?;
         w.write_record(CSV_HEADER)?;
+        // of an earlier run
+        let _ = std::fs::remove_file(csv_path.with_file_name(POINTS_CSV));
         Ok(Report {
             csv_path,
             w,
@@ -512,6 +557,10 @@ impl Report {
             tot_lp: 0,
             tot_vm: 0,
             failed: Vec::new(),
+            bad: Vec::new(),
+            names: BTreeSet::new(),
+            own_db: false,
+            looked: 0,
         })
     }
 
@@ -541,7 +590,7 @@ impl Report {
     ) -> Result<BTreeMap<String, u64>> {
         let t = std::time::Instant::now();
         let exp = expected(truth, cmp, vm.vm_db(), start, end, on_lines)?;
-        self.compare(
+        let stats = self.compare(
             vm,
             cmp,
             label,
@@ -550,7 +599,112 @@ impl Report {
             exp,
             import_s,
             t.elapsed().as_secs_f64(),
-        )
+        )?;
+        self.points(vm, cmp, label, start, end, truth)?;
+        Ok(stats)
+    }
+
+    /// Call after [`Report::compare`]: which points exactly differ? Reads the first differing
+    /// hour of the affected series again from both sides (that is all the fingerprints tell),
+    /// this time keeping the points, and lists the differing ones in [`POINTS_CSV`] and the
+    /// page. A problem here is only logged: the result of the check is known already.
+    pub fn points(
+        &mut self,
+        vm: &VmArgs,
+        cmp: &CompareArgs,
+        label: &str,
+        start: Time,
+        end: Time,
+        truth: &Truth,
+    ) -> Result<()> {
+        if self.bad.is_empty() || self.looked >= POINT_CHUNKS {
+            return Ok(());
+        }
+        self.looked += 1;
+        let mut hours: Vec<(i64, i64)> = Vec::new();
+        for b in &self.bad {
+            if !hours.contains(&(b.from, b.to)) && hours.len() < POINT_HOURS {
+                hours.push((b.from, b.to));
+            }
+        }
+        let path = self.csv_path.with_file_name(POINTS_CSV);
+        let mut total = 0;
+        for (from, to) in hours {
+            // the groups may reach beyond the chunk
+            let (lo, hi) = (from.max(ms(start)), (to - 1).min(ms(end) - 1));
+            log!(
+                "{label}: reading {} .. {} again from both sides to find the points",
+                fmt_ms(lo),
+                fmt_ms(hi)
+            );
+            match self.points_of(vm, cmp, label, truth, (from, to), (lo, hi), &path) {
+                Ok(n) => total += n,
+                Err(e) if e.downcast_ref::<stop::Stopped>().is_some() => return Err(e),
+                Err(e) => log!("NOTE: cannot list the differing points: {e:#}"),
+            }
+        }
+        if total > 0 {
+            log!(
+                "{label}: {total} differing points listed in {}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn points_of(
+        &self,
+        vm: &VmArgs,
+        cmp: &CompareArgs,
+        label: &str,
+        truth: &Truth,
+        group: (i64, i64),
+        (lo, hi): (i64, i64),
+        path: &std::path::Path,
+    ) -> Result<usize> {
+        let bad: Vec<&BadSeries> = self
+            .bad
+            .iter()
+            .filter(|b| (b.from, b.to) == group)
+            .collect();
+        let keep: HashSet<String> = bad.iter().map(|b| b.key.clone()).collect();
+        let mut lp = LpAgg::new(cmp, vm.vm_db(), lo, hi);
+        lp.keep = keep.clone();
+        let t = |v: i64| timeutil::ns_to_time(v * 1_000_000);
+        truth.feed(t(lo), t(hi + 1), &mut lp, &mut |_| {})?;
+        let vmagg = aggregate_vm(vm, cmp, &self.names, self.own_db, lo, hi, &keep)?;
+        let new = !path.exists();
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        let mut w = csv::Writer::from_writer(f);
+        if new {
+            w.write_record(["chunk", "series", "time", "influxdb", "victoriametrics"])?;
+        }
+        // several values at one timestamp: `1.5; 2`; none: empty
+        let list = |v: &[f64]| {
+            let s: Vec<String> = v.iter().map(|x| format!("{x:?}")).collect();
+            s.join("; ")
+        };
+        let mut total = 0;
+        for b in bad {
+            let d = diff_points(cmp, lp.aggs.get(&b.key), vmagg.get(&b.key), b.max);
+            let rows: Vec<[String; 3]> = d
+                .iter()
+                .take(POINTS_FILE)
+                .map(|p| [fmt_ms(p.ts_ms), list(&p.influx), list(&p.vm)])
+                .collect();
+            for [t, a, v] in &rows {
+                w.write_record([label, &b.key, t, a, v])?;
+            }
+            total += d.len();
+            let page = rows.into_iter().take(POINTS_PAGE).collect();
+            crate::status::problem_points(label, &b.key, page, d.len());
+        }
+        w.flush()?;
+        Ok(total)
     }
 
     /// Compare already aggregated expected data with VictoriaMetrics; writes the rows, logs
@@ -570,7 +724,9 @@ impl Report {
         // [start, end) in ms, inclusive upper bound = end - 1 ms
         let (lo, hi) = (ms(start), ms(end) - 1);
         let (lp, bad) = (exp.aggs, exp.bad);
-        let vmagg = aggregate_vm(vm, cmp, &exp.names, exp.own_db, lo, hi)?;
+        let vmagg = aggregate_vm(vm, cmp, &exp.names, exp.own_db, lo, hi, &HashSet::new())?;
+        self.bad.clear();
+        (self.names, self.own_db) = (exp.names, exp.own_db);
         let keys: BTreeSet<&String> = lp.keys().chain(vmagg.keys()).collect();
         let mut stats: BTreeMap<String, u64> = BTreeMap::new();
         let opt = |v: Option<String>| v.unwrap_or_default();
@@ -578,6 +734,16 @@ impl Report {
             let (a, b) = (lp.get(k), vmagg.get(k));
             let v = verdict(cmp, a, b);
             let (st, wh) = (v.status, differs_in(v.differs));
+            if let (Some((from, to, _)), Some(a), Some(b)) = (v.differs, a, b) {
+                if self.bad.len() < POINT_SERIES {
+                    self.bad.push(BadSeries {
+                        key: k.clone(),
+                        from,
+                        to,
+                        max: a.max().max(b.max()),
+                    });
+                }
+            }
             *stats.entry(st.clone()).or_default() += 1;
             if st != "OK" {
                 // the first ones for the status page (the CSV report has all)
@@ -594,6 +760,8 @@ impl Report {
                     last_expected: opt(a.and_then(|a| a.last).map(fmt_ms)),
                     last_vm: opt(b.and_then(|b| b.last).map(fmt_ms)),
                     differs_in: wh.clone(),
+                    points: Vec::new(),
+                    points_total: 0,
                 });
             }
             self.w.write_record([

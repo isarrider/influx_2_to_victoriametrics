@@ -563,6 +563,9 @@ pub fn run(
             let took = t.elapsed().as_secs_f64() + check_s.unwrap_or(0.0);
             status::step("compare");
             let stats = rep.compare(vm, cmp, &c.label, c.start, c.end, exp, import_s, took)?;
+            if !all_ok(&Some(stats.clone())) {
+                rep.points(vm, cmp, &c.label, c.start, c.end, truth)?;
+            }
             check_s = Some(took);
             check_via = if parallel {
                 parallel_name(truth)

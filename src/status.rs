@@ -119,6 +119,9 @@ pub struct Problem {
     pub last_vm: String,
     /// first hour that differs, and how many more
     pub differs_in: String,
+    /// the points that differ in that hour: time, InfluxDB, VictoriaMetrics (the first ones)
+    pub points: Vec<[String; 3]>,
+    pub points_total: usize,
 }
 
 /// One sample of the sampler thread. Counters are cumulative; the page computes rates.
@@ -368,6 +371,19 @@ pub fn problem(p: Problem) {
             s.problems.push(p);
         } else {
             s.problems_more += 1;
+        }
+    });
+}
+
+/// The points of a problem series that differ (from `Report::points`).
+pub fn problem_points(chunk: &str, series: &str, points: Vec<[String; 3]>, total: usize) {
+    with(|s| {
+        let p = s
+            .problems
+            .iter_mut()
+            .find(|p| p.chunk == chunk && p.series == series);
+        if let Some(p) = p {
+            (p.points, p.points_total) = (points, total);
         }
     });
 }
