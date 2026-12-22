@@ -13,6 +13,7 @@
 //!
 //! Secrets never enter the snapshot: no VM password, no InfluxDB token, no command line.
 
+use crate::import::Target;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -171,8 +172,9 @@ struct Inner {
     history: VecDeque<Sample>,
     history_step: f64,
     resources: Value,
-    vm_size_start: Option<u64>,
-    vm_size_now: Option<u64>,
+    /// what VictoriaMetrics held at the start of the run, and what it holds now
+    vm_start: Option<Target>,
+    vm_now: Option<Target>,
     vm_size_at: Option<f64>,
 }
 
@@ -338,11 +340,11 @@ pub fn chunk_finished(est_bytes: u64, took_s: f64, import_s: Option<f64>, check_
     });
 }
 
-/// VictoriaMetrics' storage size, measured by the run itself (after a chunk, at the end), so the
+/// What VictoriaMetrics holds, measured by the run itself (after a chunk, at the end), so the
 /// page does not show an older polled value next to it.
-pub fn vm_size(bytes: u64) {
+pub fn vm_holds(t: Target) {
     with(|s| {
-        s.vm_size_now = Some(bytes);
+        s.vm_now = Some(t);
         s.vm_size_at = Some(now());
     });
 }
@@ -579,8 +581,8 @@ fn push_sample(h: &mut VecDeque<Sample>, step: &mut f64, s: Sample) {
     }
 }
 
-/// Start the sampler thread. `vm_size`: polls the VictoriaMetrics storage size (optional).
-pub fn start_sampler(vm_size: Option<Box<dyn Fn() -> Option<u64> + Send>>) {
+/// Start the sampler thread. `target`: polls what VictoriaMetrics holds (optional).
+pub fn start_sampler(target: Option<Box<dyn Fn() -> Option<Target> + Send>>) {
     std::thread::Builder::new()
         .name("status-sampler".into())
         .spawn(move || {
@@ -589,16 +591,16 @@ pub fn start_sampler(vm_size: Option<Box<dyn Fn() -> Option<u64> + Send>>) {
             let mut last_vm = std::time::Instant::now() - VM_SIZE_EVERY;
             loop {
                 let (mut sample, resources) = take_sample(&mut prev);
-                if let Some(f) = vm_size.as_ref() {
+                if let Some(f) = target.as_ref() {
                     if last_vm.elapsed() >= VM_SIZE_EVERY {
                         last_vm = std::time::Instant::now();
                         let v = f();
                         with(|s| {
-                            if s.vm_size_start.is_none() {
-                                s.vm_size_start = v;
+                            if s.vm_start.is_none() {
+                                s.vm_start = v;
                             }
                             if v.is_some() {
-                                s.vm_size_now = v;
+                                s.vm_now = v;
                                 s.vm_size_at = Some(now());
                             }
                         });
@@ -817,7 +819,8 @@ fn build(s: &mut Inner) -> Value {
             "sent": sent, "read": read,
             "wire": C.run_wire.load(Relaxed), "raw": C.run_raw.load(Relaxed),
             "disk_read": disk1.saturating_sub(disk0), "logical_read": logical1.saturating_sub(logical0),
-            "vm_size_start": s.vm_size_start, "vm_size_now": s.vm_size_now, "vm_size_at": s.vm_size_at,
+            "vm_size_start": s.vm_start.map(|t| t.size), "vm_size_now": s.vm_now.map(|t| t.size),
+            "vm_start": s.vm_start, "vm_now": s.vm_now, "vm_size_at": s.vm_size_at,
         },
         "rates": rates,
         "chunks": chunks,

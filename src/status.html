@@ -393,7 +393,7 @@ function renderChoose(c) {
   $("chSource").textContent = c.state === "analysing" ? "analysing the source – reading the index of every file…" : c.source || "";
   const vm = c.vm || {};
   $("chTarget").innerHTML = `target: <b class="mono">${esc(vm.url)}</b> ` + (vm.reachable === undefined ? "– checking…"
-    : vm.reachable ? `– reachable${vm.bytes != null ? (vm.bytes ? `, held ${fmtBytes(vm.bytes)} at the start` : ", empty at the start") : ""}${(vm.dbs || []).length ? `, db labels there: ${vm.dbs.map(esc).join(", ")}` : ""}`
+    : vm.reachable ? `– reachable${vm.bytes != null ? (vm.bytes ? `, held ${fmtBytes(vm.bytes)}${vm.points != null ? ` (${fmtCount(vm.points)} points)` : ""} at the start` : ", empty at the start") : ""}${vm.free != null ? `, ${fmtBytes(vm.free)} disk space free` : ""}${(vm.dbs || []).length ? `, db labels there: ${vm.dbs.map(esc).join(", ")}` : ""}`
     : `<span class="err">– does not answer. Check VM_URL in your docker command.</span>`);
   $("chDbs").innerHTML = (vm.dbs || []).map((x) => `<option value="${esc(x)}">`).join("");
   const busy = {}; for (const r of c.runs || []) if (r.phase === "queued" || r.phase === "running") busy[r.key] = r.phase;
@@ -540,6 +540,10 @@ function renderOverview(d) {
     tile("TSM data read", fmtBytes(t.read), `${rateStr(r.read, "B").replace(/ ?B\/s/, "B/s")} · i2vm's decoder${pts ? ` · ${(t.read / pts).toFixed(2)} B/point` : ""}`),
     tile("From disk", fmtBytes(t.disk_read), cacheShare != null ? `${pct(cacheShare)} of all reads came from the page cache` : "i2vm + exporter, /proc io (Linux)"),
     tile("Upload", fmtBytes(t.wire), t.raw ? `${fmtBytes(t.raw)} line protocol → ${(t.raw / Math.max(1, t.wire)).toFixed(1)}× smaller (${esc((d.config.target || {}).compression || "")})` : ""),
+    tile("VictoriaMetrics holds", t.vm_now ? fmtBytes(t.vm_now.size) : "–", t.vm_now
+      ? [t.vm_now.points != null ? `${fmtCount(t.vm_now.points)} points` : "", t.vm_now.free != null ? `${fmtBytes(t.vm_now.free)} disk space free` : "",
+        t.vm_start ? `at the start: ${fmtBytes(t.vm_start.size)}${t.vm_start.points != null ? `, ${fmtCount(t.vm_start.points)} points` : ""}` : ""].filter(Boolean).join(" · ")
+      : "from VM /metrics, if reachable"),
     tile("VictoriaMetrics growth", vmGrowth != null ? fmtBytes(vmGrowth) : "–",
       vmGrowth != null && pts ? `${(vmGrowth / pts).toFixed(2)} B/point · before merges · polled ${fmtClock(t.vm_size_at)}` : "from VM /metrics every 30 s"),
     tile("Size compared", sz ? sizeWord(sz) : "–", sz ? `InfluxDB ~${fmtBytes(sz.size_influx)} → VictoriaMetrics ${fmtBytes(sz.size_vm)} · after ${esc(sz.label)}` : "after the first imported chunk"),

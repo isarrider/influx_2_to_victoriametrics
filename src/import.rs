@@ -434,9 +434,9 @@ pub fn flush(vm: &VmArgs) {
     }
 }
 
-/// For the page: storage size (if /metrics is reachable) and the values of the db label in
+/// For the page: what it holds (if /metrics is reachable) and the values of the db label in
 /// VictoriaMetrics; `None` if it does not answer.
-pub fn target_info(vm: &VmArgs) -> Option<(Option<u64>, Vec<String>)> {
+pub fn target_info(vm: &VmArgs) -> Option<(Option<Target>, Vec<String>)> {
     #[derive(serde::Deserialize)]
     struct Values {
         data: Vec<String>,
@@ -456,20 +456,47 @@ pub fn target_info(vm: &VmArgs) -> Option<(Option<u64>, Vec<String>)> {
     )
     .ok()?;
     let v: Values = serde_json::from_reader(resp.into_reader()).ok()?;
-    Some((vm_storage_bytes(vm), v.data))
+    Some((target(vm), v.data))
 }
 
-/// Total on-disk size VictoriaMetrics reports (`vm_data_size_bytes` from `/metrics`: data parts
-/// and index). `None` if /metrics is not reachable (e.g. behind vmauth). Used for the summary:
-/// the difference before/after the run is the storage the migrated data needs - before
+/// What VictoriaMetrics holds, from its `/metrics` page.
+#[derive(serde::Serialize, Clone, Copy, Debug, PartialEq)]
+pub struct Target {
+    /// `vm_data_size_bytes`: data parts and index on disk (and in memory, not yet written)
+    pub size: u64,
+    /// `vm_rows`: stored points; deleted ones and duplicates count until they are merged away
+    pub points: Option<u64>,
+    /// `vm_free_disk_space_bytes` of its data folder
+    pub free: Option<u64>,
+}
+
+impl Target {
+    /// From the text of `/metrics`; `None` if it is not a VictoriaMetrics with storage.
+    fn parse(text: &str) -> Option<Target> {
+        let sum = |prefix: &str| {
+            text.lines()
+                .filter(|l| l.starts_with(prefix))
+                .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+                .fold(None, |s: Option<f64>, v| Some(s.unwrap_or(0.0) + v))
+                .map(|v| v as u64)
+        };
+        Some(Target {
+            size: sum("vm_data_size_bytes{")?,
+            // not the index rows (type="indexdb/…")
+            points: sum("vm_rows{type=\"storage/"),
+            free: sum("vm_free_disk_space_bytes{"),
+        })
+    }
+}
+
+/// What VictoriaMetrics holds now. `None` if /metrics is not reachable (e.g. behind vmauth).
+/// The difference before/after the run is the storage the migrated data needs - before
 /// VictoriaMetrics' background merges, and including anything else written meanwhile.
-pub fn vm_storage_bytes(vm: &VmArgs) -> Option<u64> {
+pub fn target(vm: &VmArgs) -> Option<Target> {
     use std::io::Read;
-    let agent = http::agent(60);
-    let url = vm.url("/metrics");
-    let auth = vm.auth();
+    let (url, auth) = (vm.url("/metrics"), vm.auth());
     let resp = http::send(
-        &agent,
+        &http::agent(60),
         &Req {
             method: "GET",
             url: &url,
@@ -483,15 +510,7 @@ pub fn vm_storage_bytes(vm: &VmArgs) -> Option<u64> {
     .ok()?;
     let mut text = String::new();
     resp.into_reader().read_to_string(&mut text).ok()?;
-    let mut sum = 0f64;
-    let mut found = false;
-    for line in text.lines().filter(|l| l.starts_with("vm_data_size_bytes")) {
-        if let Some(v) = line.rsplit(' ').next().and_then(|v| v.parse::<f64>().ok()) {
-            sum += v;
-            found = true;
-        }
-    }
-    found.then_some(sum as u64)
+    Target::parse(&text)
 }
 
 #[cfg(test)]
@@ -618,5 +637,26 @@ mod tests {
                 .sum();
             assert_eq!(b.sent() as usize, confirmed, "pipeline={pipeline}");
         }
+    }
+
+    #[test]
+    fn target_from_metrics() {
+        let t = "vm_free_disk_space_bytes{path=\"/d\"} 25094438912\n\
+                 vm_free_disk_space_limit_bytes{path=\"/d\"} 10000000\n\
+                 vm_data_size_bytes{type=\"storage/small\"} 15772\n\
+                 vm_data_size_bytes{type=\"indexdb/file\"} 2928\n\
+                 vm_rows_added_to_storage_total 5\n\
+                 vm_rows{type=\"storage/inmemory\"} 20\n\
+                 vm_rows{type=\"storage/small\"} 1.79712e+06\n\
+                 vm_rows{type=\"indexdb/file\"} 991\n";
+        assert_eq!(
+            Target::parse(t),
+            Some(Target {
+                size: 18_700,
+                points: Some(1_797_140),
+                free: Some(25_094_438_912)
+            })
+        );
+        assert_eq!(Target::parse("go_goroutines 5\n"), None);
     }
 }

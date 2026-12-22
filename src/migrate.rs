@@ -217,7 +217,21 @@ pub fn run(
             .collect();
     let total_est: u64 = todo_est.iter().sum();
     status::set_plan(&all, &todo_est, total_est);
-    let vm_size0 = import::vm_storage_bytes(vm);
+    let vm0 = import::target(vm);
+    let vm_size0 = vm0.map(|t| t.size);
+    if let Some(t) = vm0 {
+        log!("VictoriaMetrics holds {}", holds(&t));
+        // It usually needs less than InfluxDB, but its merges need room for a second copy of
+        // the parts they join. Only a warning: retention or a cleanup may free space meanwhile.
+        if t.free.is_some_and(|f| f < total_est) {
+            let msg = format!(
+                "VictoriaMetrics' disk has {} free, and the data to import takes ~{} in InfluxDB: it may not fit",
+                human_bytes(t.free.unwrap_or(0)),
+                human_bytes(total_est)
+            );
+            log!("WARNING: {msg}");
+        }
+    }
 
     let title = format!("{bucket_id} · {} .. {}", rfc3339(start), rfc3339(end));
     let dir = common.export_dir.clone();
@@ -555,9 +569,9 @@ pub fn run(
                 if part.saturating_mul(10) >= tot.size_influx {
                     std::thread::sleep(VM_SIZE_LAG);
                 }
-                import::vm_storage_bytes(vm).map(|now| {
-                    status::vm_size(now);
-                    now.saturating_sub(before)
+                import::target(vm).map(|now| {
+                    status::vm_holds(now);
+                    now.size.saturating_sub(before)
                 })
             }
             _ => None,
@@ -635,13 +649,13 @@ pub fn run(
 
     // summary
     import::flush(vm);
-    let vm_size1 = if tot.lines > 0 {
+    let vm1 = if tot.lines > 0 {
         settled_vm_size(vm, vm_size0)
     } else {
-        vm_size0 // nothing sent: no growth to wait for
+        vm0 // nothing sent: no growth to wait for
     };
-    if let Some(v) = vm_size1 {
-        status::vm_size(v);
+    if let Some(t) = vm1 {
+        status::vm_holds(t);
     }
     let rows = summary_rows(
         &bucket_id,
@@ -650,7 +664,7 @@ pub fn run(
         vm,
         cmp,
         &tot,
-        (vm_size0, vm_size1),
+        (vm0, vm1),
         run_t0.elapsed(),
         &run_wall0,
     );
@@ -705,17 +719,29 @@ pub fn run(
 /// VictoriaMetrics keeps fresh data in in-memory parts and writes them to disk every few
 /// seconds (`-inmemoryDataFlushInterval`, 5 s by default); only then does `vm_data_size_bytes`
 /// grow. So poll for up to 30 s until the size changed and then stayed stable for one round.
-fn settled_vm_size(vm: &VmArgs, before: Option<u64>) -> Option<u64> {
-    let mut last = import::vm_storage_bytes(vm)?;
+fn settled_vm_size(vm: &VmArgs, before: Option<u64>) -> Option<import::Target> {
+    let mut last = import::target(vm)?;
     for _ in 0..6 {
         std::thread::sleep(Duration::from_secs(5));
-        let now = import::vm_storage_bytes(vm)?;
-        if now == last && Some(now) != before {
+        let now = import::target(vm)?;
+        if now.size == last.size && Some(now.size) != before {
             return Some(now);
         }
         last = now;
     }
     Some(last)
+}
+
+/// `1.2 GB · 345.00 M points · 25.1 GB disk space free`
+fn holds(t: &import::Target) -> String {
+    let mut s = human_bytes(t.size);
+    if let Some(p) = t.points {
+        s += &format!(" · {} points", count(p as f64));
+    }
+    if let Some(f) = t.free {
+        s += &format!(" · {} disk space free", human_bytes(f));
+    }
+    s
 }
 
 /// The part of `bytes` that `lines` of `all` lines stand for.
@@ -759,7 +785,7 @@ fn summary_rows(
     vm: &VmArgs,
     cmp: &CompareArgs,
     t: &Totals,
-    vm_size: (Option<u64>, Option<u64>),
+    target: (Option<import::Target>, Option<import::Target>),
     wall: Duration,
     wall0: &str,
 ) -> Vec<(String, String)> {
@@ -805,6 +831,11 @@ fn summary_rows(
             per_point(t.wire_bytes, t.lines)
         ),
     );
+    if let (Some(a), Some(b)) = target {
+        add("VictoriaMetrics before", holds(&a));
+        add("VictoriaMetrics now", holds(&b));
+    }
+    let vm_size = (target.0.map(|t| t.size), target.1.map(|t| t.size));
     match vm_size {
         (Some(a), Some(b)) => add(
             "VictoriaMetrics growth",

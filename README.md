@@ -287,7 +287,7 @@ It updates itself every second (adjustable on the page; i2vm samples once a seco
 | Section | Content |
 |---|---|
 | Header | source → target, phase (running / finished / differences / stopped / failed), host, version, start, elapsed |
-| Overview | overall progress (by estimated TSM bytes) with ETA and finish time; chunks done / skipped / total; points imported; import and check rate now; TSM data read; **how much came from disk vs. the page cache**; upload size and compression ratio; VictoriaMetrics growth; **how much smaller than InfluxDB** (updated after every chunk); time spent on import and check |
+| Overview | overall progress (by estimated TSM bytes) with ETA and finish time; chunks done / skipped / total; points imported; import and check rate now; TSM data read; **how much came from disk vs. the page cache**; upload size and compression ratio; **what VictoriaMetrics holds in total** (size, points, free disk space; now and at the start) and how much it grew; **how much smaller than InfluxDB** (updated after every chunk); time spent on import and check |
 | Current chunk | step (importing with the check in parallel, waiting for the check, comparing), import and check progress bars, lines read / sent / checked, bytes read vs. estimate, rates, resume point after a stop |
 | Over time | charts with hover values and a data table each: lines/s (import, check), reads/s (all reads vs. from disk: the page-cache effect), CPU of i2vm and the exporter, their memory, system memory and page cache, upload bytes/s |
 | Chunks | a strip with one cell per chunk, and a table: state (OK / DIFF / running / imported, unchecked / partial / pending), estimated TSM size, lines, resume point, import and check time, rate, series OK, points expected vs. in VM, what it was checked against, start and end |
@@ -350,6 +350,7 @@ At the end, a **summary** goes to the log and to the top of the HTML report:
 | InfluxDB TSM size (window) | estimated on-disk size of the migrated window in InfluxDB, and bytes per point |
 | TSM blocks read | what the decoder actually read |
 | Line protocol sent | raw size → size on the wire, with the compression ratio |
+| VictoriaMetrics before / now | everything VictoriaMetrics holds, not only this migration: size, number of points (`vm_rows`; deleted points and duplicates count until a merge removes them) and free disk space. Also logged at the start, with a warning if less is free than the data to import takes in InfluxDB |
 | VictoriaMetrics growth | `vm_data_size_bytes` from VM's `/metrics` after minus before the run, and bytes per point. It is measured **before** VM's background merges (merged data is usually smaller), and it includes anything else written to VM meanwhile, so it is exact only on a VM that receives nothing else. `n/a` if `/metrics` is not reachable (e.g. behind vmauth) |
 | Size compared | the two sizes above side by side. Also logged and shown in the page after **every chunk**, as a running total of the run: VM merges in the background, so the growth during one single chunk says little. The InfluxDB side is the size of the imported blocks in the TSM files (estimate; a chunk that was resumed counts only for the lines this run sent) |
 | Time / Throughput | total, import and check times; lines per second |

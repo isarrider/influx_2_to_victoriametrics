@@ -242,9 +242,9 @@ fn run(mut command: Command) -> anyhow::Result<u8> {
                 status::init("migrate", Some(&common.export_dir));
             }
             let page = start_page(&status, server::Mode::Live, &common);
-            // samples CPU, memory, rates; the VM storage size for the growth tile
+            // samples CPU, memory, rates; what VM holds for the size tiles
             let vm2 = vm.clone();
-            status::start_sampler(Some(Box::new(move || import::vm_storage_bytes(&vm2))));
+            status::start_sampler(Some(Box::new(move || import::target(&vm2))));
             // one complete run
             let mut one = |common: cli::CommonArgs,
                            mut src: cli::SourceArgs,

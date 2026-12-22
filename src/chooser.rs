@@ -420,8 +420,10 @@ pub fn init(b: &Base) {
         let info = import::target_info(&vm);
         with(|q| {
             q.vm["reachable"] = info.is_some().into();
-            if let Some((bytes, dbs)) = info {
-                q.vm["bytes"] = bytes.into();
+            if let Some((held, dbs)) = info {
+                q.vm["bytes"] = held.map(|t| t.size).into();
+                q.vm["points"] = held.and_then(|t| t.points).into();
+                q.vm["free"] = held.and_then(|t| t.free).into();
                 q.vm["dbs"] = dbs.into();
             }
         });
