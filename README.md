@@ -115,6 +115,8 @@ docker run --rm -p 4444:4444 \
 
 Mount the 1.x data directory (the one containing `data/`, `wal/` and `meta/`, usually `/var/lib/influxdb`) read-only at `/var/lib/influxdb` and name the database. i2vm detects the version from what is mounted (`INFLUX_VERSION=auto`):
 
+No `wal/` folder (only `data/` was copied, or the WAL was elsewhere)? That works, too. The WAL holds the points InfluxDB had not yet written to its TSM files when it stopped, so without it the newest ones may be missing: if you still have it, put it next to `data/` or set `WAL_PATH`.
+
 ```bash
 docker run --rm -v influxdb-data:/var/lib/influxdb:ro \
   ghcr.io/isarrider/influx_2_victoriametrics:latest inspect
@@ -652,6 +654,7 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 
 On every push:
 
+* **No WAL folder** (1.x): a copy of only `data/` must be migrated and checked by `influx_inspect`; a failing exporter must stop the run with its own message, and the next run must continue.
 * **`SOURCE`** (both end-to-end tests): real backups made by InfluxDB 1.11 (portable and legacy), 2.7 and 2 (gzip and uncompressed), and a flat folder of loose TSM files with tombstones. The export from each, with our decoder and with `influxd`, must hold **exactly the points of the live data**; complete migrations from them must match too.
 * **Choosing in the page**: started without a bucket, the list must have the right name (from `influxd.bolt`), time range and measurements; a start is refused without the page's header and for anything not in the list; stopped halfway, a new container must show the progress and resume; `BUCKET_ID` afterwards must not import anything again; unlabelled data must match next to labelled data.
 * **Importing twice**: the same bucket without its folder must be refused, in the page and on the command line; with `ALLOW_EXISTING` the check must find the duplicates.

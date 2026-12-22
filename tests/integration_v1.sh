@@ -162,6 +162,22 @@ grep -q "oldest point in TSM files: 2024-01-01T00:00:00Z" "$WORK/offline.log" \
 grep -q "all series match" "$WORK/offline.log" || { echo "FAIL: offline migration does not match"; exit 1; }
 grep -q "via native decoder)" "$WORK/offline.log" || { echo "FAIL: sequential native check not used"; exit 1; }
 grep -q "after each batch; read-ahead: off" "$WORK/offline.log" || { echo "FAIL: PIPELINE=false / READ_AHEAD=0 not applied"; exit 1; }
+echo "== no WAL folder (only data/ was copied), and an exporter that fails"
+mkdir -p "$WORK/nowal" "$WORK/export-nowal"
+docker run --rm --entrypoint cp -v i2vm-influx1-data:/from:ro -v "$WORK/nowal:/to" "$IMAGE" -r /from/data /to/
+nowal() {
+  docker run --rm --network "$NET" -v "$WORK/nowal:/source:ro" -v "$WORK/export-nowal:/export" \
+    -e DATABASE=home -e RETENTION_POLICY=autogen -e END=2024-04-01T00:00:00Z \
+    -e VM_URL=http://victoriametrics:8428 -e VM_DB=nowal -e STATUS_KEEP=false "$@" "$IMAGE" migrate > "$WORK/nowal.log" 2>&1
+}
+printf '#!/bin/sh\necho "broken on purpose" >&2\nexit 1\n' > "$WORK/broken-inspect"; chmod 755 "$WORK/broken-inspect"
+nowal -v "$WORK/broken-inspect:/usr/local/bin/influx_inspect:ro" && { echo "FAIL: ran without a check"; exit 1; }
+grep -q "broken on purpose" "$WORK/nowal.log" || { echo "FAIL: reason not shown"; cat "$WORK/nowal.log"; exit 1; }
+# with the real one it continues where that run ended
+nowal || { echo "FAIL: migration without a WAL folder"; tail -20 "$WORK/nowal.log"; exit 1; }
+grep -q "all series match" "$WORK/nowal.log" || { echo "FAIL: no WAL folder: does not match"; exit 1; }
+grep -q "check: influx_inspect" "$WORK/nowal.log" || { echo "FAIL: not checked by influx_inspect"; exit 1; }
+
 grep -q "while decoding; read-ahead: 8 MiB" "$WORK/migrate.log" || { echo "FAIL: defaults (pipeline, read-ahead) not shown"; exit 1; }
 
 echo "== status page: migrate with the defaults (port 4444, STATUS_KEEP=true): the page stays after the run"
