@@ -93,6 +93,9 @@ fn secs(v: Option<f64>) -> String {
         .unwrap_or_else(|| "-".into())
 }
 
+/// How long `vm_data_size_bytes` can lag behind a flush (measured: up to 1.1 s).
+const VM_SIZE_LAG: Duration = Duration::from_millis(1200);
+
 /// Totals of this run, for the summary.
 #[derive(Default)]
 struct Totals {
@@ -541,12 +544,17 @@ pub fn run(
         // size so far, InfluxDB vs. VictoriaMetrics. Running totals on purpose: VictoriaMetrics
         // merges in the background, so the growth during a single chunk says little.
         let sent = tot.lines - lines0;
-        if imported_lines > 0 {
-            tot.size_influx += share_of(chunk_est, sent, imported_lines);
-        }
+        let part = share_of(chunk_est, sent, imported_lines);
+        tot.size_influx += part;
         let growth = match vm_size0 {
             Some(before) if sent > 0 => {
                 import::flush(vm); // so the last lines are counted, too
+                                   // VictoriaMetrics refreshes this metric about once a second. Waiting for it is only
+                                   // worth it while a chunk is a large part of the total (about the first ten);
+                                   // later the missing bit does not change the ratio.
+                if part.saturating_mul(10) >= tot.size_influx {
+                    std::thread::sleep(VM_SIZE_LAG);
+                }
                 import::vm_storage_bytes(vm).map(|now| {
                     status::vm_size(now);
                     now.saturating_sub(before)
