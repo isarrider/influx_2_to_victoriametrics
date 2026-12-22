@@ -2,7 +2,7 @@
 
 Migrate historical data from **InfluxDB 2.x or 1.x** to **VictoriaMetrics**, and **verify it series by series** afterwards.
 
-`vmctl` only supports InfluxDB 1.x (through its query API), and the existing InfluxDB 2.x scripts query through Flux and rebuild the line protocol themselves, which goes wrong with string fields, escaping and series that have different tag sets. This tool reads InfluxDB's files directly instead - both versions use the same storage engine - so it works without a running InfluxDB. `migrate` works chunk by chunk (a month by default):
+`vmctl` only supports InfluxDB 1.x (through its query API), and the existing InfluxDB 2.x scripts query through Flux and rebuild the line protocol themselves, which goes wrong with string fields, escaping and series that have different tag sets. This tool reads InfluxDB's files directly instead - both versions use the same storage engine - so it works without a running InfluxDB. `migrate` works chunk by chunk (one per InfluxDB shard file by default, usually a week):
 
 1. **import**: i2vm's own decoder reads the TSM files (plus WAL and tombstones) and streams the points as line protocol straight to VictoriaMetrics' `/write`. That's the same endpoint your live writers use, so backfilled and live series get identical names and labels. No temp files, batched, with retries.
 2. **check**: for every series of the chunk, it compares the **point count, value sum, first and last timestamp** in VictoriaMetrics (`/api/v1/export`) against InfluxDB's own exporter, streamed: **`influxd inspect export-lp`** (2.x) or **`influx_inspect export`** (1.x). Because the reference is independent code, both a decoder bug and a lost import would show up. The reference is read **while the chunk is imported**, so the disk serves each block once (see [Speed](#speed)).
@@ -176,7 +176,7 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 | **Time window** | | |
 | `START` | oldest point | RFC3339. Empty = oldest point from the TSM files (offline); if those have no data yet, ask the InfluxDB API |
 | `END` | `now` | RFC3339, exclusive. Set it to your cut-over time |
-| `CHUNK` | `month` | `year`, `month`, `week` or `day`: unit of import, check and resume |
+| `CHUNK` | `shard` | Unit of import, check and resume. `shard`: one chunk per InfluxDB shard (folder of TSM files; 7 days for buckets / retention policies with infinite retention), so every file is read by exactly one chunk and import and check read it together (see [Speed](#speed)). Or `year`, `month`, `week`, `day` (calendar). Keep the same value for an export folder: i2vm refuses a folder filled with another `CHUNK` |
 | `FORCE` | `false` | Redo chunks that `state.json` marks as done (re-importing creates duplicates, see below) |
 | **Destination** | | |
 | `VM_URL` | `http://victoriametrics:8428` | VictoriaMetrics single-node URL (or vmauth in front of a cluster) |
@@ -184,7 +184,7 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 | `VM_USER` / `VM_PASSWORD` | – | Basic auth |
 | `BATCH_BYTES` | `8388608` | Uncompressed bytes per `/write` request |
 | `PIPELINE` | `true` | Send while decoding: a sender thread uploads the previous batch while the next one is decoded (still one request at a time, same order). `false`: wait for each request |
-| `UPLOAD_COMPRESSION` | `gzip` | `gzip`: works with every VM. `zstd`: less CPU and fewer bytes than gzip, needs a recent VM with zstd ingestion. `none`: least CPU, most bytes (fine on a LAN) |
+| `UPLOAD_COMPRESSION` | `zstd` | `zstd`: less CPU and fewer bytes than gzip; if VictoriaMetrics rejects it (older release), i2vm notes it and uses gzip for the rest of the run. `gzip`: works with every VM. `none`: least CPU, most bytes (fine on a fast LAN) |
 | **Check / compare** | | |
 | `CHECK` | `influxd` | Reference for the check: `influxd` (independent: InfluxDB's own exporter, `influxd inspect export-lp` for 2.x or `influx_inspect export` for 1.x, both in the image), `native` (our decoder again: catches import losses only), `off` |
 | `PARALLEL_CHECK` | `true` | `migrate`: read the check's reference while the chunk is imported (one more CPU core, the disk reads each block once). `false`: one after the other, e.g. on a single-core board |
@@ -252,7 +252,7 @@ Details:
 
 * **Read-only**: only GET and HEAD; nothing on the page can change the migration. Only the files listed above are downloadable. Bind it to one interface with `STATUS_BIND` (e.g. `127.0.0.1` behind a reverse proxy; relative URLs, so a sub-path works), or switch it off with `STATUS_PORT=0`. There is no login: series names and paths are visible to whoever reaches the port.
 * **The page stays after the run** (`STATUS_KEEP=true`, the default) until Ctrl+C / `docker stop`; the exit code is still that of the run (0 all OK, 1 differences or error, 130 stopped during the run). For scripts and cron jobs set `STATUS_KEEP=false`.
-* **Do I still need the export volume?** For one run straight through: no - without `-v …:/export` Docker keeps the folder in an anonymous volume, and with the page staying open you download everything with ⬇ before pressing Ctrl+C. **Keep the volume** if you may stop and resume (the resume point lives in `state.json`), want `i2vm.log` across runs, or want `serve` later: with `--rm`, the anonymous volume is deleted with the container.
+* **Do I still need the export volume?** For one run straight through: no. Without `-v …:/export` the folder lives inside the container (the image declares no volume, so nothing is left behind), and with the page staying open you download everything with ⬇ before pressing Ctrl+C. **Mount a volume** (`-v i2vm-vbus-all:/export`) if you may stop and resume (the resume point lives in `state.json`), want `i2vm.log` across runs, or want `serve` later: with `--rm`, the container's own folder is gone when it ends.
 * **`i2vm serve`** shows the page for an export folder - a run in another container, or a finished one. It reads `status.json`, which `migrate` writes every 10 s and at the end, and changes nothing in the folder:
 
   ```bash
@@ -380,6 +380,7 @@ Within that, three things overlap (1.7):
 | **Send while decoding** | a sender thread compresses and uploads batch N while the decoder fills batch N+1. Per batch the time is the slower of the two instead of their sum: up to 2× when decoding and sending take about as long (e.g. a Pi with 100 Mbit). At most two batches exist (2 × `BATCH_BYTES` RAM), one request is in flight, and `state.json` only counts lines VM confirmed, so a stop still resumes exactly | `PIPELINE` |
 | **Read-ahead** | the decoder knows from the TSM index which byte ranges the chunk needs, and tells the kernel (`posix_fadvise`) to read the next `READ_AHEAD` MiB of them in the background. The disk works while the CPU decodes, and nearby blocks (gaps up to 64 KiB) become one larger read. Helps on SD cards and HDDs, does nothing measurable on SSDs or data already in RAM | `READ_AHEAD` |
 | **Parallel check** | the check's reference is read while the chunk is imported; the page cache serves the blocks to the second reader | `PARALLEL_CHECK` |
+| **One chunk per shard file** | InfluxDB stores its data in shards (a folder of TSM files per week, for infinite retention). With `CHUNK=shard` a chunk is exactly one shard: the import and the parallel check read the same file at the same time (the second gets it from the page cache), and no other chunk reads it again. Calendar chunks cut shards: a monthly chunk reads 4-5 shards, and a week that crosses the month boundary is read (index and blocks) by two chunks. A weekly shard is usually far smaller than the free RAM, so it stays in the page cache while it is needed | `CHUNK` |
 
 How much each gives depends on what limits your run - the [status page](#status-page) shows it: i2vm at ~100 % CPU means the decoder is the limit; a flat upload line near your link speed means the network; high "from disk" reads with low CPU mean the disk. Measured in a 2-core sandbox with VictoriaMetrics on the same machine (7.8 M points, one month, upload throttled to 100 Mbit, gzip): `PIPELINE` 16.0 s → 14.6 s. That setup shares the CPU between i2vm and VM, so a separate VM host shows more; read-ahead cannot be measured there (the data is in RAM).
 
@@ -409,7 +410,7 @@ What i2vm itself needs on the machine with the InfluxDB data. Measured on one mo
 | Import | 0.6 s | 13 MB | `BATCH_BYTES` (constant otherwise) |
 | Compare | 10 s | 14 MB | points of the densest series per chunk (16 bytes each) |
 
-Memory stays flat because everything is streamed: the export files line by line, VictoriaMetrics' answer series by series. Only one series' arrays are held during the compare; a series with a point every 10 s needs about 4 MB per monthly chunk. `CHUNK=week` reduces that further if ever needed.
+Memory stays flat because everything is streamed: the export files line by line, VictoriaMetrics' answer series by series. The check keeps one small summary per series and chunk.
 
 For comparison, the former Python version (0.x) needed 1.8 s / 57 MB for the import and 80 s / 35 MB for the compare of the same month.
 
@@ -453,6 +454,12 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 
 * Points that exist in several TSM files (before InfluxDB compacted them) are emitted once per file. With `-dedup.minScrapeInterval=1ms`, VictoriaMetrics keeps one of them.
 * Delete entries that are still in the WAL are not applied. A delete is normally applied to the TSM files within minutes, so this only matters if you delete data and migrate right after.
+
+## Upgrading from 1.7
+
+* **`CHUNK=shard` is the new default** (one chunk per InfluxDB shard file). An export folder of an earlier run used `month` (or what you set): i2vm refuses to mix them, so either continue that folder with `-e CHUNK=month`, or start with a fresh folder (and a VictoriaMetrics without that data).
+* **`UPLOAD_COMPRESSION=zstd` is the new default**; an older VictoriaMetrics that rejects it gets gzip automatically (one note in the log and on the page).
+* The image no longer declares `VOLUME /export`: nothing is created behind your back. Mount a volume yourself when the folder should be kept (see [Status page](#status-page)).
 
 ## Upgrading from 1.6
 
@@ -507,7 +514,7 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 
 On every push:
 
-* **Rust job**: `cargo fmt --check`, `cargo clippy -D warnings` and the unit tests (upload with and without the sender thread against a mock VM incl. an upload error mid-run with an exact confirmed count, read-ahead range merging and window, status web server incl. refused paths and methods, /proc parsing, history downsampling, all TSM codecs incl. CRC check, tombstone versions, WAL incl. a partial last entry, Go float formatting, line-protocol parser and escaping, chunk boundaries, TSM index reader incl. truncated files, compare naming and statuses, state.json compatibility with 0.x, report formatting).
+* **Rust job**: `cargo fmt --check`, `cargo clippy -D warnings` and the unit tests (shard chunk boundaries and labels, upload with and without the sender thread against a mock VM incl. an upload error mid-run with an exact confirmed count, read-ahead range merging and window, status web server incl. refused paths and methods, /proc parsing, history downsampling, all TSM codecs incl. CRC check, tombstone versions, WAL incl. a partial last entry, Go float formatting, line-protocol parser and escaping, chunk boundaries, TSM index reader incl. truncated files, compare naming and statuses, state.json compatibility with 0.x, report formatting).
 * **End-to-end**: [`tests/integration.sh`](tests/integration.sh) builds the Docker image and runs it against InfluxDB `2.7-alpine` and `2-alpine`:
 
   * it starts InfluxDB 2 and VictoriaMetrics, and writes three months of Home-Assistant-like data (floats, ints, bools, string fields, escaped tags, a measurement with a space, a series with a different tag set, sub-millisecond timestamps)
@@ -518,7 +525,8 @@ On every push:
   * `inspect` must list the bucket with the right time range and suggest its ID
   * `plan` against the empty VM must report `NOT_IN_VM` and no overlap; after the migration it must report `MATCH_DB`, suggest `VM_DB=home_assistant` and an `END` (overlap)
   * `progress.html` must be finished, contain the summary and no longer reload
-  * **offline**: InfluxDB stopped, only the data directory, no API, no START, `UPLOAD_COMPRESSION=none` → START detected from the TSM files, every series `OK`, HTML report written
+  * **offline**: InfluxDB stopped, only the data directory, no API, no START, all defaults (`CHUNK=shard`, zstd) → START detected from the TSM files, one chunk per shard, every series `OK`, no zstd fallback, HTML report written
+  * **guard**: `CHUNK=month` on that shard-filled folder must be refused
   * negative test: after one series is deleted in VM, `compare` must fail and report `MISSING_IN_VM`
 
 * **End-to-end InfluxDB 1.x**: [`tests/integration_v1.sh`](tests/integration_v1.sh) runs the same image against InfluxDB `1.11-alpine`:
@@ -528,7 +536,7 @@ On every push:
   * `inspect` must list database / retention policy with the right time range; `DATABASE` alone must be refused because of the two retention policies
   * `migrate` **stopped after 5000 lines** (test knob `I2VM_TEST_STOP_AFTER_LINES`) must exit with 130 and store `partial_lines`; the next run must continue with line 5001, check via `influx_inspect` **in parallel**, and every series must be `OK`
   * `compare` must work from `state.json` alone; **offline** with InfluxDB stopped, the sequential native check, `PIPELINE=false` and `READ_AHEAD=0` → every series `OK`
-  * **status page**: `migrate` with the defaults (port 4444, `STATUS_KEEP=true`) and the port published; `api/status` must report `finished`, every chunk `OK`, totals, configuration, summary, samples and process data; the page, the report download and the `.tar.gz` bundle (state, status, reports, log) must work, `../` and POST must be refused; `docker stop` must end it with exit code 0, and `status.json` must say `finished`
+  * **status page**: `migrate` with the defaults (port 4444, `STATUS_KEEP=true`, `CHUNK=shard`) and the port published; one chunk per shard; `api/status` must report `finished`, every chunk `OK`, totals, configuration, summary, samples and process data; the page, the report download and the `.tar.gz` bundle (state, status, reports, log) must work, `../` and POST must be refused; `docker stop` must end it with exit code 0, and `status.json` must say `finished`
   * **`i2vm serve`** on the finished folder mounted read-only must serve the same run from `status.json`
 * The 2.x test also runs the parallel check (it's the default).
 
