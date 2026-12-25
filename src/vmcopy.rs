@@ -473,6 +473,7 @@ pub fn run(
     let mut some_there = win.allow_existing;
     if total > 0 && !win.force && !some_there {
         status::set_activity("looking for this data in the target");
+        import::make_visible(vm);
         let names: std::collections::BTreeSet<&String> = plan
             .iter()
             .filter(|(c, _)| !is_done(st, c))

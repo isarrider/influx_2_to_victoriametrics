@@ -66,6 +66,7 @@ pub fn find(
     start: Time,
     end: Time,
 ) -> Result<Option<Found>> {
+    crate::import::make_visible(vm);
     // 1. what the import will create
     let mut agg = LpAgg::new(cmp, vm.vm_db(), 0, i64::MAX);
     bucket.sample_lines(ns(start), ns(end) - 1, &mut |l| {

@@ -471,7 +471,8 @@ pub fn run(common: &CommonArgs, vm: &VmArgs, win: &WindowArgs, st: &mut State) -
 /// with HTTP 405; older releases accept any method, so POST works everywhere. Without the flush,
 /// data written seconds ago may not be searchable yet, and a compare right after the import
 /// would report everything as MISSING_IN_VM.
-pub fn flush(vm: &VmArgs) {
+pub fn flush(vm: &VmArgs) -> bool {
+    let mut all = true;
     let agent = http::agent(120);
     let auth = vm.auth();
     for path in ["/internal/force_flush", "/internal/resetRollupResultCache"] {
@@ -489,8 +490,18 @@ pub fn flush(vm: &VmArgs) {
             },
         );
         if let Err(e) = r {
+            all = false;
             log!("note: {path} not available ({e:#}); with vmcluster/vmauth call it on vmselect/vminsert yourself");
         }
+    }
+    all
+}
+
+/// Before asking what VictoriaMetrics has: it takes a moment until new points can be found. A run
+/// that starts right after another one would not see what that one wrote, and send it again.
+pub fn make_visible(vm: &VmArgs) {
+    if !flush(vm) {
+        std::thread::sleep(std::time::Duration::from_secs(5)); // by itself after 1-2 s
     }
 }
 
