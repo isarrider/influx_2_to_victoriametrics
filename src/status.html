@@ -46,7 +46,7 @@ header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; ma
 header h1 { font-size: 18px; margin: 0; font-weight: 650; }
 header .sub { color: var(--ink2); font-size: 13px; }
 .spacer { flex: 1; }
-.controls { display: flex; gap: 8px; align-items: center; color: var(--ink2); font-size: 13px; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; color: var(--ink2); font-size: 13px; }
 select, button, input[type=search] { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--ring); border-radius: 6px; padding: 3px 8px; }
 button { cursor: pointer; }
 .badge { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px; font-weight: 600; font-size: 13px; background: var(--chip); }
@@ -83,13 +83,13 @@ section > h2 .hint { font-weight: 400; color: var(--ink2); font-size: 12px; }
 .bar.warn > i { background: var(--serious); } .bar.bad > i { background: var(--critical); }
 .bar.big { height: 12px; border-radius: 6px; }
 .cur { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(260px, 1.2fr); gap: 16px; }
-@media (max-width: 800px) { .cur { grid-template-columns: 1fr; } }
+@media (max-width: 800px) { .cur { grid-template-columns: minmax(0, 1fr); } }
 .cur h3 { margin: 0 0 4px; font-size: 20px; }
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 3px 14px; font-size: 13px; }
 .kv dt { color: var(--ink2); }
 .kv dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 14px; }
-@media (max-width: 480px) { .charts { grid-template-columns: 1fr; } }
+@media (max-width: 480px) { .charts { grid-template-columns: minmax(0, 1fr); } }
 .chart { position: relative; }
 .chart h3 { font-size: 13px; margin: 0; font-weight: 600; }
 .chart .why { color: var(--ink2); font-size: 12px; margin: 0 0 4px; min-height: 1em; }
@@ -127,8 +127,8 @@ pre.log .e { color: var(--bad-ink); font-weight: 600; } pre.log .w { color: var(
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .muted { color: var(--ink2); }
 .mono { font-family: ui-monospace, monospace; font-size: 12px; }
-.two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-@media (max-width: 900px) { .two { grid-template-columns: 1fr; } }
+.two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+@media (max-width: 900px) { .two { grid-template-columns: minmax(0, 1fr); } }
 .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
 .tabs button { display: inline-flex; align-items: center; gap: 7px; border-radius: 999px; padding: 4px 13px; }
 .tabs button[aria-selected=true] { border-color: var(--s1); box-shadow: inset 0 0 0 1px var(--s1); font-weight: 600; }
@@ -157,6 +157,20 @@ pre.log .e { color: var(--bad-ink); font-weight: 600; } pre.log .w { color: var(
 #stop.sure { background: var(--critical); color: #fff; border-color: transparent; }
 .err { color: var(--bad-ink); font-weight: 600; }
 footer { color: var(--ink2); font-size: 12px; margin-top: 16px; }
+/* Phones: nothing may be wider than the screen (tests/page_width.py checks it). Tables scroll in
+   their own box. This stands last, so that it wins over the rules above. */
+@media (max-width: 600px) {
+  .wrap { padding: 12px 10px 40px; }
+  section { padding: 12px; }
+  header .spacer { display: none; }
+  .controls { width: 100%; }
+  .speed { width: 100%; order: -1; } /* the slider gets its own row, on top */
+  .speed label { flex: 1; display: flex; align-items: center; gap: 8px; }
+  .speed input { flex: 1; min-width: 0; width: auto; }
+  .controls button, .controls select { min-height: 34px; } /* large enough for a finger */
+  section > h2 { flex-wrap: wrap; gap: 2px 10px; }
+}
+.wide { overflow-x: auto; }
 .hidden { display: none !important; }
 </style>
 </head>
@@ -299,13 +313,13 @@ footer { color: var(--ink2); font-size: 12px; margin-top: 16px; }
 
   <section id="sumSec" class="hidden">
     <h2>Summary of this run</h2>
-    <table id="sumTable"></table>
+    <div class="wide"><table id="sumTable"></table></div>
   </section>
 
   <div class="two">
     <section>
       <h2>Resources <span class="hint">i2vm, the exporter it started, and the system</span></h2>
-      <table id="procTable"></table>
+      <div class="wide"><table id="procTable"></table></div>
       <dl class="kv" id="sysKv" style="margin-top:10px"></dl>
     </section>
     <section>
@@ -875,7 +889,7 @@ function rateSeries(h, key) {
 function niceMax(v) { if (!(v > 0)) return 1; const e = Math.pow(10, Math.floor(Math.log10(v))); for (const m of [1, 2, 2.5, 5, 10]) if (m * e >= v) return m * e; return 10 * e; }
 function lineChart(id, title, why, series, fmt) {
   const el = $(id);
-  const W = Math.max(300, el.clientWidth || 420), H = 170, L = 72, R = 10, T = 6, B = 22;
+  const W = Math.max(240, el.clientWidth || 420), H = 170, L = 72, R = 10, T = 6, B = 22;
   const all = series.flatMap((s) => s.pts);
   let html = `<h3>${esc(title)}</h3><p class="why">${esc(why)}</p>`;
   html += series.length > 1 ? `<div class="legend">${series.map((s) => `<span style="--c:${s.color}">${esc(s.name)}</span>`).join("")}</div>` : `<div class="legend"></div>`;
@@ -890,13 +904,13 @@ function lineChart(id, title, why, series, fmt) {
     svg += `<line x1="${L}" x2="${W - R}" y1="${y}" y2="${y}" stroke="var(${i ? "--grid" : "--axis"})" stroke-width="1"/>`;
     svg += `<text x="${L - 6}" y="${y + 4}" text-anchor="end">${esc(fmt(v))}</text>`;
   }
-  const span = x1 - x0;
-  for (let i = 0; i <= 4; i++) {
-    const t = x0 + span * i / 4, x = X(t);
+  const span = x1 - x0, n = W - L - R < 340 ? 2 : 4; // fewer times on a phone, or they overlap
+  for (let i = 0; i <= n; i++) {
+    const t = x0 + span * i / n, x = X(t);
     const d = new Date(t * 1000);
     const lab = span > 86400 * 2 ? `${pad(d.getDate())}.${pad(d.getMonth() + 1)} ${pad(d.getHours())}h`
       : span < 600 ? `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}` : `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-    svg += `<text x="${x}" y="${H - 6}" text-anchor="${i === 0 ? "start" : i === 4 ? "end" : "middle"}">${lab}</text>`;
+    svg += `<text x="${x}" y="${H - 6}" text-anchor="${i === 0 ? "start" : i === n ? "end" : "middle"}">${lab}</text>`;
   }
   for (const s of series) {
     if (s.pts.length < 2) continue;
