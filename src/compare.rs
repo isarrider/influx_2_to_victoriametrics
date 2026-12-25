@@ -37,6 +37,7 @@ use crate::speed::Pace;
 use crate::state::{chunk_file, State};
 use crate::stop;
 use crate::timeutil::{self, fmt_ms, ms, ns, Time};
+use crate::vmsource::{self, VmSource};
 
 /// Canonical series key: `name{k1="v1",k2="v2"}` with labels sorted, so both sides match.
 pub(crate) fn series_key(name: &str, labels: &mut [(String, String)]) -> String {
@@ -58,12 +59,45 @@ pub(crate) fn metric_name(cmp: &CompareArgs, meas: &str, field: &str, nfields: u
 }
 
 /// A series as VictoriaMetrics will have it.
-struct Series {
-    key: String,
+pub(crate) struct Series {
+    pub key: String,
     /// metric name
-    name: String,
+    pub name: String,
+    pub labels: Vec<(String, String)>,
     /// it has a db label of its own (then the one from VM_DB is not added)
-    own_db: bool,
+    pub own_db: bool,
+}
+
+/// The series VictoriaMetrics will have for this name and labels, after the user's rules (see
+/// `mapping.rs`). `None`: excluded.
+///
+/// The db label from VM_DB is added unless there is one, because `/write?db=...` does the same.
+/// `db_wins`: data from another VictoriaMetrics; there VM_DB replaces it.
+pub(crate) fn target_series(
+    cmp: &CompareArgs,
+    vm_db: Option<&str>,
+    db_wins: bool,
+    mut name: String,
+    mut labels: Vec<(String, String)>,
+) -> Option<Series> {
+    match cmp.map.as_ref().map(|m| m.decide(&name, &labels)) {
+        None | Some(Decision::Keep) => {}
+        Some(Decision::Exclude) => return None,
+        Some(Decision::As(n, l)) => (name, labels) = (n, l),
+    }
+    if db_wins && vm_db.is_some() {
+        labels.retain(|(k, _)| *k != cmp.db_label);
+    }
+    let own_db = labels.iter().any(|(k, _)| *k == cmp.db_label);
+    if let (false, Some(db)) = (own_db, vm_db) {
+        labels.push((cmp.db_label.clone(), db.to_owned()));
+    }
+    Some(Series {
+        key: series_key(&name, &mut labels),
+        name,
+        labels,
+        own_db,
+    })
 }
 
 /// Aggregates line-protocol lines (from any source) per predicted VictoriaMetrics series,
@@ -93,6 +127,8 @@ pub struct LpAgg<'a> {
     keep: HashSet<String>,
     /// look for gaps: the minutes with data (`None` = do not look)
     minutes: Option<Minutes>,
+    /// labels all series have in common (only for VictoriaMetrics as the source)
+    common: Option<Vec<(String, String)>>,
 }
 
 /// A new aggregate for `key`; with its points if the series is in `keep`.
@@ -173,6 +209,33 @@ impl<'a> LpAgg<'a> {
             fast: true,
             keep: HashSet::new(),
             minutes: None,
+            common: None,
+        }
+    }
+
+    /// Points of a series of another VictoriaMetrics.
+    fn add_series(&mut self, l: ExportLine) {
+        let (name, labels, points) = l.parts();
+        let Some(s) = target_series(self.cmp, self.vm_db, true, name, labels) else {
+            return; // excluded
+        };
+        let agg = match self.aggs.get_mut(&s.key) {
+            Some(a) => a,
+            None => {
+                match self.common.as_mut() {
+                    Some(c) => c.retain(|p| s.labels.contains(p)),
+                    None => self.common = Some(s.labels),
+                }
+                self.own_db |= s.own_db;
+                self.names.insert(s.name);
+                let a = new_agg(self.grid, &self.keep, &s.key);
+                self.aggs.entry(s.key).or_insert(a)
+            }
+        };
+        for (v, ts) in points {
+            if (self.lo_ms..=self.hi_ms).contains(&ts) {
+                agg.add(v, ts);
+            }
         }
     }
 
@@ -250,23 +313,8 @@ impl<'a> LpAgg<'a> {
         nfields: usize,
         tags: &[(String, String)],
     ) -> Option<Series> {
-        let mut name = metric_name(self.cmp, measurement, field, nfields);
-        let mut labels = tags.to_vec();
-        match self.cmp.map.as_ref().map(|m| m.decide(&name, tags)) {
-            None | Some(Decision::Keep) => {}
-            Some(Decision::Exclude) => return None,
-            Some(Decision::As(n, l)) => (name, labels) = (n, l),
-        }
-        // VM adds the db label from /write?db=... unless the line already has such a tag
-        let own_db = labels.iter().any(|(k, _)| *k == self.cmp.db_label);
-        if let (false, Some(db)) = (own_db, self.vm_db) {
-            labels.push((self.cmp.db_label.clone(), db.to_owned()));
-        }
-        Some(Series {
-            key: series_key(&name, &mut labels),
-            name,
-            own_db,
-        })
+        let name = metric_name(self.cmp, measurement, field, nfields);
+        target_series(self.cmp, self.vm_db, false, name, tags.to_vec())
     }
 
     /// The full parse of one line (and the cache for the fast path).
@@ -308,8 +356,9 @@ impl<'a> LpAgg<'a> {
                 FieldValue::Str if self.cmp.string_fields == StringFields::Zero => 0.0,
                 FieldValue::Str | FieldValue::Invalid => continue,
             };
-            let Some(Series { key, name, own_db }) =
-                self.series(&p.measurement, field, nfields, &p.tags)
+            let Some(Series {
+                key, name, own_db, ..
+            }) = self.series(&p.measurement, field, nfields, &p.tags)
             else {
                 continue; // excluded
             };
@@ -345,6 +394,8 @@ pub enum Truth<'a> {
     Influxd(&'a Location),
     /// our own decoder (catches import losses, not decoder bugs)
     Native(&'a native::Bucket),
+    /// the other VictoriaMetrics, read through another API than for the copy
+    Vm(&'a VmSource),
 }
 
 impl Truth<'_> {
@@ -354,6 +405,7 @@ impl Truth<'_> {
             Truth::Influxd(l) if l.version == 1 => "influx_inspect",
             Truth::Influxd(_) => "influxd",
             Truth::Native(_) => "native decoder",
+            Truth::Vm(_) => "source VictoriaMetrics",
         }
     }
 
@@ -368,6 +420,20 @@ impl Truth<'_> {
     ) -> Result<()> {
         let mut n = 0u64;
         let mut pace = Pace::new(false);
+        if let Truth::Vm(v) = self {
+            let (lo, hi) = (ms(start).max(1), ms(end) - 1);
+            for names in vmsource::steps(&v.names(lo, hi)?) {
+                v.points(&names, lo, hi, &mut |l| {
+                    stop::check()?;
+                    n += l.timestamps.len() as u64;
+                    agg.add_series(l);
+                    pace.keep();
+                    on_lines(n);
+                    Ok(())
+                })?;
+            }
+            return Ok(());
+        }
         let mut f = |l: &[u8]| -> Result<()> {
             agg.add(l);
             n += 1;
@@ -383,6 +449,7 @@ impl Truth<'_> {
             Truth::Influxd(loc) => source::influxd_stream(loc, start, end, &mut f)?,
             // uncounted: may run in parallel to the import, whose progress uses the counter
             Truth::Native(b) => b.stream_uncounted(ns(start), ns(end) - 1, &mut f)?,
+            Truth::Vm(_) => unreachable!("handled above"),
         };
         Ok(())
     }
@@ -401,6 +468,8 @@ pub struct Expected {
     pub minutes: Minutes,
     /// which source it came from (for the log)
     pub source: &'static str,
+    /// VictoriaMetrics as the source: labels all series have in common
+    pub common: Option<Vec<(String, String)>>,
 }
 
 /// Read and aggregate the expected data of `[start, end)` from `truth`. Independent of the
@@ -414,7 +483,9 @@ pub fn expected(
     on_lines: &mut dyn FnMut(u64),
 ) -> Result<Expected> {
     let mut agg = LpAgg::new(cmp, vm_db, ms(start), ms(end) - 1);
-    agg.minutes = Some(Minutes::default());
+    // (blocks of VictoriaMetrics do not arrive in time order, so no gaps there)
+    let vm_source = matches!(truth, Truth::Vm(_));
+    agg.minutes = (!vm_source).then(Minutes::default);
     truth.feed(start, end, &mut agg, on_lines)?;
     Ok(Expected {
         minutes: agg.minutes.unwrap_or_default(),
@@ -423,6 +494,7 @@ pub fn expected(
         own_db: agg.own_db,
         bad: agg.bad,
         source: truth.name(),
+        common: vm_source.then(|| agg.common.unwrap_or_default()),
     })
 }
 
@@ -430,8 +502,60 @@ pub fn expected(
 #[derive(Deserialize)]
 pub(crate) struct ExportLine {
     pub metric: BTreeMap<String, String>,
-    values: Vec<Option<f64>>,
+    values: Vec<Number>,
     pub timestamps: Vec<i64>,
+}
+
+impl ExportLine {
+    /// Name, labels and points.
+    #[allow(clippy::type_complexity)]
+    fn parts(
+        self,
+    ) -> (
+        String,
+        Vec<(String, String)>,
+        impl Iterator<Item = (Option<f64>, i64)>,
+    ) {
+        let mut metric = self.metric;
+        let name = metric.remove("__name__").unwrap_or_default();
+        let values = self.values.into_iter().map(|v| v.0);
+        (
+            name,
+            metric.into_iter().collect(),
+            values.zip(self.timestamps),
+        )
+    }
+}
+
+/// A value in the JSON export: a number, `null` (not a number), or `"Infinity"` / `"-Infinity"`.
+struct Number(Option<f64>);
+
+impl<'de> Deserialize<'de> for Number {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Number, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = Number;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a number, null or \"Infinity\"")
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Number, E> {
+                Ok(Number(Some(v)))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Number, E> {
+                Ok(Number(Some(v as f64)))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Number, E> {
+                Ok(Number(Some(v as f64)))
+            }
+            fn visit_unit<E>(self) -> Result<Number, E> {
+                Ok(Number(None))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Number, E> {
+                Ok(Number(v.parse().ok()))
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 /// Bytes of selectors per request to VictoriaMetrics (they go into the URL).
@@ -448,6 +572,7 @@ pub(crate) fn selectors(
     cmp: &CompareArgs,
     names: &BTreeSet<String>,
     own_db: bool,
+    common: &[(String, String)],
 ) -> Vec<Vec<String>> {
     if let Some(m) = cmp.match_selector() {
         return vec![vec![m.to_owned()]];
@@ -458,6 +583,16 @@ pub(crate) fn selectors(
         None if own_db => String::new(),
         None => format!(",{}=\"\"", cmp.db_label), // no such label
     };
+    // (unusual label names need quotes, which older versions do not accept)
+    let plain = |k: &str| {
+        k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !k.starts_with(|c: char| c.is_ascii_digit())
+    };
+    let db = common
+        .iter()
+        .filter(|(k, _)| plain(k) && *k != cmp.db_label || (own_db && vm.vm_db().is_none()))
+        .filter(|(k, _)| plain(k))
+        .fold(db, |s, (k, v)| s + &format!(",{k}={}", quote(v)));
     let mut out: Vec<Vec<String>> = Vec::new();
     let mut size = usize::MAX;
     for n in names {
@@ -473,17 +608,20 @@ pub(crate) fn selectors(
 }
 
 /// Aggregate what VictoriaMetrics holds for `[lo_ms, hi_ms]`, streaming the answer.
-fn aggregate_vm(
+/// `common`: the data came from another VictoriaMetrics (see [`Expected::common`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn aggregate_vm(
     vm: &VmArgs,
     cmp: &CompareArgs,
     names: &BTreeSet<String>,
     own_db: bool,
+    common: Option<&[(String, String)]>,
     lo_ms: i64,
     hi_ms: i64,
     keep: &HashSet<String>,
 ) -> Result<HashMap<String, Agg>> {
     let mut aggs = HashMap::new();
-    for batch in selectors(vm, cmp, names, own_db) {
+    for batch in selectors(vm, cmp, names, own_db, common.unwrap_or(&[])) {
         aggregate_vm_batch(vm, &batch, lo_ms, hi_ms, keep, &mut aggs)?;
     }
     Ok(aggs)
@@ -522,13 +660,11 @@ fn aggregate_vm_batch(
     let rd = BufReader::with_capacity(1 << 16, resp.into_reader());
     for item in serde_json::Deserializer::from_reader(rd).into_iter::<ExportLine>() {
         let line = item.context("unexpected data from /api/v1/export")?;
-        let mut metric = line.metric;
-        let name = metric.remove("__name__").unwrap_or_default();
-        let mut labels: Vec<(String, String)> = metric.into_iter().collect();
+        let (name, mut labels, points) = line.parts();
         let key = series_key(&name, &mut labels);
         let new = || new_agg(grid, keep, &key);
         let agg = aggs.entry(key.clone()).or_insert_with(new);
-        for (v, ts) in line.values.into_iter().zip(line.timestamps) {
+        for (v, ts) in points {
             if (lo_ms..=hi_ms).contains(&ts) {
                 agg.add(v, ts);
             }
@@ -575,6 +711,7 @@ pub struct Report {
     bad: Vec<BadSeries>,
     names: BTreeSet<String>,
     own_db: bool,
+    common: Option<Vec<(String, String)>>,
     /// chunks whose points were looked at
     looked: usize,
     /// gaps in the InfluxDB data
@@ -623,6 +760,7 @@ impl Report {
             bad: Vec::new(),
             names: BTreeSet::new(),
             own_db: false,
+            common: None,
             looked: 0,
             gaps: Gaps::open(&common.export_dir, fresh),
         })
@@ -737,7 +875,16 @@ impl Report {
         lp.keep = keep.clone();
         let t = |v: i64| timeutil::ns_to_time(v * 1_000_000);
         truth.feed(t(lo), t(hi + 1), &mut lp, &mut |_| {})?;
-        let vmagg = aggregate_vm(vm, cmp, &self.names, self.own_db, lo, hi, &keep)?;
+        let vmagg = aggregate_vm(
+            vm,
+            cmp,
+            &self.names,
+            self.own_db,
+            self.common.as_deref(),
+            lo,
+            hi,
+            &keep,
+        )?;
         let new = !path.exists();
         let f = std::fs::OpenOptions::new()
             .create(true)
@@ -789,15 +936,32 @@ impl Report {
         let (lo, hi) = (ms(start), ms(end) - 1);
         let (mut lp, bad) = (exp.aggs, exp.bad);
         // gaps in InfluxDB: information only, independent of the result
-        let tracks = lp
-            .iter_mut()
-            .filter_map(|(k, a)| Some((k.clone(), *a.track.take()?)))
-            .collect();
-        self.gaps.chunk(label, &exp.minutes, tracks);
-        crate::status::set_gaps(self.gaps.for_page());
-        let vmagg = aggregate_vm(vm, cmp, &exp.names, exp.own_db, lo, hi, &HashSet::new())?;
+        if exp.common.is_none() {
+            let tracks = lp
+                .iter_mut()
+                .filter_map(|(k, a)| Some((k.clone(), *a.track.take()?)))
+                .collect();
+            self.gaps.chunk(label, &exp.minutes, tracks);
+            crate::status::set_gaps(self.gaps.for_page());
+        }
+        let mut vmagg = aggregate_vm(
+            vm,
+            cmp,
+            &exp.names,
+            exp.own_db,
+            exp.common.as_deref(),
+            lo,
+            hi,
+            &HashSet::new(),
+        )?;
+        if exp.common.is_some() {
+            // Labels can be anything here, so the target may well hold other series under the same
+            // names. They are none of our business: a copy that went to a wrong name would be
+            // missing under the right one.
+            vmagg.retain(|k, _| lp.contains_key(k));
+        }
         self.bad.clear();
-        (self.names, self.own_db) = (exp.names, exp.own_db);
+        (self.names, self.own_db, self.common) = (exp.names, exp.own_db, exp.common);
         let keys: BTreeSet<&String> = lp.keys().chain(vmagg.keys()).collect();
         let mut stats: BTreeMap<String, u64> = BTreeMap::new();
         let opt = |v: Option<String>| v.unwrap_or_default();
@@ -930,7 +1094,9 @@ impl Report {
         )?;
         log!("report: {}", self.csv_path.display());
         log!("        {}", html.display());
-        log!("gaps in the InfluxDB data: {}", self.gaps.summary());
+        if self.common.is_none() {
+            log!("gaps in the InfluxDB data: {}", self.gaps.summary());
+        }
         if !self.failed.is_empty() {
             log!("chunks with differences: {}", self.failed.join(", "));
             return Ok(1);
@@ -970,13 +1136,16 @@ pub fn run(
     st.fill_source(src);
     let mut loc: Option<Location> = None;
     let mut native_bucket: Option<native::Bucket> = None;
+    let vm_source = VmSource::open(src, vm)?;
     let mut rep = Report::create(common, cmp, true)?;
     for label in &labels {
         let cs = st.chunk(label).clone();
         let start = timeutil::parse_stored(&cs.start, "start", label)?;
         let end = timeutil::parse_stored(&cs.end, "end", label)?;
         let file = chunk_file(&common.export_dir, label);
-        let stats = if cs.exported && file.exists() {
+        let stats = if let Some(v) = &vm_source {
+            rep.chunk(vm, cmp, label, start, end, &Truth::Vm(v), None, &mut |_| {})?
+        } else if cs.exported && file.exists() {
             rep.chunk(
                 vm,
                 cmp,
@@ -1210,24 +1379,30 @@ mod tests {
         let names: BTreeSet<String> = ["°C_value".to_string(), r#"a"b\c_f"#.to_string()].into();
         let cmp = cmp_args(&[]);
         assert_eq!(
-            selectors(&vm("ha"), &cmp, &names, false),
+            selectors(&vm("ha"), &cmp, &names, false, &[]),
             vec![vec![
                 r#"{__name__="a\"b\\c_f",db="ha"}"#.to_string(),
                 r#"{__name__="°C_value",db="ha"}"#.into()
             ]]
         );
-        assert!(selectors(&vm(""), &cmp, &names, false)[0][1].ends_with(r#",db=""}"#));
+        assert!(selectors(&vm(""), &cmp, &names, false, &[])[0][1].ends_with(r#",db=""}"#));
         assert_eq!(
-            selectors(&vm(""), &cmp, &names, true)[0][1],
+            selectors(&vm(""), &cmp, &names, true, &[])[0][1],
             r#"{__name__="°C_value"}"#
         );
         // nothing expected: nothing to ask; many names: several requests; MATCH wins
-        assert!(selectors(&vm(""), &cmp, &BTreeSet::new(), false).is_empty());
+        assert!(selectors(&vm(""), &cmp, &BTreeSet::new(), false, &[]).is_empty());
         let many: BTreeSet<String> = (0..500).map(|i| format!("metric_{i}")).collect();
-        let b = selectors(&vm(""), &cmp, &many, false);
+        let b = selectors(&vm(""), &cmp, &many, false, &[]);
         assert!(b.len() > 1 && b.iter().map(Vec::len).sum::<usize>() == 500);
         assert_eq!(
-            selectors(&vm(""), &cmp_args(&["--match", "{a=\"b\"}"]), &many, false),
+            selectors(
+                &vm(""),
+                &cmp_args(&["--match", "{a=\"b\"}"]),
+                &many,
+                false,
+                &[]
+            ),
             vec![vec!["{a=\"b\"}".to_string()]]
         );
     }

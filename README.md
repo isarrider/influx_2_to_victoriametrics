@@ -14,6 +14,8 @@ Progress is kept in `state.json`: an interrupted run resumes where it stopped, a
 
 The 1.0 flow (export to `.lp.gz` files with `influxd`, then import, then compare) is still there with `DECODER=influxd`.
 
+**Another VictoriaMetrics can be the source, too**: copy all or some of its data to a new one, rename series on the way, with the same check. See [From VictoriaMetrics to VictoriaMetrics](#from-victoriametrics-to-victoriametrics).
+
 Everything runs in one small Docker image (Alpine) with `influxd` from the official `influxdb:2-alpine` image and `influx_inspect` from the official `influxdb:1.11-alpine` image. It declares no volumes, so Docker does not create any with random names. The tool itself is a single static Rust binary (`i2vm`, a few MB), so it needs little memory and CPU even on a small SBC (see [Resources](#resources)).
 
 ## Quick start
@@ -188,6 +190,52 @@ docker run --rm --network <your-docker-network> \
 * The check uses `influx_inspect export` (in the image). Data directories with a different layout: set `DATA_PATH` and `WAL_PATH`.
 * `_internal` is InfluxDB's own monitoring database; you normally don't migrate it.
 
+## From VictoriaMetrics to VictoriaMetrics
+
+Give i2vm the URL of the old VictoriaMetrics instead of InfluxDB data. Nothing has to be mounted, and the old one keeps running:
+
+```bash
+docker run --rm -it -p 4444:4444 \
+  -v i2vm-export:/export \
+  -e SOURCE_VM_URL=http://old:8428 \
+  -e VM_URL=http://new:8428 \
+  ghcr.io/isarrider/influx_2_victoriametrics:latest
+# open http://<host>:4444/ and choose
+```
+
+What it is good for: moving to another machine or disk, splitting or joining databases, copying only a part, trying other storage settings with your own data (the size of both is compared), and **renaming series**, which VictoriaMetrics itself cannot do.
+
+| What | How |
+|---|---|
+| Choose in the page | One entry per value of the `db` label, the rest by its `job`. Time range and *choose & rename* as with InfluxDB |
+| Everything, without the page | `SOURCE_MATCH='{__name__!=""}'` |
+| A part of it | `SOURCE_MATCH='{db="PV"}'`, `PV_power`, `{db="PV" or db="HA"}`, `{__name__=~"PV_.*",id!="test"}`; plus `START`, `END`, `EXCLUDE`, `RENAME` |
+| Another db label | `VM_DB=new` replaces it. Empty: all labels stay as they are |
+| Login | `SOURCE_VM_USER` / `SOURCE_VM_PASSWORD` |
+| Rename inside one VictoriaMetrics | the same URL twice, `SOURCE_MATCH=old_name`, `RENAME='old_name => new_name'`; when it matches, delete the old series yourself |
+
+In `RENAME`, labels are those the series really has, so a rule with labels names the db label, too: `PV_power{db="PV",id="b"} => W_value{db="PV",entity_id="garage"}`.
+
+**How it copies.** The points travel as VictoriaMetrics' own compressed blocks (`/api/v1/export/native` → `/api/v1/import/native`), without being converted; only the names are rewritten if there are rules. The check uses other APIs: it reads every point of both sides through `/api/v1/export` and compares them [as described below](#what-the-check-proves). One chunk is a week (`CHUNK` changes that).
+
+**Repeating is safe.** Before a chunk is copied, both sides are compared if the target has anything of it: complete series are skipped, missing ones are copied. So a run that was stopped or has crashed continues by itself, even with a new export folder. Only a series that is there in part cannot be completed (VictoriaMetrics would store points twice): then i2vm stops before copying that chunk and names it.
+
+**Moving without a gap while data keeps coming in:**
+
+1. Run i2vm. A source that is still being written is copied up to one minute ago, and i2vm says so.
+2. Let the writers (Home Assistant, vmagent, …) send to the new VictoriaMetrics.
+3. Run i2vm again with the same export folder and `END` = the moment of step 2. Only what came since step 1 is added.
+
+| Check before | Why |
+|---|---|
+| `-retentionPeriod` of the target | Without it, VictoriaMetrics keeps **one month**. i2vm reads the setting and refuses to start if the data is older |
+| `-dedup.minScrapeInterval` | Use the same value on both sides, otherwise they return different points for the same data. i2vm warns |
+| Versions | VictoriaMetrics does not promise that its native format never changes. CI copies between v1.110 and the newest version in both directions; the check would find any other problem in the first chunk |
+| Cluster | Use a URL that serves both reading and writing (vmauth). For the source, the read URL is enough: `http://vmselect:8481/select/0/prometheus` |
+| Points on 1970-01-01 | are not found (VictoriaMetrics' index has no such day) |
+
+`inspect` with `SOURCE_VM_URL` lists what there is, with the `SOURCE_MATCH` for each part. `compare` checks again. `plan` and `export` are for InfluxDB only.
+
 ## Plan first: how is this data already in VictoriaMetrics?
 
 If VictoriaMetrics already holds live data from the same sources, run `plan` before migrating. It only reads, so it is safe against production:
@@ -251,6 +299,10 @@ Every option is an environment variable (or a CLI flag, see `i2vm migrate --help
 | `ASIDE` | `with` | Files InfluxDB has set aside ([`.tsm.bad`](#files-influxdb-has-set-aside-tsmbad)): `with` the rest, `only` these, or `off` |
 | `WORK_DIR` | `<EXPORT_DIR>/unpacked` | Where backups are unpacked and other files converted; deleted after a successful run |
 | `INFLUX_VERSION` | `auto` | `auto`: 2.x if `ENGINE_PATH/data` exists, else 1.x if `DATA_PATH` exists. Or `1` / `2` |
+| *VictoriaMetrics* | | |
+| `SOURCE_VM_URL` | – | Copy from this VictoriaMetrics instead of InfluxDB ([details](#from-victoriametrics-to-victoriametrics)) |
+| `SOURCE_MATCH` | choose in the page | What to copy from it, as a selector. Without a page: everything |
+| `SOURCE_VM_USER` / `SOURCE_VM_PASSWORD` | – | Basic auth for it |
 | *2.x* | | |
 | `ENGINE_PATH` | `/var/lib/influxdb2/engine` | InfluxDB 2 engine directory |
 | `BUCKET_ID` | – | Bucket ID. Either this… |
@@ -758,6 +810,7 @@ On every push:
 * **Files with any name**: all TSM files renamed to `.tsm.bad`, plus a second copy, a cut one and a note; the live data as gzipped line protocol; on 2.x also a real `influx query --raw`. Each must give **exactly the points of the live data**.
 * **Set aside**: with one TSM file of a data folder renamed to `.bad`, the import must still give exactly the live data, with our decoder and with InfluxDB's exporter, and report the file as recovered; `ASIDE=off` and `ASIDE=only` must be its two parts.
 * **Nothing overlooked**: a TSM file of its own and a copy lying next to the data folder must be named at the end, the copy as a copy.
+* **VictoriaMetrics to VictoriaMetrics** ([`tests/vm2vm.sh`](tests/vm2vm.sh)): newest → v1.110 → newest again; the last one must hold **exactly the points of the first**. Also stopped halfway and continued without the folder, a part of the data first and then the rest, rules, a second run that adds what came later, a target with foreign points (refused), and a target without `-retentionPeriod` (refused).
 * **Memory**: a paused run in fast forward (over two hours of samples, page open all the time) must stay below 60 MB in the container.
 * **Choosing in the page**: started without a bucket, the list must have the right name (from `influxd.bolt`), time range and measurements; a start is refused without the page's header and for anything not in the list; stopped halfway, a new container must show the progress and resume; `BUCKET_ID` afterwards must not import anything again; unlabelled data must match next to labelled data.
 * **Choosing and renaming**: with special characters in names and labels, for one series, and continued by live data; checked by `influxd`, and the resulting series are compared exactly.

@@ -74,6 +74,11 @@ pub struct State {
     pub database: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_policy: Option<String>,
+    /// VictoriaMetrics as the source: its URL (no password) and what was copied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_vm_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_match: Option<String>,
     /// What was left out or renamed: the same for all chunks (the resume point counts lines).
     #[serde(default, skip_serializing_if = "Rules::is_empty")]
     pub rules: Rules,
@@ -163,6 +168,12 @@ impl State {
     }
 
     pub fn fill_source(&self, src: &mut crate::cli::SourceArgs) {
+        if src.source_vm_url().is_none() {
+            src.source_vm_url = self.source_vm_url.clone();
+        }
+        if src.source_match().is_none() {
+            src.source_match = self.source_match.clone();
+        }
         // the recorded ID wins over a bucket *name*: resolving a name needs the InfluxDB API,
         // which may be gone by now (InfluxDB stopped after the migration)
         if src.bucket_id().is_none() && self.bucket_id.is_some() {

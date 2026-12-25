@@ -58,6 +58,11 @@ struct Poster {
     compression: UploadCompression,
 }
 
+/// A time in the native format: big endian, zigzag (the sign is the lowest bit).
+fn native_time(v: i64) -> [u8; 8] {
+    ((v << 1) ^ (v >> 63)).to_be_bytes()
+}
+
 impl Poster {
     /// Compress and POST one batch; returns the bytes sent on the wire.
     ///
@@ -176,6 +181,8 @@ struct Pipe {
 
 /// Collects lines and POSTs them in batches.
 pub struct Batcher<'a> {
+    /// native format: what every request starts with (time range)
+    native: Option<[u8; 16]>,
     vm: &'a VmArgs,
     poster: Poster,
     buf: Vec<u8>,
@@ -189,14 +196,36 @@ pub struct Batcher<'a> {
 
 impl<'a> Batcher<'a> {
     pub fn new(vm: &'a VmArgs) -> Batcher<'a> {
+        Batcher::with_format(vm, None)
+    }
+
+    /// For blocks in VictoriaMetrics' native format (see `vmsource.rs`), with points in
+    /// `[lo, hi]` ms. They are compressed already, and the db label is part of the names.
+    pub fn native(vm: &'a VmArgs, lo: i64, hi: i64) -> Batcher<'a> {
+        let mut head = [0u8; 16];
+        head[..8].copy_from_slice(&native_time(lo));
+        head[8..].copy_from_slice(&native_time(hi));
+        Batcher::with_format(vm, Some(head))
+    }
+
+    fn with_format(vm: &'a VmArgs, native: Option<[u8; 16]>) -> Batcher<'a> {
         Batcher {
             vm,
+            native,
             poster: Poster {
                 agent: http::agent(vm.timeout),
-                url: vm.url("/write"),
-                db: vm.vm_db().map(str::to_owned),
+                url: vm.url(if native.is_some() {
+                    "/api/v1/import/native"
+                } else {
+                    "/write"
+                }),
+                db: vm.vm_db().filter(|_| native.is_none()).map(str::to_owned),
                 auth: vm.auth(),
-                compression: vm.upload_compression,
+                compression: if native.is_some() {
+                    UploadCompression::None
+                } else {
+                    vm.upload_compression
+                },
             },
             buf: Vec::with_capacity(vm.batch_bytes + 4096),
             in_buf: 0,
@@ -234,6 +263,25 @@ impl<'a> Batcher<'a> {
         self.shared.wire.load(Ordering::Relaxed)
     }
 
+    /// Add a block of the native format with its series name; `points` in it are only counted.
+    pub fn push_block(&mut self, name: &[u8], block: &[u8], points: u64) -> Result<()> {
+        if self.buf.is_empty() {
+            self.buf.extend_from_slice(&self.native.unwrap_or_default());
+        }
+        for part in [name, block] {
+            self.buf
+                .extend_from_slice(&(part.len() as u32).to_be_bytes());
+            self.buf.extend_from_slice(part);
+        }
+        self.in_buf += points;
+        if self.buf.len() >= self.vm.batch_bytes {
+            self.handed += 1; // from here on something may arrive, whatever happens
+            self.hand_over()?;
+            self.handed -= 1;
+        }
+        Ok(())
+    }
+
     /// Add one line (a missing trailing newline is added).
     pub fn push(&mut self, line: &[u8]) -> Result<()> {
         self.buf.extend_from_slice(line);
@@ -245,6 +293,11 @@ impl<'a> Batcher<'a> {
             self.hand_over()?;
         }
         Ok(())
+    }
+
+    /// Was anything sent, even if VictoriaMetrics did not confirm it?
+    pub fn anything_sent(&self) -> bool {
+        self.handed > 0
     }
 
     /// Lines sent, being sent, or waiting in the current batch.

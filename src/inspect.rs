@@ -58,7 +58,51 @@ fn fmt_ns(ns: Option<i64>) -> String {
         .unwrap_or_else(|| "-".into())
 }
 
+/// What another VictoriaMetrics holds, by its db label.
+fn run_vm(v: &crate::vmsource::VmSource) -> Result<u8> {
+    let head = ["DATA", "SERIES", "NAMES", "FIRST", "LAST", "SOURCE_MATCH"];
+    let mut rows = vec![Vec::from(head.map(String::from))];
+    v.flush();
+    for g in v.groups("db")? {
+        let part = v.part(&g.selector)?;
+        let Some((first, last)) = part.range()? else {
+            continue;
+        };
+        let names = part.inventory()?;
+        rows.push(vec![
+            g.name,
+            names
+                .iter()
+                .map(|m| m.series.len())
+                .sum::<usize>()
+                .to_string(),
+            names.len().to_string(),
+            fmt_ns(Some(first * 1_000_000)),
+            fmt_ns(Some(last * 1_000_000)),
+            g.selector,
+        ]);
+    }
+    println!("VictoriaMetrics: {}", v.url());
+    if let Some(h) = v.holds() {
+        let points = h
+            .points
+            .map_or("?".into(), |p| crate::progress::count(p as f64));
+        println!("holds {} in total, {points} points", human_bytes(h.size));
+    }
+    println!();
+    print_table(&rows);
+    println!();
+    println!(
+        "Copy one of them with SOURCE_MATCH, or all with SOURCE_MATCH='{}'",
+        crate::vmsource::EVERYTHING
+    );
+    Ok(0)
+}
+
 pub fn run(src: &SourceArgs) -> Result<u8> {
+    if let Some(v) = crate::vmsource::VmSource::open_alone(src)? {
+        return run_vm(&v);
+    }
     let mut src = src.clone();
     match anysource::detect(&src)? {
         Some(Kind::Backup(units)) => return run_backup(&src, &units),

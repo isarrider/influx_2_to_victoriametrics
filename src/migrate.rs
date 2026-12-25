@@ -49,7 +49,7 @@ use crate::timeutil::{ns, rfc3339, ChunkSpan, Time};
 use crate::view;
 
 /// How often a progress line is written.
-const PROGRESS_EVERY: Duration = Duration::from_secs(15);
+pub(crate) const PROGRESS_EVERY: Duration = Duration::from_secs(15);
 
 /// If the newest WAL segment changed less than this ago, InfluxDB is probably running.
 const RUNNING_IF_WAL_YOUNGER_S: u64 = 300;
@@ -57,7 +57,7 @@ const RUNNING_IF_WAL_YOUNGER_S: u64 = 300;
 /// True if every series of a stored compare result was OK. An empty result is OK too: the chunk
 /// has no points in InfluxDB and none in VictoriaMetrics (a gap in the data). A point on only
 /// one side would be listed as MISSING_IN_VM / EXTRA_IN_VM.
-fn all_ok(stats: &Option<std::collections::BTreeMap<String, u64>>) -> bool {
+pub(crate) fn all_ok(stats: &Option<std::collections::BTreeMap<String, u64>>) -> bool {
     stats.as_ref().is_some_and(|s| s.keys().all(|k| k == "OK"))
 }
 
@@ -76,7 +76,7 @@ pub fn without_userinfo(url: &str) -> String {
     }
 }
 
-fn enum_name<T: ValueEnum>(v: &T) -> String {
+pub(crate) fn enum_name<T: ValueEnum>(v: &T) -> String {
     v.to_possible_value()
         .map(|p| p.get_name().to_owned())
         .unwrap_or_default()
@@ -89,16 +89,17 @@ fn parallel_name(t: &Truth) -> &'static str {
         Truth::Influxd(_) => "influxd (parallel)",
         Truth::Native(_) => "native decoder (parallel)",
         Truth::File(_) => "export file",
+        Truth::Vm(_) => "source VictoriaMetrics (parallel)",
     }
 }
 
-fn secs(v: Option<f64>) -> String {
+pub(crate) fn secs(v: Option<f64>) -> String {
     v.map(|s| dur(Duration::from_secs_f64(s)))
         .unwrap_or_else(|| "-".into())
 }
 
 /// How long `vm_data_size_bytes` can lag behind a flush (measured: up to 1.1 s).
-const VM_SIZE_LAG: Duration = Duration::from_millis(1200);
+pub(crate) const VM_SIZE_LAG: Duration = Duration::from_millis(1200);
 
 /// Totals of this run, for the summary.
 #[derive(Default)]
@@ -854,7 +855,7 @@ pub fn run(
 /// VictoriaMetrics keeps fresh data in in-memory parts and writes them to disk every few
 /// seconds (`-inmemoryDataFlushInterval`, 5 s by default); only then does `vm_data_size_bytes`
 /// grow. So poll for up to 30 s until the size changed and then stayed stable for one round.
-fn settled_vm_size(vm: &VmArgs, before: Option<u64>) -> Option<import::Target> {
+pub(crate) fn settled_vm_size(vm: &VmArgs, before: Option<u64>) -> Option<import::Target> {
     let mut last = import::target(vm)?;
     for _ in 0..6 {
         std::thread::sleep(Duration::from_secs(5));
@@ -868,7 +869,7 @@ fn settled_vm_size(vm: &VmArgs, before: Option<u64>) -> Option<import::Target> {
 }
 
 /// `1.2 GB · 345.00 M points · 25.1 GB disk space free`
-fn holds(t: &import::Target) -> String {
+pub(crate) fn holds(t: &import::Target) -> String {
     let mut s = human_bytes(t.size);
     if let Some(p) = t.points {
         s += &format!(" · {} points", count(p as f64));
@@ -881,7 +882,7 @@ fn holds(t: &import::Target) -> String {
 
 /// Will the rest fit? `left`: its size in InfluxDB; `influx` / `vm`: what was imported so far, in
 /// InfluxDB and in VictoriaMetrics. 10 % reserve; nothing to say as long as it is unknown.
-fn space_warning(left: u64, influx: u64, vm: u64, free: Option<u64>) -> Option<String> {
+pub(crate) fn space_warning(left: u64, influx: u64, vm: u64, free: Option<u64>) -> Option<String> {
     let free = free?;
     if influx == 0 || vm == 0 || left == 0 {
         return None;
@@ -943,7 +944,7 @@ fn files_line(influx: u64, before: u64, now: u64) -> Option<String> {
 }
 
 /// Bytes per point, e.g. `2.31 B/point`.
-fn per_point(bytes: u64, points: u64) -> String {
+pub(crate) fn per_point(bytes: u64, points: u64) -> String {
     if points == 0 {
         "-".into()
     } else {

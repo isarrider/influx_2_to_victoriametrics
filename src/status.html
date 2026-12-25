@@ -203,11 +203,14 @@ footer { color: var(--ink2); font-size: 12px; margin-top: 16px; }
         <div class="row"><button type="button" id="chCancel">OK, back</button>
           <button type="button" id="chAnyway" style="color:var(--bad-ink)">import anyway (points are stored twice)</button></div>
       </div>
-      <p class="muted" style="font-size:12px;margin:14px 0 0">
+      <p id="chHelp" class="muted" style="font-size:12px;margin:14px 0 0">
         <b>db label</b>: only if your live data in VictoriaMetrics has one, e.g. <span class="mono">home_assistant</span> – otherwise old and new data end up in different series.
         <b>From</b> / <b>to</b> (UTC): empty = from the oldest to the last point. If something already writes the same data to VictoriaMetrics, set <b>to</b> to the moment it started, or those points are stored twice.
         <b>Choose &amp; rename</b>: leave out what you do not need, and give old series the name they have today, so both become one line.
         The selected ones run one after the other, each point is checked.</p>
+      <p id="chHelpVm" class="muted hidden" style="font-size:12px;margin:12px 0 0">
+        <b>db label</b>: empty = the labels stay as they are; a value here replaces the db label. <b>From</b> / <b>to</b> (UTC): empty = from the oldest to the last point.
+        What the target already has is compared, not copied again, so starting twice is safe. If the source is still being written, start again later: only what is new is added. The selected ones run one after the other, each point is checked.</p>
     </section>
   </div>
 
@@ -431,7 +434,7 @@ setInterval(liveText, 1000);
 // view: "choose", a run's key, or null = whatever is running now
 let view = null;
 const form = {}; // key -> { on, vm_db, start, end }: what the user entered, survives re-rendering
-let chooseSig = "";
+let chooseSig = "", choiceVm = false; // choosing from another VictoriaMetrics?
 const runQuery = () => view && view !== "choose" ? "?run=" + encodeURIComponent(view) : "";
 const showChoose = () => view === "choose" || (view === null && last && last.choosing && !(last.runs || []).length);
 function setView(v) { view = v; extraLog = null; schedule(0); }
@@ -454,6 +457,8 @@ $("tabs").onclick = (e) => {
 };
 
 function renderChoose(c) {
+  choiceVm = ((c || {}).items || []).some((i) => i.version === 3);
+  $("chHelp").classList.toggle("hidden", choiceVm); $("chHelpVm").classList.toggle("hidden", !choiceVm);
   if (!c) return;
   $("chVol").classList.toggle("hidden", !c.no_volume);
   $("chSource").textContent = c.state === "analysing" ? "analysing the source – reading the index of every file…" : c.source || "";
@@ -471,7 +476,7 @@ function renderChoose(c) {
       const only = (c.items || []).find((x) => x.aside && x.key === i.key + "-aside");
       const b = i.before, open = b && b.phase !== "finished";
       const f = form[i.key] ??= { on: false, vm_db: (b ? b.vm_db : c.defaults.vm_db) || "", start: (open && b.start) || c.defaults.start || "", end: (open && b.end) || c.defaults.end || "",
-        rules: (b && b.rules) || c.defaults.rules || {}, locked: !!open && (b.done > 0 || b.phase === "stopped"), aside: "with", has_aside: !!only, db_label: c.defaults.db_label || "db", label: i.name || i.sub };
+        rules: (b && b.rules) || c.defaults.rules || {}, locked: !!open && (b.done > 0 || b.phase === "stopped"), aside: "with", has_aside: !!only, vm: i.version === 3, db_label: c.defaults.db_label || "db", label: i.name || i.sub };
       busy[i.key] ??= busy[i.key + "-aside"];
       if (busy[i.key]) f.on = false;
       const before = busy[i.key] ? `<b>${busy[i.key] === "running" ? "running" : "waiting"}</b>`
@@ -483,15 +488,15 @@ function renderChoose(c) {
       const inp = (n, ph, list) => `<input type="text" data-key="${esc(i.key)}" data-f="${n}" value="${esc(f[n])}" placeholder="${ph}" aria-label="${n} for ${esc(i.name || i.sub)}"${list ? ' list="chDbs"' : ""} spellcheck="false">`;
       return `<tr class="${f.on ? "on" : ""} ${i.system ? "sys" : ""}" data-row="${esc(i.key)}">
         <td><input type="checkbox" data-key="${esc(i.key)}" ${f.on ? "checked" : ""} ${busy[i.key] || c.state !== "ready" ? "disabled" : ""} aria-label="select ${esc(i.name || i.sub)}"></td>
-        <td><span class="nm">${esc(i.name || "(name unknown)")}</span>${i.system ? ' <span class="muted">InfluxDB internal</span>' : ""}<br><span class="mono muted">${esc(i.sub)}</span></td>
-        <td class="n">${fmtBytes(i.bytes)}${i.keys != null ? `<br><span class="muted">${fmtInt(i.keys)} series</span>` : ""}</td>
+        <td><span class="nm">${esc(i.name || "(name unknown)")}</span>${i.system ? ` <span class="muted">${i.version === 3 ? "about VictoriaMetrics itself" : "InfluxDB internal"}</span>` : ""}<br><span class="mono muted">${esc(i.sub)}</span></td>
+        <td class="n">${i.bytes ? fmtBytes(i.bytes) : i.version === 3 ? "" : fmtBytes(0)}${i.keys != null ? `<br><span class="muted">${fmtInt(i.keys)} series</span>` : ""}</td>
         <td class="mono" style="white-space:nowrap">${day(i.first)}<br>${day(i.last)}</td>
         <td class="meas">${i.version ? "" : fileList(i)}${i.version === 0 ? "" : (i.measurements || []).map(([m, n]) => `<span title="${fmtInt(n)} series">${esc(m)}</span>`).join(", ") || "–"}${more > 0 ? ` <i>and ${fmtInt(more)} more</i>` : ""}${i.keys != null ? `<br><button type="button" class="pt" data-names="${esc(i.key)}">choose &amp; rename…</button> ${rulesText(f)}` : ""}${i.version ? fileList(i) : ""}${only ? `<label class="asel">set-aside files: <select data-key="${esc(i.key)}" data-f="aside">${[["with", "import with the rest"], ["only", "import only these"], ["off", "leave out"]].map(([v, t]) => `<option value="${v}" ${f.aside === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>` : ""}</td>
         <td>${before}${only && only.before ? `<br><span class="muted">set-aside files: ${only.before.phase === "finished" ? "✓ done" : `${fmtInt(only.before.done)} of ${fmtInt(only.before.total)}`}</span>` : ""}</td>
-        <td>${inp("vm_db", "none", true)}</td><td>${inp("start", "oldest point")}</td><td>${inp("end", "last point")}</td></tr>`;
+        <td>${inp("vm_db", i.version === 3 ? "as it is" : "none", true)}</td><td>${inp("start", "oldest point")}</td><td>${inp("end", "last point")}</td></tr>`;
     }).join("");
     $("chooseTable").innerHTML = c.state === "error" ? `<tr><td class="err">${esc(c.error)}</td></tr>`
-      : rows ? `<tr><th></th><th>bucket / database</th><th class="n">size</th><th>data from / to</th><th>measurements</th><th>migrated</th><th>db label</th><th>from (UTC)</th><th>to (UTC)</th></tr>` + rows
+      : rows ? `<tr><th></th><th>${(c.items || []).some((i) => i.version === 3) ? "data" : "bucket / database"}</th><th class="n">size</th><th>data from / to</th><th>${choiceVm ? "names" : "measurements"}</th><th>migrated</th><th>db label</th><th>from (UTC)</th><th>to (UTC)</th></tr>` + rows
       : `<tr><td class="muted">${c.state === "ready" ? "nothing found in the source" : "looking…"}</td></tr>`;
   }
   chooseButton();
@@ -569,14 +574,14 @@ function drawNames() {
   const f = form[nm.key], q = $("nmFilter").value.toLowerCase(), dis = f.locked ? "disabled" : "";
   let last = null;
   const inp = (old, ph, list) => `<input type="text" data-old="${esc(old)}" value="${esc(newName(f, old))}" placeholder="${esc(ph)}" list="${list}" spellcheck="false" aria-label="new name for ${esc(old)}" ${dis}>`;
-  $("nmTable").innerHTML = `<tr><th style="width:52px"></th><th>in InfluxDB</th><th class="n">size</th><th style="width:55%">name in VictoriaMetrics</th></tr>` + nm.d.metrics.map((m, i) => {
+  $("nmTable").innerHTML = `<tr><th style="width:52px"></th><th>${f.vm ? "in the source" : "in InfluxDB"}</th><th class="n">${f.vm ? "" : "size"}</th><th style="width:55%">name in VictoriaMetrics</th></tr>` + nm.d.metrics.map((m, i) => {
     if (q && !`${m.name} ${m.measurement} ${m.field}`.toLowerCase().includes(q)) return "";
-    const head = m.measurement === last ? "" : `<tr><td><input type="checkbox" data-meas="${esc(m.measurement)}" aria-label="all of ${esc(m.measurement)}" ${dis}></td><td colspan="3"><b>${esc(m.measurement)}</b></td></tr>`;
+    const head = m.measurement === last || !m.measurement ? "" : `<tr><td><input type="checkbox" data-meas="${esc(m.measurement)}" aria-label="all of ${esc(m.measurement)}" ${dis}></td><td colspan="3"><b>${esc(m.measurement)}</b></td></tr>`;
     last = m.measurement;
     const open = nm.open.has(m.name);
     return head + `<tr data-m="${i}"><td style="padding-left:22px"><input type="checkbox" data-name="${esc(m.name)}" aria-label="import ${esc(m.name)}" ${dis}></td>
       <td>${esc(m.field)}${m.text ? ' <span class="chip" title="stored as 0 in VictoriaMetrics">text</span>' : ""}<br><button type="button" class="pt" data-open="${esc(m.name)}">${open ? "▾" : "▸"} ${fmtInt(m.series)} series</button></td>
-      <td class="n">${fmtBytes(m.bytes)}</td><td>${inp(m.name, m.name, "nmNames")}<div class="pv"></div></td></tr>`
+      <td class="n">${m.bytes ? fmtBytes(m.bytes) : ""}</td><td>${inp(m.name, m.name, "nmNames")}<div class="pv"></div></td></tr>`
       + (open ? m.list.map((s, k) => `<tr class="one" data-m="${i}" data-s="${k}"><td></td><td colspan="2" class="mono" style="overflow-wrap:anywhere">${esc(s.old)}</td><td>${inp(s.old, "as above", "nmEx" + i)}<div class="pv"></div></td></tr>`).join("")
         + `<tr class="one"><td></td><td colspan="3"><datalist id="nmEx${i}">${m.there.map((x) => `<option value="${esc(withoutDb(x, f))}">`).join("")}</datalist>${m.series > m.list.length ? `<span class="muted">and ${fmtInt(m.series - m.list.length)} more</span>` : ""}</td></tr>` : "");
   }).join("");
@@ -584,7 +589,7 @@ function drawNames() {
 }
 function updateNames() {
   const f = form[nm.key], ms = nm.d.metrics, on = ms.filter((m) => m.to), all = ms.reduce((a, m) => a + m.bytes, 0);
-  $("nmHint").textContent = `${fmtInt(on.length)} of ${fmtInt(ms.length)} names, ${fmtBytes(on.reduce((a, m) => a + m.bytes, 0))} of ${fmtBytes(all)}`;
+  $("nmHint").textContent = `${fmtInt(on.length)} of ${fmtInt(ms.length)} names${all ? `, ${fmtBytes(on.reduce((a, m) => a + m.bytes, 0))} of ${fmtBytes(all)}` : ""}`;
   for (const tr of document.querySelectorAll("#nmTable tr[data-m]")) {
     const m = ms[tr.dataset.m], s = tr.dataset.s != null ? m.list[tr.dataset.s] : null, pv = tr.querySelector(".pv");
     tr.classList.toggle("off", !m.to);
@@ -597,7 +602,8 @@ function updateNames() {
   }
 }
 // the db label is not part of a rule: it is set for the whole bucket
-const withoutDb = (x, f) => x.replace(new RegExp(`([{,])${f.db_label}="(?:[^"\\\\]|\\\\.)*",?`), "$1").replace(/,\}$/, "}").replace(/\{\}$/, "");
+// (from VictoriaMetrics it is a label like any other, which a rule with labels has to name)
+const withoutDb = (x, f) => f.vm ? x : x.replace(new RegExp(`([{,])${f.db_label}="(?:[^"\\\\]|\\\\.)*",?`), "$1").replace(/,\}$/, "}").replace(/\{\}$/, "");
 function tick(names, on) {
   const f = form[nm.key], x = new Set(f.rules.exclude || []);
   if (f.locked) return;
@@ -713,8 +719,12 @@ function kv(el, rows) {
 }
 function statusChip(s) { const [l, ic] = STATE[s] || [s, "?"]; return `<span class="st st-${esc(s)}"><i></i>${esc(ic)} ${esc(l)}</span>`; }
 
+// the source of the shown run is another VictoriaMetrics (vmcopy.rs): some words differ
+let fromVm = false;
+const w = (influx, vm) => fromVm ? vm : influx;
 function render(d) {
   if (!d) return;
+  fromVm = ((d.config || {}).source || {}).kind === "vm";
   liveText();
   renderTabs(d);
   renderStop(d); renderSpeed(d);
@@ -724,7 +734,7 @@ function render(d) {
   $("nmSec").classList.toggle("hidden", !ch || !nm);
   $("dlAll").classList.toggle("hidden", ch && !(d.runs || []).length);
   if (ch) {
-    $("title").textContent = "i2vm · InfluxDB → VictoriaMetrics"; document.title = "i2vm – choose";
+    $("title").textContent = choiceVm ? "i2vm · VictoriaMetrics → VictoriaMetrics" : "i2vm · InfluxDB → VictoriaMetrics"; document.title = "i2vm – choose";
     const busy = (d.runs || []).some((r) => r.phase === "running");
     $("phase").className = "badge ph-" + (busy ? "running" : "idle"); $("phaseText").textContent = busy ? "running" : "waiting for your choice";
     $("meta").textContent = "i2vm " + ((d.meta || {}).version || "");
@@ -769,7 +779,9 @@ function sizeWord(x) {
 function spaceTile(d, sz) {
   const now = (d.totals || {}).vm_now, p = d.progress || {};
   if (!now || now.free == null) return tile("Free space", "–", "from VM /metrics, if reachable");
-  const left = d.finished_unix ? 0 : Math.max(0, (p.est_bytes_total || 0) - (p.est_bytes_done || 0));
+  let left = d.finished_unix ? 0 : Math.max(0, (p.est_bytes_total || 0) - (p.est_bytes_done || 0));
+  // (from VictoriaMetrics the estimates are no bytes, only weights)
+  if (fromVm) left = sz && p.est_bytes_done ? sz.size_influx * left / p.est_bytes_done : 0;
   const need = left * (sz ? sz.size_vm / sz.size_influx : 1);
   const share = need / Math.max(1, now.free);
   // the size in InfluxDB is far too high as an estimate: no alarm before the ratio is measured
@@ -783,9 +795,9 @@ function renderOverview(d) {
   const f = p.fraction ?? 0;
   $("overallBar").style.width = (f * 100).toFixed(2) + "%";
   const finishAt = p.eta_s != null ? fmtClock(d.now_unix + p.eta_s) : null;
-  $("overallText").textContent = `${pct(f)} of the estimated TSM data` + (p.eta_s != null ? ` · ETA ${fmtDur(p.eta_s)} (about ${finishAt})` : "")
-    + (p.est_bytes_total ? ` · ${fmtBytes(p.est_bytes_done)} of ~${fmtBytes(p.est_bytes_total)}` : "");
-  $("overviewHint").textContent = "progress is weighted by the estimated TSM bytes of each chunk; import and check by their measured time ratio";
+  $("overallText").textContent = `${pct(f)} ${w("of the estimated TSM data", "done")}` + (p.eta_s != null ? ` · ETA ${fmtDur(p.eta_s)} (about ${finishAt})` : "")
+    + (p.est_bytes_total && !fromVm ? ` · ${fmtBytes(p.est_bytes_done)} of ~${fmtBytes(p.est_bytes_total)}` : "");
+  $("overviewHint").textContent = w("progress is weighted by the estimated TSM bytes of each chunk; import and check by their measured time ratio", "progress is weighted by the length of each chunk and its number of metric names");
   const vmGrowth = t.vm_size_now != null && t.vm_size_start != null ? t.vm_size_now - t.vm_size_start : null;
   // the latest finished chunk that has a size comparison (running totals)
   const sz = (d.chunks || []).filter((c) => (c.detail || {}).size_vm && c.detail.size_influx && c.detail.finished)
@@ -800,13 +812,13 @@ function renderOverview(d) {
         `${fmtInt(p.chunks_done)} done in this run · ${fmtInt(p.chunks_skipped)} skipped (done before)`, p.chunks_total ? ((p.chunks_done || 0) + (p.chunks_skipped || 0)) / p.chunks_total : null),
       tile("Time left", p.eta_s != null ? fmtDur(p.eta_s) : (d.finished_unix ? "done" : d.can_stop && d.speed === 0 ? "paused" : "–"),
         p.eta_s != null ? `finish ≈ ${fmtDateTime(d.now_unix + p.eta_s)}${d.can_stop && d.speed < 100 ? ` at ${d.speed} % speed` : ""}` : (d.finished_unix ? "ended " + fmtDateTime(d.finished_unix) : "measured after the first chunk")),
-      tile("Points imported", fmtCount(pts), `${fmtInt(pts)} lines · ${rateStr(r.sent_run)} average`),
+      tile("Points imported", fmtCount(pts), `${fmtInt(pts)} ${w("lines", "points")} · ${rateStr(r.sent_run)} average`),
       tile("Time spent", fmtDur(p.work_s), `import ${fmtDur(p.import_s)} · check ${fmtDur(p.check_s)} (finished chunks)`),
     ]),
     group("Data flow", [
-      tile("Import now", rateStr(r.sent), `check ${rateStr(r.check)} · lines per second, last 10 s`),
-      tile("Upload", fmtBytes(t.wire), t.raw ? `${fmtBytes(t.raw)} line protocol → ${(t.raw / Math.max(1, t.wire)).toFixed(1)}× smaller (${esc((d.config.target || {}).compression || "")})` : ""),
-      tile("TSM data read", fmtBytes(t.read), `${rateStr(r.read, "B").replace(/ ?B\/s/, "B/s")} · i2vm's decoder${pts ? ` · ${(t.read / pts).toFixed(2)} B/point` : ""}`),
+      tile("Import now", rateStr(r.sent), `check ${rateStr(r.check)} · ${w("lines", "points")} per second, last 10 s`),
+      tile("Upload", fmtBytes(t.wire), fromVm ? `compressed blocks, as they are stored${pts ? ` · ${(t.wire / pts).toFixed(2)} B/point` : ""}` : t.raw ? `${fmtBytes(t.raw)} line protocol → ${(t.raw / Math.max(1, t.wire)).toFixed(1)}× smaller (${esc((d.config.target || {}).compression || "")})` : ""),
+      tile(w("TSM data read", "Read from the source"), fmtBytes(t.read), `${rateStr(r.read, "B").replace(/ ?B\/s/, "B/s")} · ${w("i2vm's decoder", "for the copy, the check comes on top")}${pts ? ` · ${(t.read / pts).toFixed(2)} B/point` : ""}`),
       tile("From disk", fmtBytes(t.disk_read), cacheShare != null ? `${pct(cacheShare)} of all reads came from the page cache` : "i2vm + exporter, /proc io (Linux)"),
     ]),
     group("Target: VictoriaMetrics", [
@@ -817,7 +829,7 @@ function renderOverview(d) {
       spaceTile(d, sz),
       tile("Growth in this run", vmGrowth != null ? fmtBytes(vmGrowth) : "–",
         vmGrowth != null && pts ? `${(vmGrowth / pts).toFixed(2)} B/point · before merges · polled ${fmtClock(t.vm_size_at)}` : "from VM /metrics every 30 s"),
-      tile("Compared to InfluxDB", sz ? sizeWord(sz) : "–", sz ? `InfluxDB ~${fmtBytes(sz.size_influx)} → VictoriaMetrics ${fmtBytes(sz.size_vm)} · after ${esc(sz.label)}${t.files ? `<br>${esc(t.files)}` : ""}` : "after the first imported chunk"),
+      tile(w("Compared to InfluxDB", "Compared to the source"), sz ? sizeWord(sz) : "–", sz ? `${w("InfluxDB", "source")} ~${fmtBytes(sz.size_influx)} → VictoriaMetrics ${fmtBytes(sz.size_vm)} · after ${esc(sz.label)}${t.files ? `<br>${esc(t.files)}` : ""}` : "after the first imported chunk"),
     ]),
   ].join("");
 }
@@ -827,26 +839,26 @@ function renderCurrent(d) {
   $("curSec").classList.toggle("hidden", !c);
   if (!c) return;
   $("curLabel").textContent = c.label;
-  const stepNames = { starting: "starting", import: c.parallel ? "importing – check reads in parallel" : "importing",
+  const stepNames = { starting: "starting", comparing: "comparing with what the target has", import: c.parallel ? "importing – check reads in parallel" : "importing",
     "waiting for check": "import done – check still reading", check: "check reading the reference", compare: "comparing with VictoriaMetrics" };
   $("curStep").textContent = `${stepNames[c.step] || c.step} · step since ${fmtDur(d.now_unix - c.step_started_unix)} · chunk since ${fmtDur(c.elapsed_s)}`;
   const ip = c.import_part ?? 0, cp = c.check_part;
   $("impBar").style.width = (ip * 100).toFixed(1) + "%"; $("impPct").textContent = pct(ip);
   $("chkBar").style.width = ((cp ?? 0) * 100).toFixed(1) + "%";
-  $("chkPct").textContent = cp == null ? (c.check_lines ? fmtCount(c.check_lines) + " lines (total known after the import)" : "–") : pct(cp);
+  $("chkPct").textContent = cp == null ? (c.check_lines ? fmtCount(c.check_lines) + w(" lines", " points") + " (total known after the import)" : "–") : pct(cp);
   const r = d.rates || {};
   kv($("curKv"), [
-    ["lines read", `${fmtInt(c.lines)}${c.skip ? ` (first ${fmtInt(c.skip)} skipped: resumed after a stop)` : ""}`],
-    ["lines sent", fmtInt(c.sent)],
-    ["check lines", `${fmtInt(c.check_lines)}${c.expected_lines != null ? " of " + fmtInt(c.expected_lines) : ""}`],
-    ["TSM read", `${fmtBytes(c.read_bytes)} of ~${fmtBytes(c.est_bytes)} (estimate from the TSM index)`],
-    ["import rate", rateStr(r.sent, " lines")],
-    ["check rate", rateStr(r.check, " lines")],
+    [w("lines read", "points copied"), `${fmtInt(c.lines)}${c.skip ? ` (first ${fmtInt(c.skip)} skipped: resumed after a stop)` : ""}`],
+    ...(fromVm ? [] : [["lines sent", fmtInt(c.sent)]]),
+    [w("check lines", "checked"), `${fmtInt(c.check_lines)}${c.expected_lines != null ? " of " + fmtInt(c.expected_lines) : ""}`],
+    [w("TSM read", "read"), fmtBytes(c.read_bytes) + (fromVm ? "" : ` of ~${fmtBytes(c.est_bytes)} (estimate from the TSM index)`)],
+    ["import rate", rateStr(r.sent, w(" lines", " points"))],
+    ["check rate", rateStr(r.check, w(" lines", " points"))],
     ["reads", `${fmtBytes(r.logical_read)}/s total · ${fmtBytes(r.disk_read)}/s from disk`],
     ["check mode", c.parallel ? "parallel to the import" : "after the import"],
     ["started", fmtDateTime(c.started_unix)],
   ]);
-  $("curHint").textContent = "import progress by TSM bytes read; check progress by lines seen";
+  $("curHint").textContent = w("import progress by TSM bytes read; check progress by lines seen", "progress by metric names copied; a stop waits for the current one");
 }
 
 // ---- charts: one y-axis each, thin lines, crosshair tooltip, a data table under each
@@ -925,7 +937,7 @@ function renderCharts(d) {
   const C1 = "var(--s1)", C2 = "var(--s2)";
   $("histHint").textContent = h.length ? `${fmtDateTime(h[0].t)} – ${fmtClock(h[h.length - 1].t)} · one sample every ${fmtDur(d.history_step_s || 2)}` : "";
   const persec = (unit) => (v) => v == null ? "–" : fmtCount(v) + unit;
-  lineChart("chLines", "Lines per second", "import: lines sent to VictoriaMetrics · check: lines read by the reference",
+  lineChart("chLines", w("Lines per second", "Points per second"), w("import: lines sent to VictoriaMetrics · check: lines read by the reference", "import: copied to the target · check: read from the source to compare"),
     [{ name: "import", color: C1, pts: rateSeries(h, "sent") }, { name: "check", color: C2, pts: rateSeries(h, "check") }], persec(""));
   lineChart("chReads", "Reads per second", "all reads of i2vm and the exporter vs. the part the disk had to serve – the gap is the page cache at work",
     [{ name: "all reads (incl. page cache)", color: C1, pts: rateSeries(h, "logical_read") }, { name: "from disk", color: C2, pts: rateSeries(h, "disk_read") }], (v) => v == null ? "–" : fmtBytes(v) + "/s");
@@ -952,13 +964,13 @@ function renderChunks(d) {
     const series = r.n != null ? `${fmtInt(r.ok)} / ${fmtInt(r.n)}` : (x.compare ? Object.entries(x.compare).map(([k, v]) => `${k} ${v}`).join(", ") : "");
     const pts = r.points_expected != null ? `${fmtInt(r.points_expected)} / ${fmtInt(r.points_vm)}${r.points_expected !== r.points_vm ? ` <b style="color:var(--bad-ink)">(${r.points_vm - r.points_expected > 0 ? "+" : ""}${fmtInt(r.points_vm - r.points_expected)})</b>` : ""}` : "";
     return `<tr class="r-${esc(c.state)}"><td class="mono">${esc(c.label)}</td><td>${statusChip(c.state)}</td>
-      <td class="n">${c.est_bytes ? fmtBytes(c.est_bytes) : ""}</td><td class="n">${x.imported_lines != null ? fmtInt(x.imported_lines) : (x.lines != null ? fmtInt(x.lines) : "")}</td>
+      ${fromVm ? "" : `<td class="n">${c.est_bytes ? fmtBytes(c.est_bytes) : ""}</td>`}<td class="n">${x.imported_lines != null ? fmtInt(x.imported_lines) : (x.lines != null ? fmtInt(x.lines) : "")}</td>
       <td class="n">${x.partial_lines != null ? fmtInt(x.partial_lines) : ""}</td>
       <td class="n">${x.import_s != null ? fmtDur(x.import_s) : ""}</td><td class="n">${rate}</td><td class="n">${x.check_s != null ? fmtDur(x.check_s) : ""}</td>
-      <td class="n">${series}</td><td class="n">${pts}</td><td class="n" title="${x.size_vm && x.size_influx ? `InfluxDB ~${fmtBytes(x.size_influx)} → VictoriaMetrics ${fmtBytes(x.size_vm)}, all chunks of the run up to here` : ""}">${x.size_vm && x.size_influx ? sizeWord(x) : ""}</td><td class="muted">${esc(r.source || "")}</td>
+      <td class="n">${series}</td><td class="n">${pts}</td><td class="n" title="${x.size_vm && x.size_influx ? `${w("InfluxDB", "source")} ~${fmtBytes(x.size_influx)} → VictoriaMetrics ${fmtBytes(x.size_vm)}, all chunks of the run up to here` : ""}">${x.size_vm && x.size_influx ? sizeWord(x) : ""}</td><td class="muted">${esc(r.source || "")}</td>
       <td class="muted mono">${esc(localTimes(x.started))}</td><td class="muted mono">${esc(localTimes(x.finished))}</td></tr>`;
   }).join("");
-  $("chunkTable").innerHTML = `<tr><th>chunk</th><th>state</th><th class="n">TSM (est.)</th><th class="n">lines</th><th class="n">resume at</th><th class="n">import</th><th class="n">rate</th><th class="n">check</th><th class="n">series OK</th><th class="n">points expected / VM</th><th class="n">size so far</th><th>checked against</th><th>started</th><th>finished</th></tr>` + rows;
+  $("chunkTable").innerHTML = `<tr><th>chunk</th><th>state</th>${w('<th class="n">TSM (est.)</th><th class="n">lines</th>', '<th class="n">points</th>')}<th class="n">resume at</th><th class="n">import</th><th class="n">rate</th><th class="n">check</th><th class="n">series OK</th><th class="n">points expected / VM</th><th class="n">size so far</th><th>checked against</th><th>started</th><th>finished</th></tr>` + rows;
 }
 $("chunkFilter").onchange = () => renderChunks(last || {});
 
@@ -967,7 +979,7 @@ const openPts = new Set();
 function pointRows(p) {
   const what = ([, a, b]) => !b ? "missing in VictoriaMetrics" : !a ? "only in VictoriaMetrics"
     : a.split(";").length !== b.split(";").length ? "stored more than once" : "other value";
-  return `<tr class="pts"><td></td><td colspan="9"><table><tr><th>time (UTC)</th><th class="n">InfluxDB</th><th class="n">VictoriaMetrics</th><th></th></tr>`
+  return `<tr class="pts"><td></td><td colspan="9"><table><tr><th>time (UTC)</th><th class="n">${w("InfluxDB", "source")}</th><th class="n">${w("VictoriaMetrics", "target")}</th><th></th></tr>`
     + p.points.map((x) => `<tr><td class="mono">${esc(x[0])}</td><td class="n mono">${esc(x[1]) || "–"}</td><td class="n mono">${esc(x[2]) || "–"}</td><td class="muted">${what(x)}</td></tr>`).join("")
     + `</table>${p.points_total > p.points.length ? `<span class="muted">${fmtInt(p.points_total - p.points.length)} more of this hour in <a href="files/compare_points.csv${runQuery()}" target="_blank" rel="noopener">compare_points.csv</a></span>` : ""}</td></tr>`;
 }

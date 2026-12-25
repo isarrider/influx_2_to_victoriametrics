@@ -28,7 +28,11 @@ use crate::files::{self, Found, What};
 use crate::mapping::Rules;
 use crate::native::{Bucket, Metric};
 use crate::timeutil::{ns_to_time, rfc3339};
+use crate::vmsource::VmSource;
 use crate::{existing, export, import, influx, location, state, stop, timeutil, tsm};
+
+/// `Item::version` of data in another VictoriaMetrics.
+const VM: u8 = 3;
 
 /// Measurements shown per entry.
 const MEASUREMENTS: usize = 12;
@@ -137,7 +141,9 @@ fn job_args(a: &Args, it: &Item, job: &Job) -> Result<Args> {
             Aside::With
         };
     }
-    if it.version == 0 {
+    if it.version == VM {
+        a.src.source_match = Some(it.sub.clone());
+    } else if it.version == 0 {
         // the files in SOURCE, no bucket or database
     } else if it.version == 2 {
         a.src.influx_version = InfluxVersion::V2;
@@ -161,7 +167,8 @@ fn job_args(a: &Args, it: &Item, job: &Job) -> Result<Args> {
 fn existing_data(a: &Args, it: &Item, dir: &Path) -> Result<Option<existing::Found>> {
     let st = state::State::load(dir).unwrap_or_default();
     let started = !st.chunks.is_empty();
-    if it.keys.is_none() || started || a.win.force || a.win.allow_existing {
+    // (from another VictoriaMetrics: the run compares both sides and copies what is missing)
+    if it.version == VM || it.keys.is_none() || started || a.win.force || a.win.allow_existing {
         return Ok(None);
     }
     let mut src = a.src.clone();
@@ -194,6 +201,9 @@ pub fn wanted(src: &SourceArgs) -> Result<bool> {
     if named {
         return Ok(false);
     }
+    if src.source_vm_url().is_some() {
+        return Ok(src.source_match().is_none());
+    }
     Ok(match anysource::detect(src)? {
         // InfluxDB's own files start directly, whatever they are called; if something has to be
         // converted, show first what it is
@@ -204,9 +214,14 @@ pub fn wanted(src: &SourceArgs) -> Result<bool> {
     })
 }
 
-/// A folder name for a database / retention policy (their names may contain anything).
+/// A folder name for a database / retention policy, or for a part of another VictoriaMetrics
+/// (these may contain anything).
 fn folder_name(db: &str, rp: &str) -> String {
-    let raw = format!("{db}_{rp}");
+    let raw = if rp.starts_with("http") {
+        db.to_owned()
+    } else {
+        format!("{db}_{rp}")
+    };
     let ok = |c: char| c.is_ascii_alphanumeric() || "_-".contains(c);
     let clean: String = raw
         .chars()
@@ -255,7 +270,7 @@ pub fn existing_folder(top: &Path, src: &SourceArgs) -> Option<PathBuf> {
 
 /// Folder of an entry: its own, or `top` if it was migrated there before (without the page).
 fn item_dir(top: &Path, it: &Item) -> PathBuf {
-    let mine = if it.aside || it.version == 0 {
+    let mine = if it.aside || it.version == 0 || it.version == VM {
         false
     } else if it.version == 2 {
         top_is(top, Some(&it.key), None)
@@ -270,7 +285,10 @@ fn item_dir(top: &Path, it: &Item) -> PathBuf {
 }
 
 /// List everything in the source. Reads the index of every TSM file (no data blocks).
-fn analyse(src: &SourceArgs) -> Result<(String, Vec<Item>)> {
+fn analyse(src: &SourceArgs, vm: &VmArgs, db_label: &str) -> Result<(String, Vec<Item>)> {
+    if let Some(v) = VmSource::open(src, vm)? {
+        return analyse_vm(&v, db_label);
+    }
     let mut src = src.clone();
     let mut items = Vec::new();
     let label;
@@ -367,6 +385,47 @@ fn analyse(src: &SourceArgs) -> Result<(String, Vec<Item>)> {
     }
     items.sort_by_key(|i| (i.system, std::cmp::Reverse(i.bytes)));
     Ok((label, items))
+}
+
+/// The parts of another VictoriaMetrics, see [`VmSource::groups`].
+fn analyse_vm(v: &VmSource, db_label: &str) -> Result<(String, Vec<Item>)> {
+    v.flush();
+    let mut items = Vec::new();
+    for g in v.groups(db_label)? {
+        stop::check()?;
+        let part = v.part(&g.selector)?;
+        let Some((first, last)) = part.range()? else {
+            continue;
+        };
+        let inventory = part.inventory()?;
+        let mut m: Vec<(String, usize)> = inventory
+            .iter()
+            .map(|m| (m.name.clone(), m.series.len()))
+            .collect();
+        m.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let t = |ms: i64| Some(rfc3339(ns_to_time(ms * 1_000_000)));
+        items.push(Item {
+            // (the URL is part of it: another source needs another folder)
+            key: folder_name(&g.name, &format!("{} {}", v.url(), g.selector)),
+            name: g.name,
+            sub: g.selector,
+            version: VM,
+            keys: Some(m.iter().map(|m| m.1).sum()),
+            first: t(first),
+            last: t(last),
+            measurements_total: m.len(),
+            measurements: m.into_iter().take(MEASUREMENTS).collect(),
+            system: g.system,
+            ..Default::default()
+        });
+        with(|q| q.items = items.clone()); // show them as they are found
+    }
+    items.sort_by_key(|i| (i.system, std::cmp::Reverse(i.keys)));
+    let held = v
+        .holds()
+        .map(|h| format!(", {} in total", crate::inspect::human_bytes(h.size)))
+        .unwrap_or_default();
+    Ok((format!("VictoriaMetrics {}{held}", v.url()), items))
 }
 
 /// The files InfluxDB has set aside in the last entry (`dirs`: its retention policies). They belong
@@ -636,16 +695,21 @@ pub fn names(body: &[u8]) -> Result<Value> {
         Some(m) => m,
         None => {
             // without the lock: reads the index of every TSM file
-            let mut src = a.src.clone();
-            let loc =
-                crate::view::with_aside(location::resolve(&mut src)?, &src, &Default::default())?.0;
-            let bucket = Bucket::open(&loc)?;
-            let m = Arc::new(bucket.inventory(&a.cmp)?);
+            let m = Arc::new(match VmSource::open(&a.src, &a.vm)? {
+                Some(v) => v.inventory()?,
+                None => {
+                    let mut src = a.src.clone();
+                    let loc = location::resolve(&mut src)?;
+                    let loc = crate::view::with_aside(loc, &src, &Default::default())?.0;
+                    Bucket::open(&loc)?.inventory(&a.cmp)?
+                }
+            });
             with(|q| q.inventory.insert(job.key.clone(), Arc::clone(&m)));
             m
         }
     };
-    crate::names::table(&metrics, job.rules, &a.vm, &a.cmp)
+    let from_vm = a.src.source_vm_url().is_some();
+    crate::names::table(&metrics, job.rules, &a.vm, &a.cmp, from_vm)
 }
 
 /// Everything a run needs, as given on the command line.
@@ -675,7 +739,7 @@ pub fn init(b: &Base) {
             ..Default::default()
         });
     }
-    let (src, vm) = (b.src.clone(), b.vm.clone());
+    let (src, vm, db_label) = (b.src.clone(), b.vm.clone(), b.cmp.db_label.clone());
     std::thread::spawn(move || {
         // the target first: it is quick, and a wrong VM_URL should show at once
         let info = import::target_info(&vm);
@@ -689,10 +753,10 @@ pub fn init(b: &Base) {
             }
         });
         let t = std::time::Instant::now();
-        match analyse(&src) {
+        match analyse(&src, &vm, &db_label) {
             Ok((label, items)) => {
                 log!(
-                    "found {} buckets / databases in {:.1}s ({label})",
+                    "found {} entries in {:.1}s ({label})",
                     items.len(),
                     t.elapsed().as_secs_f64()
                 );

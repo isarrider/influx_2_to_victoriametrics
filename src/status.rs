@@ -56,6 +56,9 @@ pub struct Counters {
     pub run_wire: AtomicU64,
     /// line-protocol bytes before compression in this run
     pub run_raw: AtomicU64,
+    /// share of the current chunk's import that is done, in millionths plus one; 0 = go by
+    /// the bytes read and the estimate
+    pub part: AtomicU64,
 }
 
 pub static C: Counters = Counters {
@@ -66,6 +69,7 @@ pub static C: Counters = Counters {
     run_read: AtomicU64::new(0),
     run_wire: AtomicU64::new(0),
     run_raw: AtomicU64::new(0),
+    part: AtomicU64::new(0),
 };
 
 /// The chunk being worked on.
@@ -292,6 +296,7 @@ pub fn chunk_skipped() {
 /// A chunk starts.
 pub fn chunk_started(label: &str, est_bytes: u64, skip: u64, parallel: bool, import_share: f64) {
     C.chunk_lines.store(0, Relaxed);
+    C.part.store(0, Relaxed);
     // the previous chunk's check is complete: add it to the run total
     C.check_before
         .fetch_add(C.check_lines.swap(0, Relaxed), Relaxed);
@@ -739,6 +744,14 @@ pub fn snapshot() -> Value {
     v
 }
 
+/// Share of the current chunk's import that is done.
+fn import_part(read: u64, est: u64) -> f64 {
+    match C.part.load(Relaxed) {
+        0 => (read as f64 / est.max(1) as f64).min(0.99),
+        p => (p - 1) as f64 / 1e6,
+    }
+}
+
 fn build(s: &mut Inner) -> Value {
     let t = now();
     let end_t = s.finished_unix.unwrap_or(t);
@@ -749,7 +762,7 @@ fn build(s: &mut Inner) -> Value {
     let current = s.current.as_ref().map(|c| {
         let read_c = read.saturating_sub(c.read0);
         let import_part = if c.step == "import" || c.step == "starting" {
-            (read_c as f64 / c.est_bytes.max(1) as f64).min(0.99)
+            import_part(read_c, c.est_bytes)
         } else {
             1.0
         };
@@ -768,9 +781,8 @@ fn build(s: &mut Inner) -> Value {
 
     // overall progress: finished chunks plus the share of the current one, by estimated bytes
     let cur_done = s.current.as_ref().map_or(0.0, |c| {
-        let read_c = read.saturating_sub(c.read0) as f64;
         let imp = if c.step == "import" || c.step == "starting" {
-            (read_c / c.est_bytes.max(1) as f64).min(0.99)
+            import_part(read.saturating_sub(c.read0), c.est_bytes)
         } else {
             1.0
         };

@@ -382,7 +382,7 @@ echo "== the same data again without the folder: refused, in the page and on the
 mv "$WORK/export-choose" "$WORK/export-choose-old"; mkdir "$WORK/export-choose"
 choose_up
 api_start "{\"items\":[{\"key\":\"$BUCKET_ID\",\"vm_db\":\"chosen\"}]}" > "$WORK/exists.json"
-grep -q '"exists":.*home_assistant.*already holds data' "$WORK/exists.json" || { echo "FAIL: the page does not ask"; cat "$WORK/exists.json"; exit 1; }
+grep -q '"exists":.*home_assistant.*already holds this data' "$WORK/exists.json" || { echo "FAIL: the page does not ask"; cat "$WORK/exists.json"; exit 1; }
 grep -q '"runs":\[\]' <<< "$(curl -fsS http://127.0.0.1:18083/api/status)" || { echo "FAIL: something was started"; exit 1; }
 docker rm -f i2vm-choose >/dev/null
 again() {
@@ -390,7 +390,7 @@ again() {
     -e END=2024-04-01T00:00:00Z -e VM_URL=http://victoriametrics:8428 -e VM_DB=chosen -e STATUS_KEEP=false "$@" "$IMAGE" > "$WORK/again.log" 2>&1
 }
 again && { echo "FAIL: imported twice"; exit 1; }
-grep -q "already holds data of this bucket" "$WORK/again.log" || { echo "FAIL: no reason given"; cat "$WORK/again.log"; exit 1; }
+grep -q "already holds this data" "$WORK/again.log" || { echo "FAIL: no reason given"; cat "$WORK/again.log"; exit 1; }
 grep -q "lines imported in" "$WORK/again.log" && { echo "FAIL: imported although refused"; exit 1; }
 # on request it does it, and the check finds the duplicates, with the points
 again -e ALLOW_EXISTING=true && { echo "FAIL: duplicates not found"; exit 1; }
@@ -465,5 +465,7 @@ echo "== other data in VictoriaMetrics is not a difference (no db label, check o
 docker run --rm --network "$NET" -v i2vm-influx-data:/var/lib/influxdb2:ro -e "BUCKET_ID=$BUCKET_ID" \
   -e END=2024-04-01T00:00:00Z -e VM_URL=http://victoriametrics:8428 -e STATUS_KEEP=false "$IMAGE" > "$WORK/nolabel.log" 2>&1 \
   || { echo "FAIL: unlabelled import next to labelled data"; grep -E "DIFF|IN_VM" "$WORK/nolabel.log" | head; exit 1; }
+
+VM_IMAGE="$VM_IMAGE" bash "$HERE/vm2vm.sh" "$IMAGE" "$NET" http://victoriametrics:8428 http://127.0.0.1:18428
 
 echo "== all integration tests passed"

@@ -112,7 +112,14 @@ fn vm_series(vm: &VmArgs, name: &str) -> Arc<Vec<String>> {
 }
 
 /// The table for `metrics` with these settings. `cmp`: naming flags; its rules are not used.
-pub fn table(metrics: &[Metric], rules: Rules, vm: &VmArgs, cmp: &CompareArgs) -> Result<Value> {
+/// `from_vm`: the source is another VictoriaMetrics; there VM_DB replaces the db label.
+pub fn table(
+    metrics: &[Metric],
+    rules: Rules,
+    vm: &VmArgs,
+    cmp: &CompareArgs,
+    from_vm: bool,
+) -> Result<Value> {
     let map = Mapping::new(rules)?;
     let names = vm_names(vm);
     // name and key in VictoriaMetrics, with the db label
@@ -123,6 +130,9 @@ pub fn table(metrics: &[Metric], rules: Rules, vm: &VmArgs, cmp: &CompareArgs) -
             Decision::As(n, l) => (n, l),
         };
         if let Some(db) = vm.vm_db() {
+            if from_vm {
+                labels.retain(|(k, _)| *k != cmp.db_label);
+            }
             if !labels.iter().any(|(k, _)| *k == cmp.db_label) {
                 labels.push((cmp.db_label.clone(), db.to_owned()));
             }

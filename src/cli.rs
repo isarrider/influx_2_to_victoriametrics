@@ -235,6 +235,19 @@ pub struct SourceArgs {
     /// before ENGINE_PATH / DATA_PATH
     #[arg(long, env = "SOURCE", default_value = DEFAULT_SOURCE)]
     pub source: PathBuf,
+    /// Copy from another VictoriaMetrics instead of InfluxDB: its URL, e.g. http://old:8428
+    #[arg(long, env = "SOURCE_VM_URL")]
+    pub source_vm_url: Option<String>,
+    /// What to copy from SOURCE_VM_URL, as a selector: {db="PV"}, PV_power, {db="PV" or db="HA"}
+    /// [default: choose in the page; without a page everything]
+    #[arg(long, env = "SOURCE_MATCH")]
+    pub source_match: Option<String>,
+    /// Basic auth user for SOURCE_VM_URL
+    #[arg(long, env = "SOURCE_VM_USER")]
+    pub source_vm_user: Option<String>,
+    /// Basic auth password for SOURCE_VM_URL
+    #[arg(long, env = "SOURCE_VM_PASSWORD", hide_env_values = true)]
+    pub source_vm_password: Option<String>,
     /// Files InfluxDB has set aside in the bucket or database (*.tsm.bad and other names it does
     /// not read), as far as their data is missing in the others
     #[arg(long, env = "ASIDE", value_enum, default_value_t = Aside::With)]
@@ -289,6 +302,12 @@ pub struct SourceArgs {
 pub const DEFAULT_SOURCE: &str = "/source";
 
 impl SourceArgs {
+    pub fn source_vm_url(&self) -> Option<&str> {
+        nonempty(&self.source_vm_url)
+    }
+    pub fn source_match(&self) -> Option<&str> {
+        nonempty(&self.source_match)
+    }
     pub fn database(&self) -> Option<&str> {
         nonempty(&self.database)
     }

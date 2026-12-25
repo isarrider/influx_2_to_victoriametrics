@@ -15,7 +15,7 @@
 //! Live data that starts where the import ends (or where the data in InfluxDB ends) is therefore no reason to complain, and neither
 //! are other series that merely share a metric name.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::BufReader;
 
 use anyhow::{Context, Result};
@@ -48,7 +48,7 @@ pub struct Found {
 impl Found {
     pub fn text(&self) -> String {
         format!(
-            "VictoriaMetrics already holds data of this bucket in this time range: {} of {} series exist there, \
+            "VictoriaMetrics already holds this data in this time range: {} of {} series exist there, \
              e.g. {} at {}. Importing it again would store those points twice.",
             self.both,
             self.of,
@@ -73,7 +73,22 @@ pub fn find(
         agg.add(l);
         Ok(())
     })?;
-    if agg.aggs.is_empty() {
+    let keys = agg.aggs.into_keys().collect();
+    look(vm, cmp, &keys, &agg.names, agg.own_db, &[], (start, end))
+}
+
+/// The same for these series (`keys` as in the check) of these `names`; `common`: labels all of
+/// them have.
+pub fn look(
+    vm: &VmArgs,
+    cmp: &CompareArgs,
+    keys: &HashSet<String>,
+    names: &BTreeSet<String>,
+    own_db: bool,
+    common: &[(String, String)],
+    (start, end): (Time, Time),
+) -> Result<Option<Found>> {
+    if keys.is_empty() {
         return Ok(None);
     }
     let agent = http::agent(vm.timeout.min(300));
@@ -105,14 +120,14 @@ pub fn find(
         data: Vec<BTreeMap<String, String>>,
     }
     let mut both: BTreeMap<String, String> = BTreeMap::new();
-    for batch in selectors(vm, cmp, &agg.names, agg.own_db) {
+    for batch in selectors(vm, cmp, names, own_db, common) {
         stop::check()?;
         let resp = ask("/api/v1/series", &batch, &[])?;
         let s: Series = serde_json::from_reader(BufReader::new(resp.into_reader()))
             .context("unexpected answer from /api/v1/series")?;
         for m in s.data {
             let (key, sel) = key_and_selector(m);
-            if agg.aggs.contains_key(&key) {
+            if keys.contains(&key) {
                 both.insert(key, sel);
             }
         }
@@ -136,7 +151,7 @@ pub fn find(
             if let (true, Some(at)) = (k == *key, at) {
                 return Ok(Some(Found {
                     both: both.len(),
-                    of: agg.aggs.len(),
+                    of: keys.len(),
                     example: key.clone(),
                     at_ms: *at,
                 })); // dropping the answer ends the export

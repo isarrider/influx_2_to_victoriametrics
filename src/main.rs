@@ -93,6 +93,8 @@ mod tsm;
 mod tsmdec;
 mod tsmenc;
 mod view;
+mod vmcopy;
+mod vmsource;
 
 use std::process::ExitCode;
 
@@ -169,6 +171,11 @@ fn run(mut command: Command) -> anyhow::Result<u8> {
     }
     log!("i2vm {VERSION}: {name}");
     match command {
+        Command::Plan { src, .. } | Command::Export { src, .. }
+            if src.source_vm_url().is_some() =>
+        {
+            anyhow::bail!("SOURCE_VM_URL works with migrate, compare and inspect, not with {name}")
+        }
         Command::Inspect { src } => inspect::run(&src),
         Command::Plan {
             common,
@@ -419,6 +426,12 @@ fn migrate_steps(
 ) -> anyhow::Result<u8> {
     // One State for all steps, so they see each other's progress.
     let mut st = state::State::load(&common.export_dir)?;
+    if src.source_vm_url().is_some() {
+        if no_compare {
+            cmp.check = cli::Check::Off;
+        }
+        return vmcopy::run(common, src, win, vm, cmp, &mut st);
+    }
     match src.decoder {
         // stream chunk by chunk: import, then check (no temp files)
         cli::Decoder::Native => {
