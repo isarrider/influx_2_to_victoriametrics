@@ -381,6 +381,8 @@ docker run --rm -it -p 4444:4444 ... ghcr.io/isarrider/influx_2_victoriametrics:
 # open http://<host>:4444/
 ```
 
+It also fits a phone: the speed slider gets its own row, and wide tables scroll sideways in their own box.
+
 It updates itself every second (adjustable on the page; i2vm samples once a second) and shows:
 
 | Section | Content |
@@ -859,6 +861,7 @@ On every push:
   * `migrate` **stopped after 5000 lines** (test knob `I2VM_TEST_STOP_AFTER_LINES`) must exit with 130 and store `partial_lines`; the next run must continue with line 5001, check via `influx_inspect` **in parallel**, and every series must be `OK`
   * `compare` must work from `state.json` alone; **offline** with InfluxDB stopped, the sequential native check, `PIPELINE=false` and `READ_AHEAD=0` → every series `OK`
   * **status page**: `migrate` with the defaults (port 4444, `STATUS_KEEP=true`, `CHUNK=shard`) and the port published; one chunk per shard; `api/status` must report `finished`, every chunk `OK`, totals, configuration, summary, samples and process data; the page, the report download and the `.tar.gz` bundle (state, status, reports, log) must work, `../` and POST must be refused; `docker stop` must end it with exit code 0, and `status.json` must say `finished`
+  * the page is opened in Chrome at 12 widths from 320 to 1280 px (`tests/page_width.py`): running, finished and with the list to choose from; nothing may stick out, and no script error may occur
   * **`i2vm serve`** on the finished folder mounted read-only must serve the same run from `status.json`
   * **no volume**: the page must say the files are in RAM and offer them for download, the container folder must hold only the marker, and the restarted container must refuse to import again; with a (simulated) full RAM disk the files must move and the report must stay complete
 * The 2.x test also runs the parallel check (it's the default).
