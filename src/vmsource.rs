@@ -143,7 +143,8 @@ fn block_info(b: &[u8]) -> Option<(i64, i64, u64)> {
 }
 
 /// Points of a block inside `[lo, hi]`. Exact for a block that lies inside; for one that reaches
-/// beyond, its share (the importer cuts it, but does not tell). Only for the progress.
+/// beyond, its share (the importer cuts it, but does not tell), and at least 1: 0 only means that
+/// the block lies outside. Its share may round to 0 although some of its points are inside.
 fn points_inside((min, max, n): (i64, i64, u64), lo: i64, hi: i64) -> u64 {
     let (a, b) = (min.max(lo), max.min(hi));
     if a > b {
@@ -152,7 +153,7 @@ fn points_inside((min, max, n): (i64, i64, u64), lo: i64, hi: i64) -> u64 {
     if (a, b) == (min, max) {
         return n;
     }
-    (n as f64 * (b - a + 1) as f64 / (max - min + 1) as f64).round() as u64
+    ((n as f64 * (b - a + 1) as f64 / (max - min + 1) as f64).round() as u64).max(1)
 }
 
 pub fn quote(s: &str) -> String {
@@ -861,6 +862,8 @@ mod tests {
         assert_eq!(block_info(&[0x80]), None);
         assert_eq!(points_inside((0, 99, 100), 0, 200), 100);
         assert_eq!(points_inside((0, 99, 100), 50, 200), 50);
+        // one point at the very end of a week, the rest of the block in the next ones
+        assert_eq!(points_inside((1000, 9_000_000, 3000), 0, 1000), 1);
         assert_eq!(points_inside((0, 99, 100), 100, 200), 0);
     }
 
