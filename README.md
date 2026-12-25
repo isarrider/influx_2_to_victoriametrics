@@ -274,7 +274,7 @@ If VictoriaMetrics already holds data for these series **inside the migration wi
 
 | Check | Why | Risk if skipped |
 |---|---|---|
-| VictoriaMetrics `-retentionPeriod` covers your oldest data (e.g. `100y`) | VM silently drops samples older than the retention period | 🔴 Data lost without an error, but compare reports `MISSING_IN_VM` |
+| VictoriaMetrics `-retentionPeriod` covers your oldest data (e.g. `100y`) | VM silently drops samples older than the retention period, and without the flag that is **one month** | 🟢 i2vm reads the setting and refuses to start (not possible behind vmauth: then the first check reports `MISSING_IN_VM`) |
 | `END` = the moment your writers switched to VictoriaMetrics | Otherwise the backfill overlaps data VM already has, so you get duplicates | 🟡 Compare reports `DIFF_COUNT` / `EXTRA_IN_VM` |
 | `VM_DB` gives the same `db` label as your live data | VM adds `db=<VM_DB>` from `/write?db=…`; a different value means separate series | 🟡 History and live data show up as two series in Grafana |
 | Your VM InfluxDB flags are mirrored (see [Configuration](#configuration)) | Compare has to predict VM's metric names | 🟢 Only affects the compare |
@@ -703,6 +703,10 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 
 * Points that exist in several TSM files (before InfluxDB compacted them) are emitted once per file. With `-dedup.minScrapeInterval=1ms`, VictoriaMetrics keeps one of them.
 * Delete entries that are still in the WAL are not applied. A delete is normally applied to the TSM files within minutes, so this only matters if you delete data and migrate right after.
+
+## Upgrading from 2.6
+
+* i2vm refuses to start if the data is older than the target's `-retentionPeriod` (unless `ALLOW_EXISTING=true`). Before, the check failed after the first chunk.
 
 ## Upgrading from 2.5
 

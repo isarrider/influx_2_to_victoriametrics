@@ -226,6 +226,9 @@ pub fn run(
         "export_dir": ramdir::describe(&common.export_dir),
     }));
     status::set_phase("running", "planning the chunks");
+    if !win.allow_existing {
+        crate::vmsource::Flags::of(vm).keeps(start)?;
+    }
 
     // Plan: the chunks still to do in this run, with their estimated TSM bytes (for the ETA).
     let all = crate::export::plan_chunks(start, end, win.chunk, &bucket)?;
