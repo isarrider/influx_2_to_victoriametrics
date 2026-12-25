@@ -216,9 +216,11 @@ What it is good for: moving to another machine or disk, splitting or joining dat
 
 In `RENAME`, labels are those the series really has, so a rule with labels names the db label, too: `PV_power{db="PV",id="b"} => W_value{db="PV",entity_id="garage"}`.
 
-**How it copies.** The points travel as VictoriaMetrics' own compressed blocks (`/api/v1/export/native` → `/api/v1/import/native`), without being converted; only the names are rewritten if there are rules. The check uses other APIs: it reads every point of both sides through `/api/v1/export` and compares them [as described below](#what-the-check-proves). One chunk is a week (`CHUNK` changes that).
+**How it copies.** The points travel as VictoriaMetrics' own compressed blocks (`/api/v1/export/native` → `/api/v1/import/native`), and i2vm does not unpack them; only the names are rewritten if there are rules. The target packs them anew when it stores them, so values with more than 12 significant digits can change after about the 12th, as [always with VictoriaMetrics](#what-the-check-proves). The check uses other APIs: it reads every point of both sides through `/api/v1/export` and compares them [as described below](#what-the-check-proves). One chunk is a week (`CHUNK` changes that).
 
-**Repeating is safe.** Before a chunk is copied, both sides are compared if the target has anything of it: complete series are skipped, missing ones are copied. So a run that was stopped or has crashed continues by itself, even with a new export folder. Only a series that is there in part cannot be completed (VictoriaMetrics would store points twice): then i2vm stops before copying that chunk and names it.
+**Repeating is safe.** Before a chunk is copied, both sides are compared if the target has anything of it: complete series are skipped, missing ones are copied. So a run that was stopped or has crashed continues by itself, even with a new export folder. Only a series that is there in part cannot be completed (VictoriaMetrics would store points twice): then i2vm stops before copying that chunk and names it. This happens if the connection broke in the middle of a series; delete the named series in the target and run again.
+
+An export folder remembers its target. If you use it with another one, or the target was emptied, i2vm notices and compares everything again.
 
 **Moving without a gap while data keeps coming in:**
 
@@ -233,6 +235,8 @@ In `RENAME`, labels are those the series really has, so a rule with labels names
 | Versions | VictoriaMetrics does not promise that its native format never changes. CI copies between v1.110 and the newest version in both directions; the check would find any other problem in the first chunk |
 | Cluster | Use a URL that serves both reading and writing (vmauth). For the source, the read URL is enough: `http://vmselect:8481/select/0/prometheus` |
 | Points on 1970-01-01 | are not found (VictoriaMetrics' index has no such day) |
+| Series without a metric name | cannot be chosen by name and are not copied; i2vm says so if there are any |
+| More than 30 000 series under one name | VictoriaMetrics does not list them (`-search.maxUniqueTimeseries`), so `inspect` and the page show fewer. They are copied and checked like all others |
 
 `inspect` with `SOURCE_VM_URL` lists what there is, with the `SOURCE_MATCH` for each part. `compare` checks again. `plan` and `export` are for InfluxDB only.
 
@@ -616,6 +620,8 @@ Ctrl+C (in `docker run -it` or a terminal) and `docker stop` end a run **cleanly
 * `FORCE=true` imports again. Without `-dedup.minScrapeInterval` in VM this doubles the points of those chunks, and the check will show it.
 * To redo a single chunk, delete its entry from `state.json` and run again.
 * After importing, and again before every compare, the tool POSTs to `/internal/force_flush` and `/internal/resetRollupResultCache`, so the backfilled data is visible immediately and Grafana doesn't show cached gaps. (POST, because recent VictoriaMetrics releases reject GET on these endpoints with HTTP 405; older releases accept both.)
+* That flush is not always enough: VictoriaMetrics does not wait for points it is just storing by itself, and it remembers for up to 10 s which series a question matched. So i2vm words each question differently (a condition `i2vm_look!="…"` that is always true), and if points seem to be missing right after an import, it looks again for up to 12 s before it reports them.
+* If an export folder says that a chunk was imported, but VictoriaMetrics has nothing of it (another one, or emptied), i2vm refuses to go on with this folder instead of skipping what it thinks is done. Use a new folder.
 
 ## Speed
 
@@ -703,6 +709,13 @@ Its output is **identical to `influxd inspect export-lp`** (2.x) and **`influx_i
 
 * Points that exist in several TSM files (before InfluxDB compacted them) are emitted once per file. With `-dedup.minScrapeInterval=1ms`, VictoriaMetrics keeps one of them.
 * Delete entries that are still in the WAL are not applied. A delete is normally applied to the TSM files within minutes, so this only matters if you delete data and migrate right after.
+
+## Upgrading from 2.7.0
+
+* On a busy machine, the check could report points as missing that were only not visible yet, and stop the run. It looks again now. If you had that: run again with the same folder, the chunk is then only checked.
+* From VictoriaMetrics: if you ran 2.7.0 with `CHECK=off`, run again without it. Single points at the edge of a week could be left out, and only the check noticed.
+* From VictoriaMetrics: if 2.7.0 said that a selection has no points although it has, some of its series have no metric name. The others are copied now.
+* An export folder used with another or an emptied target no longer counts as done: from VictoriaMetrics everything is compared again, from InfluxDB i2vm refuses.
 
 ## Upgrading from 2.6
 
@@ -814,7 +827,7 @@ On every push:
 * **Files with any name**: all TSM files renamed to `.tsm.bad`, plus a second copy, a cut one and a note; the live data as gzipped line protocol; on 2.x also a real `influx query --raw`. Each must give **exactly the points of the live data**.
 * **Set aside**: with one TSM file of a data folder renamed to `.bad`, the import must still give exactly the live data, with our decoder and with InfluxDB's exporter, and report the file as recovered; `ASIDE=off` and `ASIDE=only` must be its two parts.
 * **Nothing overlooked**: a TSM file of its own and a copy lying next to the data folder must be named at the end, the copy as a copy.
-* **VictoriaMetrics to VictoriaMetrics** ([`tests/vm2vm.sh`](tests/vm2vm.sh)): newest → v1.110 → newest again; the last one must hold **exactly the points of the first**. Also stopped halfway and continued without the folder, a part of the data first and then the rest, rules, a second run that adds what came later, a target with foreign points (refused), and a target without `-retentionPeriod` (refused).
+* **VictoriaMetrics to VictoriaMetrics** ([`tests/vm2vm.sh`](tests/vm2vm.sh)): newest → v1.110 → newest again; the last one must hold **exactly the points of the first**. Also stopped halfway and continued without the folder, a part of the data first and then the rest, rules, a second run that adds what came later, the same folder with another target, a point alone at the edge of a week, line breaks in names and labels, a target with foreign points (refused), and a target without `-retentionPeriod` (refused).
 * **Memory**: a paused run in fast forward (over two hours of samples, page open all the time) must stay below 60 MB in the container.
 * **Choosing in the page**: started without a bucket, the list must have the right name (from `influxd.bolt`), time range and measurements; a start is refused without the page's header and for anything not in the list; stopped halfway, a new container must show the progress and resume; `BUCKET_ID` afterwards must not import anything again; unlabelled data must match next to labelled data.
 * **Choosing and renaming**: with special characters in names and labels, for one series, and continued by live data; checked by `influxd`, and the resulting series are compared exactly.
@@ -851,6 +864,8 @@ On every push:
 * The 2.x test also runs the parallel check (it's the default).
 
 The image is published only when all of them pass.
+
+**For 2.7.1, by hand**, with a script that shares no code with i2vm: 55 random data sets (odd names, NaN, ±Inf, huge and tiny values, gaps, points at chunk edges) copied from VictoriaMetrics to VictoriaMetrics; 28 runs killed or stopped up to 8 times each; 18 runs with cut connections or a server that went away; 25 kinds of damage on the way (single bits, lost, doubled and swapped data) plus 5 in the finished copy, all noticed; 45 000 series; 24 million points; a week of real PV data from InfluxDB files. No run said "all series match" when it was not so.
 
 ## License
 
