@@ -70,6 +70,28 @@ live $((now - 300)) $((now - 60)); copy live2 http://i2vm-old:8428 http://i2vm-n
 points http://127.0.0.1:18431 '{db="live"}' > "$W/l1.txt"; points http://127.0.0.1:18432 '{db="live"}' > "$W/l2.txt"
 same "$W/l1.txt" "$W/l2.txt" "the second run did not complete the data"
 
+echo "== the same export folder with another target: compared and copied again"
+copy other http://i2vm-old:8428 http://i2vm-short:8428 "${L[@]}" || fail "another target" "$W/other.log"
+grep -q "comparing everything again" "$W/other.log" || fail "the other target was not noticed" "$W/other.log"
+grep -Eq "Points copied +[1-9]" "$W/other.log" || fail "nothing was copied to the other target" "$W/other.log"
+
+echo "== odd data: a point alone at the edge of a week, line breaks in names and labels, no name"
+python3 -c '
+import json
+sun = 1736726399000  # 2025-01-12 23:59:59, the last second of a week
+def out(m, t): print(json.dumps({"metric": {**m, "db": "odd"}, "values": [k % 7 for k in range(len(t))], "timestamps": t}))
+out({"__name__": "edge"}, [sun] + [sun + 1000 + k * 60000 for k in range(8000)])
+out({"__name__": "two\nlines", "l": "a\tb\nc\"\\", "x-y": "\x01"}, [sun + k * 1000 for k in range(9)])
+out({"x": "no name"}, [sun])' | curl -fsS --data-binary @- http://127.0.0.1:18431/api/v1/import
+O=(-e 'SOURCE_MATCH={db="odd"}')
+copy odd1 http://i2vm-old:8428 http://i2vm-new:8428 "${O[@]}" -e CHECK=off || fail "odd data without the check" "$W/odd1.log"
+grep -q "series without a metric name" "$W/odd1.log" || fail "the series without a name was not reported" "$W/odd1.log"
+points http://127.0.0.1:18431 '{db="odd",__name__!=""}' > "$W/o1.txt"; points http://127.0.0.1:18432 '{db="odd"}' > "$W/o2.txt"
+[ "$(wc -l < "$W/o1.txt")" = 8010 ] || { echo "FAIL: the odd data is not in the source"; exit 1; }
+same "$W/o1.txt" "$W/o2.txt" "the odd data is not the same"
+copy odd2 http://i2vm-old:8428 http://i2vm-new:8428 "${O[@]}" || fail "odd data, checked" "$W/odd2.log"
+grep -Eq "Points copied +0 " "$W/odd2.log" || fail "the odd data was copied twice" "$W/odd2.log"
+
 echo "== rename inside one VictoriaMetrics, with a new db label"
 copy rename http://i2vm-new:8428 http://i2vm-new:8428 -e SOURCE_MATCH=live_v -e VM_DB=other -e 'RENAME=live_v => new name' || fail "rename" "$W/rename.log"
 points http://127.0.0.1:18432 '{db="other"}' > "$W/r.txt"
