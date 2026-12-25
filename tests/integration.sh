@@ -350,6 +350,8 @@ assert "W" in [m for m, _ in it["measurements"]], it["measurements"]
 assert c["vm"]["reachable"] and "home_assistant" in c["vm"]["dbs"], c["vm"]
 print("list OK:", [i["name"] for i in c["items"]])
 PY
+echo "-- the page with the list fits every screen"
+python3 "$(dirname "$0")/page_width.py" http://127.0.0.1:18083/ || { echo "FAIL: the page with the list is too wide"; exit 1; }
 [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18083/api/start)" = 403 ] || { echo "FAIL: start without the header"; exit 1; }
 api_start '{"items":[{"key":"../../etc"}]}' > "$WORK/bad.json"; grep -q unknown "$WORK/bad.json" || { echo "FAIL: unknown key accepted"; exit 1; }
 api_start "{\"items\":[{\"key\":\"$BUCKET_ID\",\"vm_db\":\"chosen\",\"end\":\"2024-04-01T00:00:00Z\"}]}" > "$WORK/start.json"

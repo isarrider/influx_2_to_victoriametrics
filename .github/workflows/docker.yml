@@ -42,6 +42,9 @@ jobs:
       - name: Build test image
         run: docker build --build-arg INFLUXDB_TAG=${{ matrix.influxdb }} -t i2vm:test .
 
+      - name: Playwright (opens the status page in the Chrome of the runner)
+        run: pip install --break-system-packages playwright
+
       - name: End-to-end migration InfluxDB -> VictoriaMetrics
         env:
           WORK: ${{ runner.temp }}/i2vm
@@ -72,6 +75,9 @@ jobs:
 
       - name: Build test image
         run: docker build --build-arg INFLUXDB1_TAG=${{ matrix.influxdb }} -t i2vm:test .
+
+      - name: Playwright (opens the status page in the Chrome of the runner)
+        run: pip install --break-system-packages playwright
 
       - name: End-to-end migration InfluxDB 1.x -> VictoriaMetrics
         env:

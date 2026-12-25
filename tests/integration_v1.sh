@@ -228,6 +228,8 @@ tar tzf "$WORK/bundle.tar.gz" | tee "$WORK/bundle.txt"
 for f in state.json status.json compare_report.csv compare_report.html i2vm.log; do
   grep -qx "i2vm-export/$f" "$WORK/bundle.txt" || { echo "FAIL: $f missing in the download bundle"; exit 1; }
 done
+echo "-- the finished page fits every screen"
+python3 "$(dirname "$0")/page_width.py" http://127.0.0.1:18080/ || { echo "FAIL: the finished page is too wide"; exit 1; }
 docker stop -t 20 i2vm-status >/dev/null
 rc=$(docker wait i2vm-status 2>/dev/null || docker inspect -f '{{.State.ExitCode}}' i2vm-status)
 [ "$rc" = 0 ] || { echo "FAIL: exit code after docker stop with STATUS_KEEP: $rc"; exit 1; }
@@ -334,6 +336,8 @@ for _ in $(seq 50); do
 done
 echo
 bash "$(dirname "$0")/memory.sh" http://127.0.0.1:18085 80 60 || { docker logs i2vm-memory | tail -20; exit 1; }
+echo "-- the page of a running migration fits every screen"
+python3 "$(dirname "$0")/page_width.py" http://127.0.0.1:18085/ || { echo "FAIL: the page is too wide"; exit 1; }
 docker rm -f i2vm-memory >/dev/null
 
 echo "== all InfluxDB 1.x integration tests passed"
