@@ -826,8 +826,9 @@ impl VmSource {
     ) -> Result<()> {
         let sel = self.of_names(names);
         let (a, b) = (secs(lo), secs(hi));
-        // Not with reduce_mem_usage=1: VictoriaMetrics (seen in v1.110) then sometimes returns
-        // wrong timestamps if other exports ran before, because two of its workers share a buffer.
+        // Not with reduce_mem_usage=1: VictoriaMetrics before v1.157.0 (LTS: v1.148.10, v1.136.24)
+        // then sometimes returns wrong timestamps if other exports ran before, because two of its
+        // workers share a buffer (VictoriaMetrics issue 11912).
         // The native export does not use these buffers.
         let mut q: Vec<(&str, &str)> = vec![("start", &a), ("end", &b)];
         q.extend(sel.iter().map(|m| ("match[]", m.as_str())));
