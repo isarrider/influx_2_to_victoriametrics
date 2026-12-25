@@ -802,7 +802,7 @@ fn build(s: &mut Inner) -> Value {
     };
     let work_elapsed = s.work_s + s.current.as_ref().map_or(0.0, |c| t - c.started_unix);
     let eta_s = (fraction > 0.001 && fraction < 1.0 && s.finished_unix.is_none())
-        .then(|| work_elapsed * (1.0 - fraction) / fraction)
+        .then_some(work_elapsed * (1.0 - fraction) / fraction)
         // measured at the speed so far, wanted at the speed the slider has now
         .and_then(|e| Some(e * crate::speed::eta_factor(work_elapsed)?));
 
@@ -842,7 +842,7 @@ fn build(s: &mut Inner) -> Value {
         "sent": rate(h, 10.0, |x| x.sent), "check": rate(h, 10.0, |x| x.check),
         "read": rate(h, 10.0, |x| x.read), "wire": rate(h, 10.0, |x| x.wire),
         "disk_read": rate(h, 10.0, |x| x.disk_read), "logical_read": rate(h, 10.0, |x| x.logical_read),
-        "sent_run": (end_t > s.started_unix).then(|| sent as f64 / (end_t - s.started_unix)),
+        "sent_run": (end_t > s.started_unix).then_some(sent as f64 / (end_t - s.started_unix)),
     });
     let (disk0, logical0) = h.front().map_or((0, 0), |x| (x.disk_read, x.logical_read));
     let (disk1, logical1) = h.back().map_or((0, 0), |x| (x.disk_read, x.logical_read));
