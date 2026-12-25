@@ -501,9 +501,12 @@ impl VmSource {
         Ok(d.data)
     }
 
-    /// Selectors for all of this source.
+    /// Selectors for all of this source. Only what has a name: with `limit=1`, a series without one
+    /// could otherwise be the only answer, and it looks like "nothing".
     fn all(&self) -> Vec<String> {
-        self.filters.iter().map(|f| format!("{{{f}}}")).collect()
+        (self.filters.iter())
+            .map(|f| format!("{{__name__!=\"\",{f}}}"))
+            .collect()
     }
 
     /// Selectors for these names of it.
@@ -539,6 +542,21 @@ impl VmSource {
 
     fn any(&self, lo: i64, hi: i64) -> Result<bool> {
         Ok(!self.values("__name__", lo, hi, 1)?.is_empty())
+    }
+
+    /// Are there series without a metric name in what was selected? `__name__!=""` and the list
+    /// of names both leave them out.
+    pub fn has_nameless(&self) -> bool {
+        let sel: Vec<String> = match self.selector == EVERYTHING {
+            true => vec!["{__name__=\"\"}".into()],
+            false => (self.filters.iter())
+                .map(|f| format!("{{__name__=\"\",{f}}}"))
+                .collect(),
+        };
+        let mut q: Vec<(&str, &str)> = vec![("start", "1"), ("limit", "1")];
+        q.extend(sel.iter().map(|m| ("match[]", m.as_str())));
+        self.ask::<Vec<BTreeMap<String, String>>>("/api/v1/series", &q)
+            .is_ok_and(|v| v.iter().any(|m| !m.contains_key("__name__")))
     }
 
     /// The labels of all series with these names in `[lo, hi]`.
@@ -581,8 +599,27 @@ impl VmSource {
     pub fn inventory(&self) -> Result<Vec<Metric>> {
         let names = self.names(1, far())?;
         let mut by_name: BTreeMap<String, Vec<Labels>> = BTreeMap::new();
-        for s in self.series(&names, 1, far())? {
-            by_name.entry(s.name).or_default().push(s.labels);
+        match self.series(&names, 1, far()) {
+            Ok(all) => {
+                for s in all {
+                    by_name.entry(s.name).or_default().push(s.labels);
+                }
+            }
+            Err(e) if e.downcast_ref::<stop::Stopped>().is_some() => return Err(e),
+            // More than 30000 series under one name cannot be listed. Only the page and `inspect`
+            // want to show them, so go name by name and leave the list of these empty.
+            Err(_) => {
+                for n in &names {
+                    let l = by_name.entry(n.clone()).or_default();
+                    match self.series(std::slice::from_ref(n), 1, far()) {
+                        Ok(all) => l.extend(all.into_iter().map(|s| s.labels)),
+                        Err(e) if e.downcast_ref::<stop::Stopped>().is_some() => return Err(e),
+                        Err(_) => log!(
+                            "NOTE: {n} has too many series to list them; it can be copied nevertheless"
+                        ),
+                    }
+                }
+            }
         }
         Ok(by_name
             .into_iter()

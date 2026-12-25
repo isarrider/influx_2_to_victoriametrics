@@ -424,6 +424,11 @@ pub fn run(
     if let Some(h) = &from {
         log!("the source holds {} in total", holds(h));
     }
+    if v.has_nameless() {
+        let w = "The source has series without a metric name. They cannot be chosen by name and are not copied.";
+        log!("NOTE: {w}");
+        status::warn(w);
+    }
     status::set_phase(
         "running",
         "looking for the first and last point in the source",
@@ -590,11 +595,7 @@ pub fn run(
 
         // 1. what is there already?
         let mut have: Option<Have> = None;
-        if need_copy
-            && some_there
-            && !win.force
-            && in_target(&v, &names, vm, cmp, (c.start, c.end))?.is_some()
-        {
+        if need_copy && some_there && !win.force && maybe_in_target(&v, &names, vm, cmp, c, true)? {
             status::step("comparing");
             log!(
                 "{}: the target has or may have some of it, comparing first",

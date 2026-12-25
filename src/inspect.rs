@@ -69,13 +69,12 @@ fn run_vm(v: &crate::vmsource::VmSource) -> Result<u8> {
             continue;
         };
         let names = part.inventory()?;
+        let series: usize = names.iter().map(|m| m.series.len()).sum();
+        // a name without series: too many to list them
+        let more = names.iter().any(|m| m.series.is_empty());
         rows.push(vec![
             g.name,
-            names
-                .iter()
-                .map(|m| m.series.len())
-                .sum::<usize>()
-                .to_string(),
+            format!("{}{series}", if more { ">" } else { "" }),
             names.len().to_string(),
             fmt_ns(Some(first * 1_000_000)),
             fmt_ns(Some(last * 1_000_000)),
