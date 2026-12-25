@@ -27,6 +27,7 @@ use crate::http::{self, Req};
 use crate::native::Bucket;
 use crate::stop;
 use crate::timeutil::{fmt_ms, ms, ns, Time};
+use crate::vmsource::{plain_label, quote};
 
 /// Series looked at for a point in the range, spread over all candidates.
 const PROBES: usize = 300;
@@ -164,13 +165,12 @@ pub fn look(
 
 /// The key the check uses for a series, and a selector that matches it.
 fn key_and_selector(mut metric: BTreeMap<String, String>) -> (String, String) {
-    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let name = metric.remove("__name__").unwrap_or_default();
     let mut sel = format!("{{__name__={}", quote(&name));
     for (k, v) in &metric {
         // unusual label names need quotes, which older versions do not accept: leave them out
         // (the key is compared anyway)
-        if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if plain_label(k) {
             sel += &format!(",{k}={}", quote(v));
         }
     }

@@ -37,7 +37,7 @@ use crate::speed::Pace;
 use crate::state::{chunk_file, State};
 use crate::stop;
 use crate::timeutil::{self, fmt_ms, ms, ns, Time};
-use crate::vmsource::{self, VmSource};
+use crate::vmsource::{self, plain_label as plain, quote, VmSource};
 
 /// Canonical series key: `name{k1="v1",k2="v2"}` with labels sorted, so both sides match.
 pub(crate) fn series_key(name: &str, labels: &mut [(String, String)]) -> String {
@@ -577,16 +577,10 @@ pub(crate) fn selectors(
     if let Some(m) = cmp.match_selector() {
         return vec![vec![m.to_owned()]];
     }
-    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let db = match vm.vm_db() {
         Some(db) => format!(",{}={}", cmp.db_label, quote(db)),
         None if own_db => String::new(),
         None => format!(",{}=\"\"", cmp.db_label), // no such label
-    };
-    // (unusual label names need quotes, which older versions do not accept)
-    let plain = |k: &str| {
-        k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            && !k.starts_with(|c: char| c.is_ascii_digit())
     };
     let db = common
         .iter()

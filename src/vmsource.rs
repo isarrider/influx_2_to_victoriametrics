@@ -81,7 +81,11 @@ impl Series {
         let mut it = b.iter();
         while let Some(c) = it.next() {
             match c {
-                1 => parts.push(String::from_utf8_lossy(&std::mem::take(&mut cur)).into_owned()),
+                // (a lossy conversion would quietly change the name)
+                1 => parts.push(
+                    String::from_utf8(std::mem::take(&mut cur))
+                        .context("a series name is not valid UTF-8, it cannot be renamed")?,
+                ),
                 0 => match it.next() {
                     Some(d @ b'0'..=b'2') => cur.push(d - b'0'),
                     _ => bail!("unexpected data in a series name of the native export"),
@@ -156,8 +160,27 @@ fn points_inside((min, max, n): (i64, i64, u64), lo: i64, hi: i64) -> u64 {
     ((n as f64 * (b - a + 1) as f64 / (max - min + 1) as f64).round() as u64).max(1)
 }
 
+/// A string for a selector. Line breaks and other control characters need an escape, too.
 pub fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' | '"' => out.extend(['\\', c]),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_ascii_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Can this label be named in a selector? Others need quotes, which older versions do not accept.
+pub fn plain_label(k: &str) -> bool {
+    k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !k.starts_with(|c: char| c.is_ascii_digit())
 }
 
 /// `{a="b"}`, `name{a="b"}`, `name` or `{a="b" or c="d"}` → the filters of each alternative.
@@ -862,9 +885,15 @@ mod tests {
         assert_eq!(block_info(&[0x80]), None);
         assert_eq!(points_inside((0, 99, 100), 0, 200), 100);
         assert_eq!(points_inside((0, 99, 100), 50, 200), 50);
+        assert_eq!(points_inside((0, 99, 100), 100, 200), 0);
         // one point at the very end of a week, the rest of the block in the next ones
         assert_eq!(points_inside((1000, 9_000_000, 3000), 0, 1000), 1);
-        assert_eq!(points_inside((0, 99, 100), 100, 200), 0);
+    }
+
+    #[test]
+    fn quoted_names() {
+        assert_eq!(quote("a\"b\\c"), r#""a\"b\\c""#);
+        assert_eq!(quote("n\nl\t\u{0}\u{1}°"), r#""n\nl\t\x00\x01°""#);
     }
 
     #[test]

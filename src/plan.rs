@@ -61,7 +61,7 @@ struct QueryResult {
 
 /// Quote a string for a PromQL/MetricsQL label matcher.
 fn q(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    crate::vmsource::quote(s)
 }
 
 fn get(vm: &VmArgs, agent: &ureq::Agent, path: &str, query: &[(&str, &str)]) -> Result<String> {

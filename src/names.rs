@@ -88,10 +88,7 @@ fn vm_series(vm: &VmArgs, name: &str) -> Arc<Vec<String>> {
     if let Some(s) = known(|k| k.series.get(name).cloned()) {
         return s;
     }
-    let sel = format!(
-        "{{__name__=\"{}\"}}",
-        name.replace('\\', "\\\\").replace('"', "\\\"")
-    );
+    let sel = format!("{{__name__={}}}", crate::vmsource::quote(name));
     let raw: Vec<BTreeMap<String, String>> = ask(
         vm,
         "/api/v1/series",
