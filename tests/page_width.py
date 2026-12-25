@@ -33,7 +33,13 @@ with sync_playwright() as p:
         errors = []
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.goto(url)
-        page.wait_for_function("document.getElementById('phaseText').textContent != 'loading…'")
+        # (not wait_for_function: it uses eval, which the page's security policy forbids)
+        for _ in range(100):
+            if page.text_content("#phaseText") != "loading…":
+                break
+            page.wait_for_timeout(100)
+        else:
+            errors.append("the page never got past 'loading…'")
         page.wait_for_timeout(700)
         wide, out = page.evaluate(STICKS_OUT)
         ok = wide <= width and not errors
