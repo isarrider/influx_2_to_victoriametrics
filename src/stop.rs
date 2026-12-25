@@ -117,6 +117,16 @@ pub fn test_tick(lines_this_run: u64) {
     }
 }
 
+/// Sleep, but not longer than until a stop is requested.
+pub fn sleep(d: std::time::Duration) -> anyhow::Result<()> {
+    let end = std::time::Instant::now() + d;
+    while std::time::Instant::now() < end {
+        check()?;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    check()
+}
+
 /// `Err(Stopped)` if a stop was requested - for use inside line callbacks.
 pub fn check() -> anyhow::Result<()> {
     if requested() {

@@ -27,7 +27,7 @@ use crate::http::{self, Req};
 use crate::native::Bucket;
 use crate::stop;
 use crate::timeutil::{fmt_ms, ms, ns, Time};
-use crate::vmsource::{plain_label, quote};
+use crate::vmsource::{plain_label, quote, unseen};
 
 /// Series looked at for a point in the range, spread over all candidates.
 const PROBES: usize = 300;
@@ -101,6 +101,7 @@ pub fn look(
     let ask = |path: &str, matchers: &[String], extra: &[(&str, &str)]| {
         let mut query: Vec<(&str, &str)> = vec![("start", &from), ("end", &to)];
         query.extend_from_slice(extra);
+        let matchers = unseen(matchers);
         query.extend(matchers.iter().map(|m| ("match[]", m.as_str())));
         http::send(
             &agent,

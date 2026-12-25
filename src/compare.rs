@@ -637,6 +637,7 @@ fn aggregate_vm_batch(
     let auth = vm.auth();
     let agent = http::agent(vm.timeout);
     let mut query: Vec<(&str, &str)> = vec![("start", &start), ("end", &end)];
+    let matchers = vmsource::unseen(matchers);
     query.extend(matchers.iter().map(|m| ("match[]", m.as_str())));
     let resp = http::send(
         &agent,
@@ -692,6 +693,15 @@ pub const CSV_HEADER: [&str; 13] = [
     "differs_in",
 ];
 
+/// Seconds to wait before looking for missing points again. Together more than the 10 s for which
+/// VictoriaMetrics may remember an older answer.
+const LOOK_AGAIN: [u64; 4] = [1, 2, 4, 5];
+
+/// Does VictoriaMetrics have fewer points of any series than expected?
+fn falls_short(expected: &HashMap<String, Agg>, vm: &HashMap<String, Agg>) -> bool {
+    (expected.iter()).any(|(k, a)| vm.get(k).map_or(0, |b| b.count) < a.count)
+}
+
 /// The compare report of one run: CSV rows, per-chunk summary, totals, then the HTML page.
 pub struct Report {
     csv_path: PathBuf,
@@ -708,6 +718,8 @@ pub struct Report {
     common: Option<Vec<(String, String)>>,
     /// chunks whose points were looked at
     looked: usize,
+    /// has waited for points once already
+    looked_again: bool,
     /// gaps in the InfluxDB data
     pub gaps: Gaps,
 }
@@ -756,6 +768,7 @@ impl Report {
             own_db: false,
             common: None,
             looked: 0,
+            looked_again: false,
             gaps: Gaps::open(&common.export_dir, fresh),
         })
     }
@@ -938,16 +951,34 @@ impl Report {
             self.gaps.chunk(label, &exp.minutes, tracks);
             crate::status::set_gaps(self.gaps.for_page());
         }
-        let mut vmagg = aggregate_vm(
-            vm,
-            cmp,
-            &exp.names,
-            exp.own_db,
-            exp.common.as_deref(),
-            lo,
-            hi,
-            &HashSet::new(),
-        )?;
+        let look = || {
+            aggregate_vm(
+                vm,
+                cmp,
+                &exp.names,
+                exp.own_db,
+                exp.common.as_deref(),
+                lo,
+                hi,
+                &HashSet::new(),
+            )
+        };
+        let mut vmagg = look()?;
+        // Points missing? Perhaps they cannot be found yet: a flush does not wait for what
+        // VictoriaMetrics is just storing by itself. So look again before calling it an error -
+        // after an import, and once for data imported earlier.
+        if import_s.is_some() || !self.looked_again {
+            for wait in LOOK_AGAIN {
+                if !falls_short(&lp, &vmagg) {
+                    break;
+                }
+                self.looked_again = true;
+                log!("{label}: not all points can be found yet, looking again in {wait} s");
+                stop::sleep(std::time::Duration::from_secs(wait))?;
+                import::flush(vm);
+                vmagg = look()?;
+            }
+        }
         if exp.common.is_some() {
             // Labels can be anything here, so the target may well hold other series under the same
             // names. They are none of our business: a copy that went to a wrong name would be

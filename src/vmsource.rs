@@ -28,6 +28,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Read};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -175,6 +176,43 @@ pub fn quote(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// The same selectors as VictoriaMetrics has never seen them before (in one request).
+///
+/// VictoriaMetrics remembers for up to 10 s which series a selector matches on a day.
+/// `/internal/force_flush` ends this only if there was something left to flush. So after "is
+/// there anything of this week?" - "no", the week is copied, and the same question is still
+/// answered with "no": the check would miss everything, or a second run would copy it again.
+/// A condition that is always true (nothing has this label) makes it a new question. One per
+/// request is enough: the answer is remembered for all its selectors together.
+pub fn unseen(selectors: &[String]) -> Vec<String> {
+    let mut v = selectors.to_vec();
+    if let Some(s) = v.first_mut() {
+        *s = unseen_one(s);
+    }
+    v
+}
+
+fn unseen_one(selector: &str) -> String {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = chrono::Utc::now().timestamp_micros() as u64;
+    let last = LAST.fetch_max(now, Ordering::Relaxed);
+    let n = if now > last {
+        now
+    } else {
+        LAST.fetch_add(1, Ordering::Relaxed) + 1
+    };
+    let never = format!("i2vm_look!=\"{n}\"}}");
+    let s = selector.trim_end();
+    match s.strip_suffix('}') {
+        None => format!("{s}{{{never}"), // only a name
+        Some(s) => {
+            let s = s.trim_end();
+            let comma = if s.ends_with(['{', ',']) { "" } else { "," };
+            format!("{s}{comma}{never}")
+        }
+    }
 }
 
 /// Can this label be named in a selector? Others need quotes, which older versions do not accept.
@@ -894,6 +932,18 @@ mod tests {
     fn quoted_names() {
         assert_eq!(quote("a\"b\\c"), r#""a\"b\\c""#);
         assert_eq!(quote("n\nl\t\u{0}\u{1}°"), r#""n\nl\t\x00\x01°""#);
+    }
+
+    #[test]
+    fn a_selector_never_seen_before() {
+        let strip = |s: String| s.split("i2vm_look!=\"").next().unwrap().to_owned();
+        assert_eq!(strip(unseen_one(r#"{a="1"}"#)), r#"{a="1","#);
+        assert_eq!(strip(unseen_one(r#"{a="1", } "#)), r#"{a="1","#);
+        assert_eq!(strip(unseen_one("up")), "up{");
+        assert_eq!(strip(unseen_one("{}")), "{");
+        let many: BTreeSet<String> = (0..1000).map(|_| unseen_one("{}")).collect();
+        assert_eq!(many.len(), 1000);
+        assert!(unseen_one("up").ends_with("\"}"));
     }
 
     #[test]

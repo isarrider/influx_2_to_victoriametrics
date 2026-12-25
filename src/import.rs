@@ -500,9 +500,11 @@ pub fn flush(vm: &VmArgs) -> bool {
 /// Before asking what VictoriaMetrics has: it takes a moment until new points can be found. A run
 /// that starts right after another one would not see what that one wrote, and send it again.
 pub fn make_visible(vm: &VmArgs) {
-    if !flush(vm) {
-        std::thread::sleep(std::time::Duration::from_secs(5)); // by itself after 1-2 s
-    }
+    // by itself after 1-2 s
+    let wait = if flush(vm) { 2 } else { 5 };
+    std::thread::sleep(std::time::Duration::from_secs(wait));
+    // The first flush does not wait for what VictoriaMetrics was just storing by itself.
+    flush(vm);
 }
 
 /// For the page: what it holds (if /metrics is reachable) and the values of the db label in
