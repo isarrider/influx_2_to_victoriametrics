@@ -152,6 +152,9 @@ fn target_keys(
 }
 
 /// Does the target hold any point of these names of the source in `[start, end)`?
+///
+/// `Err` if VictoriaMetrics cannot list the series, e.g. because one name has more than 30000
+/// (`-search.maxSeries`). Copying and checking have no such limit.
 fn in_target(
     v: &VmSource,
     names: &[String],
@@ -162,6 +165,41 @@ fn in_target(
     let all = v.series(names, ms(start).max(1), ms(end) - 1)?;
     let (keys, names, own_db, common) = target_keys(all, vm, cmp);
     existing::look(vm, cmp, &keys, &names, own_db, &common, (start, end))
+}
+
+/// [`in_target`], where "cannot say" counts as `otherwise`.
+fn maybe_in_target(
+    v: &VmSource,
+    names: &[String],
+    vm: &VmArgs,
+    cmp: &CompareArgs,
+    c: &ChunkSpan,
+    otherwise: bool,
+) -> Result<bool> {
+    match in_target(v, names, vm, cmp, (c.start, c.end)) {
+        Ok(f) => Ok(f.is_some()),
+        Err(e) if e.downcast_ref::<stop::Stopped>().is_some() => Err(e),
+        Err(_) => Ok(otherwise),
+    }
+}
+
+/// Does the target hold the last chunk that was copied?
+fn still_there(v: &VmSource, vm: &VmArgs, cmp: &CompareArgs, st: &State) -> Result<bool> {
+    let done = known(st);
+    let last = done
+        .iter()
+        .rev()
+        .find(|c| st.chunks.get(&c.label).is_some_and(|s| s.imported));
+    let Some(c) = last else {
+        return Ok(true);
+    };
+    let names = wanted(&v.names(ms(c.start).max(1), ms(c.end) - 1)?, cmp);
+    if names.is_empty() {
+        return Ok(true); // gone from the source meanwhile
+    }
+    import::make_visible(vm);
+    // cannot say: comparing everything again is always safe
+    maybe_in_target(v, &names, vm, cmp, c, false)
 }
 
 /// What the target needs of a chunk it already has a part of.
@@ -442,6 +480,22 @@ pub fn run(
         "export_dir": ramdir::describe(&common.export_dir),
     }));
 
+    // Is this the target the folder is about? If not, or if it was emptied, "done" means nothing.
+    // Then everything is compared again, which is always safe.
+    let target = without_userinfo(&vm.vm_url);
+    let other = st.target_vm_url.as_ref().is_some_and(|t| *t != target);
+    if started && !win.force && (other || !still_there(&v, vm, cmp, st)?) {
+        log!(
+            "NOTE: the target does not hold what this export folder says was copied (another or an emptied \
+             VictoriaMetrics?): comparing everything again"
+        );
+        for c in st.chunks.values_mut().filter(|c| c.imported) {
+            (c.imported, c.compare) = (false, None);
+            c.partial_lines = Some(0); // keeps its start and end
+        }
+    }
+    st.target_vm_url = Some(target);
+
     // plan: the weeks with data, weighted by their length and number of names (for the ETA)
     status::set_phase("running", "planning the chunks");
     let plan = v.plan(start, end, win.chunk, &known(st))?;
@@ -493,7 +547,7 @@ pub fn run(
             Err(e) => {
                 some_there = true;
                 log!(
-                    "NOTE: cannot ask the target what it has ({e:#}): comparing every chunk first"
+                    "NOTE: cannot ask the target what it has, comparing every chunk first ({e:#})"
                 );
             }
         }
@@ -542,7 +596,10 @@ pub fn run(
             && in_target(&v, &names, vm, cmp, (c.start, c.end))?.is_some()
         {
             status::step("comparing");
-            log!("{}: the target has some of it, comparing first", c.label);
+            log!(
+                "{}: the target has or may have some of it, comparing first",
+                c.label
+            );
             let h = compare_first(&v, vm, cmp, c)?;
             if let (Some((first, n)), false) = (&h.conflict, win.allow_existing) {
                 bail!(

@@ -46,7 +46,7 @@ use crate::state::State;
 use crate::status;
 use crate::stop;
 use crate::timeutil::{ns, rfc3339, ChunkSpan, Time};
-use crate::view;
+use crate::{timeutil, view};
 
 /// How often a progress line is written.
 pub(crate) const PROGRESS_EVERY: Duration = Duration::from_secs(15);
@@ -255,6 +255,26 @@ pub fn run(
             .get(&c.label)
             .map_or(true, |s| !s.imported && s.partial_lines.is_none())
     };
+    // And the other way round: what the folder says was imported must be there. Otherwise it was
+    // for another (or a since emptied) VictoriaMetrics, and skipping it would leave holes.
+    if !win.force && !win.allow_existing {
+        let time = |t: &Option<String>| timeutil::parse_time(t.as_deref().unwrap_or("")).ok();
+        let last = st.chunks.iter().rev().find_map(|(label, s)| {
+            let lines = s.partial_lines.or(s.imported_lines).unwrap_or(0);
+            let known = (s.imported || s.partial_lines.is_some()) && lines > 0;
+            known.then_some((label, time(&s.start)?, time(&s.end)?))
+        });
+        if let Some((label, from, to)) = last {
+            status::set_activity("looking for the last imported chunk in VictoriaMetrics");
+            if let Ok(None) = existing::find(vm, cmp, &bucket, from, to) {
+                bail!(
+                    "this export folder says that {label} was imported, but VictoriaMetrics has nothing of it. Is it \
+                     another one, or was it emptied? Then use a new export folder. Nothing was imported. \
+                     (ALLOW_EXISTING=true continues anyway.)"
+                );
+            }
+        }
+    }
     let new: Vec<&ChunkSpan> = all.iter().filter(untouched).collect();
     if !new.is_empty() && !win.force && !win.allow_existing {
         status::set_activity("looking for this data in VictoriaMetrics");

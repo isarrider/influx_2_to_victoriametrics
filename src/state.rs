@@ -79,6 +79,9 @@ pub struct State {
     pub source_vm_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_match: Option<String>,
+    /// … and where to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_vm_url: Option<String>,
     /// What was left out or renamed: the same for all chunks (the resume point counts lines).
     #[serde(default, skip_serializing_if = "Rules::is_empty")]
     pub rules: Rules,
